@@ -192,19 +192,41 @@ export interface ExecutionCachedMessage {
 /** `executing`: the node currently running (`null` node when finished). */
 export interface ExecutingMessage {
   type: 'executing'
-  data: { prompt_id: string; node: string | null }
+  data: {
+    prompt_id: string
+    node: string | null
+    /**
+     * Dataflow runtime only (Phase 3 §7.6): the {@link ExecToken} id this
+     * frame reports on. Additive/optional — the batch executor omits it and
+     * `useExecStatus` ignores unknown fields.
+     */
+    token?: string
+  }
 }
 
 /** `progress`: incremental progress for the running node. */
 export interface ProgressMessage {
   type: 'progress'
-  data: { prompt_id: string; node: string; value: number; max: number }
+  data: {
+    prompt_id: string
+    node: string
+    value: number
+    max: number
+    /** Dataflow runtime only (§7.6): token id; `value`/`max` then count tokens. */
+    token?: string
+  }
 }
 
 /** `executed`: a node finished and produced output. */
 export interface ExecutedMessage {
   type: 'executed'
-  data: { prompt_id: string; node: string; output: Record<string, unknown> }
+  data: {
+    prompt_id: string
+    node: string
+    output: Record<string, unknown>
+    /** Dataflow runtime only (§7.6): token id whose output this frame carries. */
+    token?: string
+  }
 }
 
 /** `preview`: a binary/image preview frame for the running node. */
@@ -231,6 +253,8 @@ export interface ExecutionErrorMessage {
     executed: string[]
     current_inputs: Record<string, unknown>
     current_outputs: Record<string, unknown>
+    /** Dataflow runtime only (§7.6): token id that failed, for diagnostics. */
+    token?: string
   }
 }
 

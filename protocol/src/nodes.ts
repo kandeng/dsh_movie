@@ -326,6 +326,14 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // `variant` (superseded by this selector). APPENDED last so saved graphs'
       // positional `widgets_values` keep their meaning.
       { name: 'model', type: 'STRING', default: '' },
+      // df18 storyboard loop: when set to a frame role, the generator iterates
+      // its linked prompt texts (one image per prompt, sequential ⇒
+      // deterministic) and stamps every produced piece `{bundle: i, role}`.
+      // A downstream Cache with `policy: assemble` zips the tagged pieces into
+      // storyboard bundles (Phase 3 §7.3). Empty = today's single-image
+      // behavior. APPENDED after `model` so positional `widgets_values` keep
+      // their meaning in every saved graph.
+      { name: 'frameRole', type: 'COMBO', options: ['', 'FIRST', 'LAST'], default: '' },
     ],
   },
   {
@@ -451,7 +459,15 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     // card's pieces; downstream resolution splices the list (see the Cache
     // branch in the combiner adapter).
     outputs: [{ name: 'media', type: '*', variadic: true }],
-    widgets: [],
+    widgets: [
+      // df18 assemble policy: `append` records one card per arrival (today's
+      // behavior); `assemble` zips arriving pieces by their bundle tag into
+      // ONE card per bundle (untagged pieces broadcast to every bundle) and
+      // validates each bundle shape loudly (exactly one FIRST + one LAST
+      // image + ≥1 prompt text) before storing — the batch-side counterpart
+      // of the dataflow bundle-as-token invariant (Phase 3 §7.3).
+      { name: 'policy', type: 'COMBO', options: ['append', 'assemble'], default: 'append' },
+    ],
   },
 ]
 

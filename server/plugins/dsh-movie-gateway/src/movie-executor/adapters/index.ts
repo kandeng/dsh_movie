@@ -33,7 +33,7 @@
  * @module dsh-movie-gateway/movie-executor/adapters
  */
 
-import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, REF_SLOT_TYPE, slotCompatible, type CacheCard, type CachePiece, type MovieNodeSchema } from '@dsh-movie/protocol'
+import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, PIECE_ROLE, REF_SLOT_TYPE, slotCompatible, validateI2vBundle, type CacheCard, type CachePiece, type MovieNodeSchema, type TokenPiece } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { ModelUnavailableError } from '../errors.ts'
 import {
@@ -157,6 +157,16 @@ function sourceHandler(schema: MovieNodeSchema): NodeHandler {
 function generatorHandler(schema: MovieNodeSchema): NodeHandler {
   return {
     async run(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
+      // df18 storyboard loop: an image generator pinned to a frame role
+      // iterates its linked prompt texts, generating one bundle frame per
+      // prompt (sequential ⇒ deterministic) and stamping every produced piece
+      // `{bundle: i, role: FIRST|LAST}`. A Cache with `policy: assemble` zips
+      // the tagged pieces into storyboard bundles — alignment is by TAG, so
+      // independent first/last generators may run in any order.
+      if (schema.classType === 'ImageGenerator') {
+        const storyboard = await runStoryboardLoop(schema, ctx)
+        if (storyboard !== undefined) return storyboard
+      }
       const sections = resolvedInputsBySlot(schema, ctx)
       const promptWidget = schema.widgets.find((entry): boolean => entry.name === 'prompt' || entry.name === 'text')
       const prompt = promptWidget === undefined ? '' : display(resolveValue(ctx, ctx.inputs[promptWidget.name]))
@@ -256,6 +266,63 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
   }
 }
 
+/**
+ * The df18 storyboard loop (ImageGenerator with a `frameRole` widget).
+ * Returns `undefined` when the loop is not engaged (no role pinned) so the
+ * caller falls through to the single-image path — today's behavior.
+ * Fails loudly when engaged without prompts or without a media seam.
+ */
+async function runStoryboardLoop(schema: MovieNodeSchema, ctx: NodeHandlerContext): Promise<NodeHandlerOutput | undefined> {
+  const rawRole = display(ctx.inputs['frameRole']).trim().toUpperCase()
+  if (rawRole !== PIECE_ROLE.FIRST && rawRole !== PIECE_ROLE.LAST) return undefined
+  // The linked prompt texts are the loop variable: one image per prompt.
+  const prompts = resolveSlotValues(ctx, ctx.inputs['prompt'])
+    .map((entry): string => display(entry))
+    .filter((text): boolean => text !== '')
+  const promptWidget = schema.widgets.find((entry): boolean => entry.name === 'prompt')
+  const widgetPrompt = promptWidget === undefined ? '' : display(resolveValue(ctx, ctx.inputs[promptWidget.name]))
+  if (prompts.length === 0 && widgetPrompt !== '') prompts.push(widgetPrompt)
+  if (prompts.length === 0) {
+    throw new Error(`storyboard loop (${rawRole}): no linked prompt texts — wire a prompt source or disable frameRole`)
+  }
+  // D15 parity: the loop never renders canned placeholders — gate up front.
+  if (ctx.availability.for(schema.modality ?? 'image') === 'unavailable') {
+    throw new ModelUnavailableError(schema.modality ?? 'image', schema.classType)
+  }
+  if (ctx.media === undefined) {
+    throw new Error(`storyboard loop (${rawRole}): no media seam configured — cannot render ${String(prompts.length)} frame(s)`)
+  }
+  // Shared context rides every iteration (the skill prose / craft sections).
+  const skillSections = [display(ctx.inputs['skills']), resolveSlotText(ctx, ctx.inputs['skill'])].filter((text): boolean => text !== '')
+  const images = resolveSlotValues(ctx, ctx.inputs['image'])
+  const pieces: TokenPiece[] = []
+  for (let index = 0; index < prompts.length; index++) {
+    if (ctx.signal?.aborted === true) throw new Error(`storyboard loop (${rawRole}): aborted at frame ${String(index + 1)}`)
+    const inputs: Record<string, unknown> = {
+      prompt: prompts[index] as string,
+      resolved: [...skillSections, prompts[index] as string],
+      ...(images.length === 0 ? {} : { image: images }),
+    }
+    const generation = await ctx.media.generate(schema.classType, inputs, {
+      ...(ctx.progress === undefined ? {} : { onProgress: (percent: number): void => {
+        // Fold per-frame sampling progress into overall loop progress.
+        ctx.progress?.(Math.round(((index + percent / 100) / prompts.length) * 100))
+      } }),
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    })
+    const artifact = generation.artifact ?? ''
+    if (artifact === '') throw new Error(`storyboard loop (${rawRole}): frame ${String(index)} produced no artifact`)
+    pieces.push({ artifact, type: 'IMAGE', bundle: index, role: rawRole })
+  }
+  ctx.progress?.(100)
+  return {
+    outputs: [pieces.map((piece): string => piece.artifact)],
+    artifact: `[storyboard ${rawRole.toLowerCase()}-frame ×${String(pieces.length)}] ${pieces.map((piece): string => piece.artifact).join(' + ')}`,
+    media: 'llm',
+    pieces,
+  }
+}
+
 /** Build the handler for one combiner class (pure function, no model call). */
 function combinerHandler(schema: MovieNodeSchema): NodeHandler {
   return {
@@ -294,6 +361,11 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
 function runCache(ctx: NodeHandlerContext): NodeHandlerOutput {
   const single = asLink(ctx.inputs['in'])
   const links = asLinkList(ctx.inputs['in']) ?? (single === undefined ? [] : [single])
+  // df18: the `policy` widget (append | assemble) rides the prompt inputs as a
+  // literal; anything but `assemble` keeps today's one-card-per-arrival path.
+  if (display(ctx.inputs['policy']).trim().toLowerCase() === 'assemble') {
+    return assembleCache(ctx, links)
+  }
   const arrivals: CacheArrival[] = []
   for (const link of links) {
     const resolved = ctx.resolve(link[0], link[1])
@@ -315,6 +387,86 @@ function runCache(ctx: NodeHandlerContext): NodeHandlerOutput {
   const replay = cards.flatMap((card): string[] => card.pieces.map((piece): string => piece.artifact))
   const artifact = `[cache ${String(cards.length)} card(s), ${String(replay.length)} item(s)]`
   return { outputs: [replay], artifact, media: 'canned' }
+}
+
+/**
+ * The df18 `assemble` policy: zip the arriving pieces by their bundle tag
+ * into ONE card per bundle. Tagged pieces group by index; untagged arrivals
+ * (a prompt list, shared skill prose) BROADCAST to every bundle; TEXT pieces
+ * without a role become `PROMPT`. Every bundle is shape-validated with the
+ * SAME vocabulary as the dataflow i2v core (`validateI2vBundle`: exactly one
+ * FIRST + one LAST image + ≥1 prompt text) and a malformed bundle fails
+ * LOUDLY before anything is stored — the assembler never falls back to a
+ * positional stride. With no tagged pieces at all, assemble degrades to the
+ * append behavior (one card holding every untagged piece).
+ */
+function assembleCache(ctx: NodeHandlerContext, links: Array<[string, number]>): NodeHandlerOutput {
+  const groups = new Map<number, CachePiece[]>()
+  const shared: CachePiece[] = []
+  for (const link of links) {
+    const sourceType = ctx.linkSourceType?.(link[0], link[1])
+    const tagged = ctx.resolvePieces?.(link[0], link[1])
+    let pieces: CachePiece[]
+    if (tagged !== undefined && tagged.length > 0) {
+      pieces = tagged.map((piece): CachePiece => ({
+        artifact: piece.artifact,
+        ...(piece.type === undefined && sourceType === undefined ? {} : { sourceType: piece.type ?? sourceType }),
+        ...(piece.bundle === undefined ? {} : { bundle: piece.bundle }),
+        ...(piece.role === undefined ? {} : { role: piece.role }),
+      }))
+    } else {
+      const resolved = ctx.resolve(link[0], link[1])
+      const elements = (Array.isArray(resolved) ? resolved : [resolved])
+        .map((entry): string => display(entry))
+        .filter((text): boolean => text !== '')
+      pieces = elements.map((artifact): CachePiece => (sourceType === undefined ? { artifact } : { artifact, sourceType }))
+    }
+    for (const piece of pieces) {
+      const role = piece.role ?? ((piece.sourceType ?? '').toUpperCase() === 'TEXT' ? PIECE_ROLE.PROMPT : undefined)
+      const normalized: CachePiece = role === undefined ? piece : { ...piece, role }
+      if (normalized.bundle === undefined) shared.push(normalized)
+      else {
+        const group = groups.get(normalized.bundle)
+        if (group === undefined) groups.set(normalized.bundle, [normalized])
+        else group.push(normalized)
+      }
+    }
+  }
+  const replayOf = (list: readonly CacheCard[]): string[] =>
+    list.flatMap((card): string[] => card.pieces.map((piece): string => piece.artifact))
+  if (groups.size === 0) {
+    // Degenerate fallback: nothing tagged ⇒ one card holding every arrival.
+    const arrival: CacheArrival = { sourceName: ctx.nodeTitle?.(links[0]?.[0] ?? '') ?? 'assemble', pieces: shared }
+    const cards: CacheCard[] = ctx.cache === undefined
+      ? [{ seq: 1, sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces }]
+      : ctx.cache.append([arrival])
+    const replay = replayOf(cards)
+    return { outputs: [replay], artifact: `[cache ${String(cards.length)} card(s), ${String(replay.length)} item(s)]`, media: 'canned' }
+  }
+  const arrivals: CacheArrival[] = []
+  for (const bundle of [...groups.keys()].sort((left, right): number => left - right)) {
+    const grouped = groups.get(bundle) as CachePiece[]
+    const cardPieces = [...grouped, ...shared]
+    const shape = validateI2vBundle(cardPieces.map((piece): TokenPiece => ({
+      artifact: piece.artifact,
+      ...(piece.sourceType === undefined ? {} : { type: piece.sourceType }),
+      ...(piece.role === undefined ? {} : { role: piece.role }),
+      bundle,
+    })))
+    if (!shape.ok) {
+      throw new Error(`Cache assemble: bundle ${String(bundle)} failed shape validation: ${shape.problems.join('; ')}`)
+    }
+    arrivals.push({ sourceName: `bundle ${String(bundle)}`, pieces: cardPieces })
+  }
+  const cards: CacheCard[] = ctx.cache === undefined
+    ? arrivals.map((arrival, index): CacheCard => ({ seq: index + 1, sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces }))
+    : ctx.cache.append(arrivals)
+  const replay = replayOf(cards)
+  return {
+    outputs: [replay],
+    artifact: `[cache assembled ${String(arrivals.length)} bundle(s) into ${String(cards.length)} card(s), ${String(replay.length)} item(s)]`,
+    media: 'canned',
+  }
 }
 
 /** Build the handler for one functional class by family dispatch (D4). */

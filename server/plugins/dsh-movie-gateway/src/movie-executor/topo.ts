@@ -17,6 +17,23 @@ export type TopoSortResult =
   | { ok: false; cycle: string[] }
 
 /**
+ * Guarded-cycle admission (Phase 3 §7, df14) — DORMANT, must stay `false`
+ * until the Loop/Switch nodes ship.
+ *
+ * The token dataflow runtime can execute a cyclic graph safely when every
+ * back edge passes through a GUARD node (a Loop node with an iteration budget
+ * and an exit predicate): the engine's per-run budgets (`maxTokens`,
+ * `maxModelCallsPerNode`, watchdog) bound any guard that misbehaves. When df14
+ * lands, admission flips this constant and `topoSort`'s caller excludes
+ * guard→source back edges from cycle detection (the batch walk, which has no
+ * firing budgets, keeps rejecting ALL cycles regardless).
+ *
+ * Until then this is the single source of truth that cycles are rejected on
+ * BOTH runtimes: `handlePromptPost` 400s on `topoSort` failure unconditionally.
+ */
+export const GUARDED_CYCLES_ADMITTED: false = false
+
+/**
  * Narrow an input value to a ComfyUI link tuple `[sourceId, slotIndex]`.
  * @param value - the raw input value.
  * @returns true when the value is a two-element link reference.
@@ -74,6 +91,8 @@ export function topoSort(graph: PromptGraph): TopoSortResult {
   }
 
   if (order.length === ids.length) return { ok: true, order }
+  // While GUARDED_CYCLES_ADMITTED is false, EVERY cycle is a hard rejection —
+  // the unorderable remainder names the nodes involved for the 400 payload.
   const cycle = ids.filter((id): boolean => (indegree.get(id) ?? 0) > 0)
   return { ok: false, cycle }
 }

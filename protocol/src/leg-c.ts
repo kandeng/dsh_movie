@@ -219,6 +219,16 @@ export interface CachePiece {
    * source class is not protocol-declared.
    */
   sourceType?: string | undefined
+  /**
+   * Storyboard bundle index (0-based) this piece belongs to; `undefined` for
+   * untagged scalar deliveries. Part of the bundle-as-token contract
+   * (Phase 3 §7.3): producers stamp it, the batch assemble policy and the
+   * dataflow i2v core zip/validate by it. Canonical role values live in
+   * `PIECE_ROLE` (`@dsh-movie/protocol/token`).
+   */
+  bundle?: number | undefined
+  /** Role within the bundle (`FIRST`/`LAST`/`PROMPT`/`SKILL`, …). */
+  role?: string | undefined
 }
 
 /** One recorded arrival in a Cache node's persistent card list. */

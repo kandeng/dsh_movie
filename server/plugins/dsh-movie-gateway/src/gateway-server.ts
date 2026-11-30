@@ -75,6 +75,7 @@ import './movie-executor/adapters/index.ts'
 import { validatePromptGraph } from './movie-executor/validate.ts'
 import { topoSort } from './movie-executor/topo.ts'
 import { startPromptJob, type StepTextGenerator } from './movie-executor/runner.ts'
+import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dataflow/runner.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -1781,7 +1782,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
     if (jobs !== undefined) {
       try {
-        const jobId = startPromptJob({
+        const execDeps = {
           jobs,
           broadcast: broadcastExec,
           mediaProvider: mediaProvider ?? cannedMediaProvider,
@@ -1796,7 +1797,16 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           promptId,
           number,
           label: `movie-exec prompt ${number}`,
-        }, prompt, sorted.order)
+        }
+        // df12 cutover: the token dataflow runtime (Phase 3 §7) is the DEFAULT.
+        // DSH_EXEC_RUNTIME=batch opts a host back onto the legacy walk — the
+        // escape hatch lives for exactly one release, then the batch path goes.
+        // The graph is already validated + acyclic, so BOTH runtimes accept it
+        // identically — the flag only picks the executor.
+        const { runtime, concurrency } = execRuntimeFromEnv()
+        const jobId = runtime === 'dataflow'
+          ? startDataflowPromptJob({ ...execDeps, ...(concurrency === undefined ? {} : { concurrency }) }, prompt, sorted.order)
+          : startPromptJob(execDeps, prompt, sorted.order)
         // P8-M6: bind the job to its submitting client so a disconnect cancels it.
         trackClientJob(clientId, jobId)
         sendRaw(res, 200, { prompt_id: promptId, number })

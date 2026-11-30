@@ -29,7 +29,7 @@ import {
 } from '@dsh-movie/protocol'
 import { CANNED_OBJECT_INFO } from '../fixtures.ts'
 import type { CacheArrival } from '../workspace-store.ts'
-import type { CacheCard } from '@dsh-movie/protocol'
+import type { CacheCard, TokenPiece } from '@dsh-movie/protocol'
 import type { MediaProvider } from './media-provider.ts'
 import type { ModelAvailability } from './model-catalog.ts'
 
@@ -155,6 +155,15 @@ export interface NodeHandlerContext {
    * through this seam (text elements → prompt, image elements → references).
    */
   linkSourceType?: ((sourceId: string, slotIndex: number) => string | undefined) | undefined
+  /**
+   * df18: the bundle/role-tagged pieces a link's source produced, when the
+   * runtime tracks per-piece metadata (batch: the storyboard loop's tagged
+   * output pieces; dataflow: the delivery token's pieces). `undefined` when
+   * the source produced untagged artifacts — the Cache `assemble` policy then
+   * synthesizes untagged pieces from the resolved artifacts. The storyboard
+   * zip aligns by TAG through this seam, never by arrival time.
+   */
+  resolvePieces?: ((sourceId: string, slotIndex: number) => readonly TokenPiece[] | undefined) | undefined
   /** The D15 model-availability gate consulted before any model call. */
   availability: ModelAvailability
   /** Real LLM text seam (generalizes the legacy `StepTextGenerator`). */
@@ -191,6 +200,14 @@ export interface NodeHandlerOutput {
   outputs: unknown[]
   /** A short display artifact for the lifecycle log / `executed` payload. */
   artifact?: string | undefined
+  /**
+   * df18: bundle/role-tagged output pieces (the ImageGenerator storyboard
+   * loop stamps `{bundle, role}` per produced image). Runtimes propagate them
+   * to downstream resolvers (`NodeHandlerContext.resolvePieces`) so the Cache
+   * `assemble` policy can zip by tag; absent for untagged single-artifact
+   * outputs (today's behavior everywhere else).
+   */
+  pieces?: readonly TokenPiece[] | undefined
   /** The media kind/tag produced (`canned` for placeholder paths). */
   media?: string | undefined
   /** Phase 8 P8-M3: raw output bytes from a real GPU backend. */

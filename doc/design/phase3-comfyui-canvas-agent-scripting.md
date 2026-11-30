@@ -1,6 +1,6 @@
 # Phase 3 Plan: ComfyUI iframe Canvas + Agent Graph Scripting + Supervision Loop
 
-- Status: P3-M1 + P3-M2 delivered via Phase 2 M5-M7 (bridge extension, movie-step node types, workflow round-trip); P3-M3 implemented and verified (see §7 build notes); P3-M4 implemented and verified (see §7 build notes); P3-M5 implemented and verified (see §7 build notes); P3-M6 pending go-ahead
+- Status: P3-M1 + P3-M2 delivered via Phase 2 M5-M7 (bridge extension, movie-step node types, workflow round-trip); P3-M3 implemented and verified (see §8 build notes); P3-M4 implemented and verified (see §8 build notes); P3-M5 implemented and verified (see §8 build notes); P3-M6 pending go-ahead
 - Depends on: `phase2-client-and-protocol.md` (§3 canvas decision gate assumed passed: ComfyUI iframe adopted), `phase1-dsh-matrix-feasibility.md`
 - Scope: Studio-page canvas = embedded ComfyUI; manual graph editing; scriptable bridge API; chat-driven agent scripting of the graph; supervision loop design
 
@@ -63,7 +63,78 @@ When the DSH host receives graph-operation requests from the client canvas, the 
 
 Explicitly NOT copied from vidsay: `responder.ts` (pi-brain), better-auth wiring, the pi runtime (per Phase 1).
 
-## 7. Milestones
+## 7. Token dataflow runtime (next-gen executor) — ✅ IMPLEMENTED (2026-08-09: default runtime for acyclic graphs; batch walk is the one-release opt-out)
+
+§6 is the build/copy/delegate ledger for the server-side graph tasks, and its as-built implementation was the **batch executor** (`movie-executor/`: `validatePromptGraph` → Kahn `topoSort` → sequential handlers on one `ctx.jobs` `movie-exec` job). This section specifies its successor: a **per-node token dataflow (actor) runtime** driven by the DSH agent loop — one host-wide loop multiplexing every chatroom, with **one room = one session = one workspace directory = one dedicated agent bot** (the §4 isolation boundary). As built, the runtime lives in `movie-executor/dataflow/` (`types.ts` node cells, `engine.ts` scheduler/termination, `cores.ts` handler-adapter cores, `badges.ts` server-side badge aggregation, `runner.ts` Leg B envelope + `EXEC_RUNTIME` routing). The §7.9 parity gate passed, so the default flipped: `handlePromptPost` routes acyclic graphs to the dataflow runtime unless `DSH_EXEC_RUNTIME=batch`; the batch walk stays as the escape hatch for exactly one release, then it is deleted. Control-flow nodes (§7.5), the token journal (§7.8), and the tool-step sandbox (§7.7) are deferred — `topo.ts` still rejects every cycle behind a dormant `GUARDED_CYCLES_ADMITTED = false` rule.
+
+### 7.1 Division of labor (as-built, unchanged by this design)
+
+- **Studio canvas = authoring + populate only.** The client creates the graph (Vue Flow → Leg C `workflow/put`, revision-gated host-only writes, §4) and populates intermediate content during runs (Leg B badges via `useExecStatus`, inspector outputs, Cache cards via `cache/get`). No node semantics live in the browser; the only execution-adjacent client code is the `workflowToPrompt` flatten and the `POST /comfy/api/prompt` submit.
+- **Server = execution.** Every graph node runs inside the host agent loop; the room workspace dir is the only state boundary (draft/commit history, `artifacts/`, the §7.8 token journal).
+
+### 7.2 Node model — three components
+
+| Component | Definition | As-built counterpart | Delta |
+|---|---|---|---|
+| (1) inbound priority queue | every fan-in delivery enqueues a **token**; position = priority; multiple tokens from the same edge allowed | none — the batch walk pulls upstream values from the run's output table when Kahn reaches the node | push model; per-token priority (bundle order, QoS) |
+| (2) outbound pub-sub cache | each response is appended to the node's ordered result list; an event publishes on every fan-out edge asking downstream to pull into its inbound queue | ephemeral per-run output table; a persistent card list exists **only** on the Cache node | generalized: **every node's outbound cache is a Cache-style card list** (one card per response token) |
+| (3) agent core, 5 steps | bind → assemble prompt → remote model → local tool → assemble + cache response | runner deps (`roomId`, workspace store, notifier); handlers; `ctx.llm`/providers; `cache.append` + Leg B `executed` | per token; skill prose rides **inside** the token (no retrieval step); the tool step is new (§7.7) |
+
+Agent-core steps: **1** bind the token to the room session, the room bot, and the room workspace dir; **2** assemble the prompt from the token's pieces + widget values + inline skill prose; **3** send it to the remote model over HTTPS (the §6 delegation rows are unchanged); **4** run local tools per the model's instruction — sandboxed only (§7.7); **5** assemble model output + tool result into the response, append it to the outbound cache, and emit the per-token Leg B `executed` frame. **Deterministic classes** (sources, Cache, Effect, Save Output) skip steps 3–4: their core is today's pure handler, so the runtime degrades to batch semantics per token.
+
+### 7.3 Token schema and the bundle-as-token invariant
+
+`{ tokenId, runId (= prompt_id), srcNode, srcSlot?, dstNode, dstSlot, priority, pieces: [{artifact, type, role?, bundle?}], skillProse?, seed?, attempt, idempotencyKey }` (`protocol/src/token.ts`). **One storyboard bundle = one token** (two images + two texts travel as one message's pieces): pairing is intrinsic to the message — no positional stride, no zip-by-tag, no cross-card alignment. The inbound priority queue gives "one by one" ordering; pub-sub gives fan-out; a Cache node's outbound cache keeps the card = bundle invariant and the `cache/get|reorder|delete` Leg C surface unchanged.
+
+As-built refinements: `srcSlot` (added at implementation time) carries the producer's output-slot index so a firing's core resolves multi-output producers exactly; it is absent on internal seed tokens (`{runId}:seed:{nodeId}` on the `*` seed slot that boot input-less sources). Fan-out is **notify-all-links + pointer pull** — every outbound edge gets a delivery event, and the downstream core pulls the artifacts from the popped tokens (no topic subscriptions). A slot fed by *k* links fires per **wave** (zip of one token per link, preserving batch parity); a single-link slot fires per token, so a multi-piece Cache-replay token streams bundle-by-bundle.
+
+Bundle metadata (df13, as built): multi-piece emissions are stamped (`stampBundleRoles`, protocol) with the bundle index + canonical `PIECE_ROLE`s — untagged IMAGE pieces become `FIRST`/`LAST` positionally (extras stay untagged so validation fails loudly), untagged TEXT pieces become `PROMPT`; explicit producer tags always win. A Cache replay preserves each card piece's persisted `sourceType` as the piece `type`, so roles survive the round-trip through storage. The **VideoGenerator i2v core** consumes one bundle token per firing and shape-validates it before any model call (`validateI2vBundle`: exactly one `FIRST` + one `LAST` image + ≥1 prompt text, every violation reported); a malformed bundle fails the run with a diagnostic naming the producer — never a silent wrong-frame render. Text-only multi-piece bundles stay unvalidated (legitimate t2v prompt material).
+
+Bundle *production* (df18, Variant A, as built): the bundle vocabulary is now shared by **both** runtimes through the one D4 handler registry, so batch and dataflow speak identical tags. The **ImageGenerator** gains a `frameRole` widget (`''`/`FIRST`/`LAST`); when pinned, its handler runs a *storyboard loop* — one image per linked prompt, rendered sequentially through the media seam, each frame stamped `{bundle: i, role: frameRole}` and returned as the handler's `pieces`. The dataflow core emits those tagged pieces **verbatim as one token** (never re-flattened by `emissionsOf`, which would collapse the multi-bundle set into bundle 0), so a downstream variadic slot still fires on a single wave and pulls every tagged piece. The **Cache** gains a `policy` widget (`append`/`assemble`); `assemble` zips the arriving pieces **by bundle tag** into one card per bundle — untagged arrivals (a prompt list, shared skill prose) *broadcast* to every bundle, TEXT pieces without a role become `PROMPT`, and each assembled bundle is shape-validated with the *same* `validateI2vBundle` before anything is stored, so a malformed bundle fails loudly at the Cache (`Cache assemble: bundle N failed shape validation: …`) rather than rendering a wrong frame downstream. On the dataflow path an assembled cache replays **one token per card** (`priority: -index`), so the VideoGenerator fires once per bundle. New seams: `NodeHandlerContext.resolvePieces(sourceId, slotIndex)` (batch: a `piecesByNode` table; dataflow: the popped token's pieces) and `NodeHandlerOutput.pieces`.
+
+### 7.4 Scheduling, loops, termination
+
+- One host loop multiplexes rooms; **per-room serialization is preserved** (§4). Token concurrency across nodes/rooms is bounded by a worker pool (the P8-M9 bounded-concurrency precedent).
+- A node fires when its inbound queue is non-empty, popping the highest priority first.
+- **Back-edges are admissible only on this runtime**: static Kahn (`topo.ts`) keeps rejecting cycles for the batch path; a cyclic graph is accepted only when every cycle passes through an explicit Loop/Switch guard (§7.5).
+- **Termination**: a run settles ⇔ every inbound queue empty ∧ zero in-flight tokens ∧ zero pending provider/tool calls; plus a per-run wall-clock watchdog and per-run budgets (max tokens, max model calls per node). A budget breach settles the job `failed` with `execution_error` — never a hang.
+- **Loop guard**: a back-edge token carries a monotonically decreasing budget or an explicit Switch condition; the Loop node re-enqueues only while the guard holds — practical termination even though the graph is Turing-complete (§7.5).
+
+### 7.5 Control-flow nodes and expressive power
+
+- **Switch** (if-else / multi-way on token fields), **Loop** (guarded back-edge), **Subroutine** (node group compiled to a callable subgraph with token in/out), **Import** (pull a subroutine graph from the room workspace or a catalog).
+- **Computability**: Loop + Switch + unbounded outbound caches encode a Minsky two-counter machine (counter = cache length; increment = append; decrement = consume; Switch = zero-test) ⇒ **Turing-complete**, the same computable class as Python/JS. Deliberately coarse: nodes are LLM/media/room operations; fine-grained logic stays in out-of-process skills/adapters — **Import resolves code to adapters, never to inline execution**, and general-purpose nodes gain no script slots.
+- Admission extends `validatePromptGraph`: every cycle must contain exactly one Loop/Switch guard; subroutine arity must match its call sites.
+
+### 7.6 Leg B envelope per token and client paint
+
+Envelope shape unchanged (`status/queued/execution_start/executing/progress/executed/execution_success/execution_error/execution_interrupted`) but **per token**: `executing{node, token}`, `progress{node, value: doneTokens, max: expectedTokens}`, `executed{node, token, output}`. **Badge aggregation happens server-side before broadcast** (the client stays dumb; `useExecStatus` unchanged): error if any token errored; running while any token is in flight; success when every expected token executed. `expectedTokens` is an admission-time estimate, revised dynamically as Loop guards fire (the client already tolerates `max` updates).
+
+As-built note: the envelope stayed **additive** — `executing/progress/executed/execution_error` keep their batch field semantics (`progress` still reports `value: percent, max: 100`) and gain an optional `token` id; the done/expected badge aggregation lives in `dataflow/badges.ts` (per-node `{status, doneTokens, expectedTokens}`, error sticky) and will feed the richer §7.6 paint when the client opts in. Exactly one `execution_error` is broadcast per run (first failure wins); dataflow-only terminal outcomes surface as honest errors — `DataflowBudgetError` on budget breach, `DataflowDeadlockError` (with residual queue listing) when nothing can fire — never a hang or a fake success.
+
+### 7.7 Security of the tool step
+
+Step 4 executes **only as a sandboxed OS child** (same discipline as MCP tools, architecture §9.2): no credentials in the child env, scratch-dir-only filesystem, CPU/mem/wall caps, every invocation journaled to the append-only session log. Enabling tool-bearing nodes in a room is **host-seat gated**. No in-process eval anywhere; custom code enters only through out-of-process skills/adapters (Phase 7 D9) or an Import of a sandboxed subroutine.
+
+### 7.8 Determinism, replay, cost, fairness
+
+- **Token journal**: per-run append-only trace in the room workspace dir — every token hop, model call (prompt hash + response), tool call (command + exit + stdout hash). Replay re-emits journaled outputs; only unjournaled steps re-execute.
+- Seeds ride in tokens; providers stay pure functions of (template, inputs, seed) per §6.
+- **Fairness**: the host loop schedules rooms round-robin so one runaway storyboard cannot starve other rooms; the §7.4 budgets bound cost.
+
+### 7.9 Migration and coexistence with the batch executor
+
+- Admission unchanged: `handlePromptPost` → validate → route: acyclic graphs run on batch or dataflow by config flag; **cyclic graphs are dataflow-only**.
+- **Parity gate**: the `verify-movie-executor` lifecycle suite must pass identically on both runtimes (same frames, same outputs, same room echoes), plus a 200-node stress run on the dataflow path; only then does the default flag flip.
+- **Client untouched**: same `/prompt` admission, same Leg B envelope, same Leg C surfaces — the Studio Run button and badge paint work through the cutover unchanged.
+
+**Cutover record (2026-08-09):** the parity gate passed — the live `verify-movie-executor` suite produced *identical* results on both runtimes, including the same four live-LLM failures with identical detail strings (common-mode environmental: Bailian `403 AccessDenied.Unpurchased` on the text-agent model — account/model eligibility, not a runtime defect; pending on the key). Structural parity is by construction: the dataflow cores (`cores.ts`) wrap the same D4 `NodeHandler` registry through a token-backed `resolve`, so there is exactly one node implementation. Offline: `scripts/verify-dataflow-engine.ts` (65 checks: scheduler, zip waves, priority, budgets, deadlock, real handler cores, Leg B envelope, badges, flag routing, bundle stamping/validation, the i2v core, and the df18 storyboard-loop + Cache-assemble zip on both runtimes) and `scripts/verify-dataflow-stress.ts` (13 checks: 200-node/480-delivery graph in ≤9 ms at pool 1 and 4, two-room round-robin fairness, 500-token ordered stream) both green; npm aliases `verify:dataflow` / `verify:dataflow-stress`. The default flag is now flipped (`execRuntimeFromEnv`: unset → dataflow; `DSH_EXEC_RUNTIME=batch` opts out; `DSH_EXEC_CONCURRENCY` pins the firing pool — parity runs use 1). The batch walk is deleted after one release.
+
+### 7.10 Open questions
+
+Priority ageing vs starvation; exactly-once vs at-least-once + idempotency on pub-sub redelivery; backpressure policy for bounded inbound queues (shed vs block upstream); `expectedTokens` estimation for loop-heavy graphs; which node classes earn a full agent core (steps 3–4) vs a pure handler core.
+
+## 8. Milestones
 
 - **P3-M1**: bridge extension inside ComfyUI iframe implementing §3 contract v1; conformance e2e test (boot protocol + postMessage handshake); DSH host serving the pinned frontend build with the minimal backend subset (session-cookie auth).
 - **P3-M2**: movie-step LiteGraph node types + manual edit persistence round-trip (edit → server store → reload convergence).
@@ -89,7 +160,7 @@ Explicitly NOT copied from vidsay: `responder.ts` (pi-brain), better-auth wiring
   - Deferred: live member draft-sharing (members currently see only committed HEAD + role, not the host's uncommitted draft); structured/graph diffing (history stores whole snapshots, not deltas); durable Matrix room-state consensus for the host seat (the host is resolved from power levels on demand rather than persisted as a governance event). LiteGraph's blank-canvas rendering in headless Chromium is an environmental limitation — governance chrome + the 200-node data path are fully verified; node-pixel paint is not asserted in-browser.
 - **P3-M6**: hardening, Playwright E2E of chat→graph flows, design-doc update; Phase 4 kickoff (asset repository lineage painted onto canvas).
 
-## 8. Risks
+## 9. Risks
 
 | Risk | Mitigation |
 |---|---|
@@ -100,7 +171,7 @@ Explicitly NOT copied from vidsay: `responder.ts` (pi-brain), better-auth wiring
 | iframe perf on large graphs | group collapse, lazy status paint, 200-node stress gate |
 | GPL boundary | embed only; zero ComfyUI code vendored (unchanged from Phase 2) |
 
-## 9. Phase 4 Addendum — Vue Flow canvas port (Path B) — ✅ DONE (2026-08-09)
+## 10. Phase 4 Addendum — Vue Flow canvas port (Path B) — ✅ DONE (2026-08-09)
 
 Phase 4 replaced the embedded ComfyUI-iframe LiteGraph editor (§3) with an **in-app Vue Flow canvas**, taking the risk-table fallback "Vue Flow" (Risks row 1). This is **Path B**: the three backend legs are unchanged — Leg A (Matrix/Synapse chat), Leg B (ComfyUI-protocol execution + `execPainted` status), Leg C (DSH gateway RPC + WS mux, server-authoritative `WorkflowGraph`) all stay exactly as shipped in Phase 3. Only the client canvas *view* and the app *shell* were ported from vidsay.
 

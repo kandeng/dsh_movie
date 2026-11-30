@@ -21,7 +21,7 @@
  * @module dsh-movie-gateway/movie-executor/runner
  */
 
-import type { CacheCard, ExecMessage, PromptGraph, PromptGraphNode } from '@dsh-movie/protocol'
+import type { CacheCard, ExecMessage, PromptGraph, PromptGraphNode, TokenPiece } from '@dsh-movie/protocol'
 import type { JobHooks, JobId, JobOutcome, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { MediaProvider } from './media-provider.ts'
 import type { CacheArrival } from '../workspace-store.ts'
@@ -180,6 +180,10 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
         const executed: string[] = []
         /** Per-run output table: `nodeId -> slotIndex -> artifact` (D4). */
         const outputsByNode = new Map<string, unknown[]>()
+        // df18: per-run piece table — the bundle/role-tagged pieces a node's
+        // handler produced (the storyboard loop), so a downstream Cache
+        // `assemble` can zip by TAG instead of arrival order.
+        const piecesByNode = new Map<string, readonly TokenPiece[]>()
         // Cache card persistence is room-scoped: capture both once so the
         // per-node ctx closures see narrowed consts (no non-null assertions).
         const cacheStore = deps.cache
@@ -250,6 +254,8 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                   const sourceType = graph[sourceId]?.class_type
                   return sourceType === undefined ? undefined : outputSlotSchema(sourceType, slotIndex)?.type
                 },
+                // df18: tagged output pieces for the Cache `assemble` policy.
+                resolvePieces: (sourceId: string): readonly TokenPiece[] | undefined => piecesByNode.get(sourceId),
                 availability: deps.availability,
                 ...(deps.stepText === undefined ? {} : { text: deps.stepText }),
                 media: deps.mediaProvider,
@@ -277,6 +283,7 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
               }
               const result = await handler.run(ctx)
               outputsByNode.set(id, result.outputs)
+              if (result.pieces !== undefined) piecesByNode.set(id, result.pieces)
               const modality = modalityOf(currentType)
               let artifact = result.artifact ?? ''
               let contentRef: Record<string, unknown> | undefined
