@@ -73,14 +73,14 @@ import { objectInfoFromMovieNodes } from './movie-executor/registry.ts'
 // Activation: registers the built-in functional-node handlers (Phase-5 D1/D4).
 import './movie-executor/adapters/index.ts'
 import { validatePromptGraph } from './movie-executor/validate.ts'
-import { topoSort } from './movie-executor/topo.ts'
+import { topoSort, topoSortGuarded } from './movie-executor/topo.ts'
 import { startPromptJob, type StepTextGenerator } from './movie-executor/runner.ts'
 import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dataflow/runner.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
-import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills } from './skill-import.ts'
+import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
 import type { MovieGatewayInfo } from './types.ts'
 import type { CanvasScriptAgent, CanvasGenerateResult } from './canvas-agent.ts'
@@ -1736,11 +1736,23 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       sendRaw(res, 400, { error: 'invalid_prompt', message: 'prompt graph failed validation', node_errors: validation.nodeErrors })
       return
     }
-    const sorted = topoSort(prompt)
+    // df12 cutover: the token dataflow runtime (Phase 3 §7) is the DEFAULT;
+    // DSH_EXEC_RUNTIME=batch opts a host back onto the legacy walk. The runtime
+    // is resolved ONCE here (it also picks the cycle-admission sort below) and
+    // reused at job admission.
+    const { runtime, concurrency } = execRuntimeFromEnv()
+    // df14c: the dataflow runtime admits Loop-GUARDED cycles — a recurrence
+    // bounded by per-run budgets (maxTokens / watchdog) and an imported exit
+    // guard — by excluding the Loop `feedback` back-edges before the sort. The
+    // batch walk has no firing budgets, so it keeps rejecting EVERY cycle. An
+    // UNGUARDED cycle fails the guarded sort too and is rejected on both.
+    const sorted = runtime === 'dataflow' ? topoSortGuarded(prompt) : topoSort(prompt)
     if (!sorted.ok) {
       sendRaw(res, 400, {
         error: 'invalid_prompt',
-        message: 'prompt graph has a cycle',
+        message: runtime === 'dataflow'
+          ? 'prompt graph has an unguarded cycle (a recurrence must thread a Loop guard)'
+          : 'prompt graph has a cycle',
         node_errors: { '': { class_type: '', errors: [`cycle detected among nodes: ${sorted.cycle.join(', ')}`] } },
       })
       return
@@ -1780,6 +1792,16 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           executeNodeSkills({ roomId, runner: movieMarket, workspace: workflowStore }, node)
       : undefined
 
+    // df14: arm the control-node boolean condition seam under the same guard (a
+    // market bridge + a room). A Switch/Loop runs its imported condition skill
+    // out-of-process (§7.7 — never in-graph eval) and reduces the output to a
+    // boolean; the market gates trust + consent, and an unrunnable skill degrades
+    // to a fail-safe default with a note rather than failing the run (R3).
+    const controlVerdict = movieMarket !== undefined && roomId !== ''
+      ? (node: PromptGraphNode, args: Readonly<Record<string, unknown>>): Promise<{ value: boolean; note: string }> =>
+          runControlVerdict({ roomId, runner: movieMarket, workspace: workflowStore }, node, args)
+      : undefined
+
     if (jobs !== undefined) {
       try {
         const execDeps = {
@@ -1789,6 +1811,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           ...(stepText === undefined ? {} : { stepText }),
           ...(resolveSkills === undefined ? {} : { resolveSkills }),
           ...(executeSkills === undefined ? {} : { executeSkills }),
+          ...(controlVerdict === undefined ? {} : { controlVerdict }),
           availability: executorAvailability,
           ...(roomId === '' ? {} : { roomId }),
           cache: workflowStore,
@@ -1798,12 +1821,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           number,
           label: `movie-exec prompt ${number}`,
         }
-        // df12 cutover: the token dataflow runtime (Phase 3 §7) is the DEFAULT.
-        // DSH_EXEC_RUNTIME=batch opts a host back onto the legacy walk — the
-        // escape hatch lives for exactly one release, then the batch path goes.
-        // The graph is already validated + acyclic, so BOTH runtimes accept it
-        // identically — the flag only picks the executor.
-        const { runtime, concurrency } = execRuntimeFromEnv()
+        // df12 cutover: the runtime resolved above picks the executor. The
+        // graph is already validated and (per the runtime's sort) orderable,
+        // so both paths accept it — the flag only selects the walk.
         const jobId = runtime === 'dataflow'
           ? startDataflowPromptJob({ ...execDeps, ...(concurrency === undefined ? {} : { concurrency }) }, prompt, sorted.order)
           : startPromptJob(execDeps, prompt, sorted.order)

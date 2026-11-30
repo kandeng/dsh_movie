@@ -36,6 +36,8 @@ import type { RunPromptDeps } from '../runner.ts'
 import { createBadgeTracker } from './badges.ts'
 import { createMovieCoreFactory } from './cores.ts'
 import { runDataflow, type DataflowEventSink, type DataflowOutcome } from './engine.ts'
+import { createSubroutineRunner } from './subroutine-runner.ts'
+import type { SubroutineResolver } from '../subroutine.ts'
 import type { RunBudgets } from './types.ts'
 
 /** The job-surface subset the pure driver needs (the real `Job` satisfies it). */
@@ -52,6 +54,11 @@ export interface RunDataflowPromptDeps extends RunPromptDeps {
   budgets?: RunBudgets | undefined
   /** Cross-node firing pool cap (1 = deterministic serial order). */
   concurrency?: number | undefined
+  /**
+   * df17b: resolve an Import node's named subroutine (room workspace/catalog).
+   * Absent → an Import fails loudly (no silent pass-through).
+   */
+  resolveSubroutine?: SubroutineResolver | undefined
 }
 
 /** Defaults: enough headroom for real runs, tight enough to never hang a room. */
@@ -199,6 +206,23 @@ export async function runDataflowPrompt(
     },
   }
 
+  const budgets = deps.budgets ?? DEFAULT_DATAFLOW_BUDGETS
+  // df17b: wire the Import node's subroutine runner (a nested token engine over
+  // the compiled sub-graph). The resolver (room workspace / catalog) stays
+  // optional; absent it an Import fails loudly rather than passing tokens thru.
+  const runSubroutine = createSubroutineRunner({
+    budgets,
+    ...(deps.concurrency === undefined ? {} : { concurrency: deps.concurrency }),
+    ...(deps.resolveSkills === undefined ? {} : { resolveSkills: deps.resolveSkills }),
+    ...(deps.executeSkills === undefined ? {} : { executeSkills: deps.executeSkills }),
+    ...(deps.controlVerdict === undefined ? {} : { controlVerdict: deps.controlVerdict }),
+    ...(deps.cache === undefined ? {} : { cacheStore: deps.cache }),
+    ...(deps.roomId === undefined ? {} : { roomId: deps.roomId }),
+    ...(deps.notifier === undefined ? {} : { notifier: deps.notifier }),
+    ...(deps.resolveSubroutine === undefined ? {} : { resolveSubroutine: deps.resolveSubroutine }),
+    log: (line): void => job.append(line, { channel: 'log' }),
+  })
+
   const outcome: DataflowOutcome = await runDataflow({
     graph,
     runId: promptId,
@@ -206,9 +230,12 @@ export async function runDataflowPrompt(
       graph,
       ...(deps.resolveSkills === undefined ? {} : { resolveSkills: deps.resolveSkills }),
       ...(deps.executeSkills === undefined ? {} : { executeSkills: deps.executeSkills }),
+      ...(deps.controlVerdict === undefined ? {} : { controlVerdict: deps.controlVerdict }),
       ...(deps.cache === undefined ? {} : { cacheStore: deps.cache }),
       ...(deps.roomId === undefined ? {} : { roomId: deps.roomId }),
       ...(deps.notifier === undefined ? {} : { notifier: deps.notifier }),
+      ...(deps.resolveSubroutine === undefined ? {} : { resolveSubroutine: deps.resolveSubroutine }),
+      runSubroutine,
       log: (line): void => job.append(line, { channel: 'log' }),
     }),
     seams: {
@@ -216,7 +243,7 @@ export async function runDataflowPrompt(
       ...(deps.stepText === undefined ? {} : { text: deps.stepText }),
       media: deps.mediaProvider,
     },
-    budgets: deps.budgets ?? DEFAULT_DATAFLOW_BUDGETS,
+    budgets,
     ...(deps.roomId === undefined ? {} : { roomId: deps.roomId }),
     signal,
     sink,

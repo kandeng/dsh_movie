@@ -27,6 +27,7 @@
     "verify:gateway": "node scripts/verify-gateway.ts",
     "verify:comfy": "node scripts/verify-comfy.ts",
     "verify:dataflow": "node scripts/verify-dataflow-engine.ts",
+    "verify:groups": "node scripts/verify-groups.ts",
     "verify:dataflow-stress": "node scripts/verify-dataflow-stress.ts"
   },
   "dependencies": {

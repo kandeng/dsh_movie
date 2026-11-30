@@ -22,6 +22,9 @@ import { createMovieCoreFactory } from '../plugins/dsh-movie-gateway/src/movie-e
 import { handlerFor } from '../plugins/dsh-movie-gateway/src/movie-executor/registry.ts'
 import { runDataflowPrompt, execRuntimeFromEnv, type DataflowJobHooks, type RunDataflowPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/runner.ts'
 import { createBadgeTracker } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/badges.ts'
+import { topoSort, topoSortGuarded } from '../plugins/dsh-movie-gateway/src/movie-executor/topo.ts'
+import { compileSubroutine, checkSubroutineArity, type Subroutine } from '../plugins/dsh-movie-gateway/src/movie-executor/subroutine.ts'
+import { createSubroutineRunner } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/subroutine-runner.ts'
 // Side-effect import: registers the built-in D4 handlers (TextInput, Cache, …).
 import '../plugins/dsh-movie-gateway/src/movie-executor/adapters/index.ts'
 import type { CacheCardStore } from '../plugins/dsh-movie-gateway/src/movie-executor/runner.ts'
@@ -154,6 +157,69 @@ function slowCore(ms: number): NodeCore {
     async invoke(): Promise<CoreResult> {
       await sleep(ms)
       return { emissions: [], artifact: 'slow' }
+    },
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* df14b Loop fixtures: a request source, a group body, and a capture sink.    */
+/* The Loop itself runs as the REAL stateful core (createMovieCoreFactory);    */
+/* these stand in for the graph the Loop drives, so a test can assert exactly  */
+/* what the group received (order + threaded feedback) and what the Loop's     */
+/* `result` output carried.                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** Emits a fixed request set (each with its own priority) once, on slot 0. */
+function requestSourceCore(requests: ReadonlyArray<{ artifact: string; priority: number }>): NodeCore {
+  return {
+    usesModel: false,
+    usesTool: false,
+    async invoke(): Promise<CoreResult> {
+      return {
+        emissions: requests.map((request): TokenEmission => ({ slot: 0, pieces: [{ artifact: request.artifact }], priority: request.priority })),
+        artifact: `requests×${requests.length}`,
+      }
+    },
+  }
+}
+
+/** The "group body": logs each received request text, emits one result token
+ *  (which the graph feeds back to the Loop). */
+function groupBodyCore(received: string[]): NodeCore {
+  let pass = 0
+  return {
+    usesModel: false,
+    usesTool: false,
+    async invoke(input: CoreInput): Promise<CoreResult> {
+      const text = input.tokens.flatMap((token): string[] => token.pieces.map((piece): string => piece.artifact)).join('\n')
+      received.push(text)
+      pass++
+      return { emissions: [{ slot: 0, pieces: [{ artifact: `result-${pass}` }] }], artifact: `pass-${pass}` }
+    },
+  }
+}
+
+/** A terminal sink that captures every artifact it receives. */
+function captureSinkCore(captured: string[]): NodeCore {
+  return {
+    usesModel: false,
+    usesTool: false,
+    async invoke(input: CoreInput): Promise<CoreResult> {
+      captured.push(...input.tokens.flatMap((token): string[] => token.pieces.map((piece): string => piece.artifact)))
+      return { emissions: [], artifact: 'captured' }
+    },
+  }
+}
+
+/** A deterministic subroutine body node: echoes its bound argument as
+ *  `[echo] <text>` on slot 0 (df17b Import tests). */
+function subEchoCore(): NodeCore {
+  return {
+    usesModel: false,
+    usesTool: false,
+    async invoke(input: CoreInput): Promise<CoreResult> {
+      const text = input.tokens.flatMap((token): string[] => token.pieces.map((piece): string => piece.artifact)).join('\n')
+      return { emissions: [{ slot: 0, pieces: [{ artifact: `[echo] ${text}` }] }], artifact: 'echoed' }
     },
   }
 }
@@ -962,6 +1028,594 @@ async function main(): Promise<void> {
       'T24 failure names the bundle violation and V never fired',
       outcome.status === 'failed' && outcome.message.includes('Cache assemble') && outcome.message.includes('LAST') && !recorder.executing.includes('V'),
       outcome.status === 'failed' ? outcome.message : '',
+    )
+  }
+
+  // T25 — df14a Switch (true verdict): the real control handler routes the
+  // incoming token down ONLY the `true` output (slot 0). The `false` branch
+  // (slot 1) never receives a token, so its sink stays inactive and the run
+  // still settles `completed` — an un-fired branch is NOT a deadlock residual
+  // (residuals count QUEUED tokens only).
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'go' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0] } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+    })
+    const verdictArgs: Array<Record<string, unknown>> = []
+    let switchArtifact = ''
+    const recorder = makeRecorder()
+    const sink: DataflowEventSink = {
+      ...recorder,
+      tokenExecuted(nodeId: string, token: ExecToken, result: CoreResult): void {
+        recorder.tokenExecuted(nodeId, token, result)
+        if (nodeId === 'S') switchArtifact = result.artifact ?? ''
+      },
+    }
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t25',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t25',
+        controlVerdict: async (_node, args): Promise<{ value: boolean; note: string }> => {
+          verdictArgs.push({ ...args })
+          return { value: true, note: '' }
+        },
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink,
+      concurrency: 1,
+    })
+    check('T25 Switch true-verdict run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T25 the true branch fired and the false branch stayed inactive',
+      recorder.executed.includes('A') && !recorder.executed.includes('B'),
+      JSON.stringify(recorder.executed),
+    )
+    check(
+      'T25 the condition seam saw the routed token text',
+      verdictArgs.length === 1 && verdictArgs[0]?.['input'] === 'go',
+      JSON.stringify(verdictArgs),
+    )
+    check('T25 the Switch artifact names the chosen branch', switchArtifact === '[switch true] go', switchArtifact)
+  }
+
+  // T26 — df14a Switch (false verdict): the token routes down ONLY the `false`
+  // output (slot 1); the condition skill's lifecycle note reaches the job log
+  // (a verdict is never a hard failure — R3 fail-safe).
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'stop' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0] } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+    })
+    const logLines: string[] = []
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t26',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t26',
+        controlVerdict: async (): Promise<{ value: boolean; note: string }> => ({ value: false, note: 'condition unmet' }),
+        log: (line: string): void => {
+          logLines.push(line)
+        },
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T26 Switch false-verdict run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T26 the false branch fired and the true branch stayed inactive',
+      recorder.executed.includes('B') && !recorder.executed.includes('A'),
+      JSON.stringify(recorder.executed),
+    )
+    check(
+      'T26 the lifecycle note reached the job log',
+      logLines.some((line): boolean => line.includes('[control]') && line.includes('condition unmet')),
+      JSON.stringify(logLines),
+    )
+  }
+
+  // T27 — df14a Switch default: with NO controlVerdict seam wired (offline / no
+  // market+room) the token passes through `true`, so an unconfigured Switch
+  // behaves as an inert wire (documented default, never a thrown failure).
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'inert' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0] } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t27',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t27' }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T27 unconfigured Switch run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T27 with no condition seam the Switch defaults to the true branch',
+      recorder.executed.includes('A') && !recorder.executed.includes('B'),
+      JSON.stringify(recorder.executed),
+    )
+  }
+
+  // T28 — df14a multi-match: two INDEPENDENT Switches in one run, each fed by
+  // its own source, both verdict true → BOTH true-branches fire and neither
+  // false-branch does. The verdict resolves once per node; routing stays
+  // per-token, so parallel control nodes never cross-talk.
+  {
+    const graph = graphOf({
+      T1: { classType: 'TextInput', inputs: { text: 'one' } },
+      T2: { classType: 'TextInput', inputs: { text: 'two' } },
+      S1: { classType: 'Switch', inputs: { in: ['T1', 0] } },
+      S2: { classType: 'Switch', inputs: { in: ['T2', 0] } },
+      A1: { classType: 'SaveOutput', inputs: { media: ['S1', 0] } },
+      B1: { classType: 'SaveOutput', inputs: { media: ['S1', 1] } },
+      A2: { classType: 'SaveOutput', inputs: { media: ['S2', 0] } },
+      B2: { classType: 'SaveOutput', inputs: { media: ['S2', 1] } },
+    })
+    let verdictCalls = 0
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t28',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t28',
+        controlVerdict: async (): Promise<{ value: boolean; note: string }> => {
+          verdictCalls++
+          return { value: true, note: '' }
+        },
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T28 two independent Switches complete', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T28 both true-branches fired and neither false-branch did',
+      recorder.executed.includes('A1') &&
+        recorder.executed.includes('A2') &&
+        !recorder.executed.includes('B1') &&
+        !recorder.executed.includes('B2'),
+      JSON.stringify(recorder.executed),
+    )
+    check('T28 the condition seam resolved once per Switch', verdictCalls === 2, `calls=${String(verdictCalls)}`)
+  }
+
+  // T29 — df14b Loop recurrence: three requests arrive out of priority order;
+  // the Loop feeds them to the group ONE at a time in PRIORITY order, threading
+  // each pass result into the next request, and emits the final result on its
+  // `result` slot once the queue drains.
+  {
+    const received: string[] = []
+    const captured: string[] = []
+    const graph = graphOf({
+      R: { classType: 'ReqSource', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: ['R', 0], feedback: ['G', 0] } },
+      G: { classType: 'Group', inputs: { in: ['L', 0] } },
+      F: { classType: 'Final', inputs: { in: ['L', 1] } },
+    })
+    const testCores: Record<string, NodeCore> = {
+      // Emitted B,C,A but priorities (A=0 > B=-1 > C=-2) make the Loop process
+      // them A,B,C — proving the inbound priority queue orders the sequence.
+      ReqSource: requestSourceCore([
+        { artifact: 'req-B', priority: -1 },
+        { artifact: 'req-C', priority: -2 },
+        { artifact: 'req-A', priority: 0 },
+      ]),
+      Group: groupBodyCore(received),
+      Final: captureSinkCore(captured),
+    }
+    const movieFactory = createMovieCoreFactory({
+      graph,
+      cacheStore: makeCardStore(),
+      roomId: '!room:t29',
+      controlVerdict: async (): Promise<{ value: boolean; note: string }> => ({ value: true, note: '' }),
+    })
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t29',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Loop') return movieFactory(classType, nodeId)
+        const core = testCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T29 Loop recurrence completes', outcome.status === 'completed', JSON.stringify(outcome))
+    const firstLines = received.map((entry): string => entry.split('\n')[0] ?? '')
+    check(
+      'T29 the group saw all three requests one-at-a-time in priority order (A,B,C)',
+      JSON.stringify(firstLines) === JSON.stringify(['req-A', 'req-B', 'req-C']),
+      JSON.stringify(received),
+    )
+    check(
+      'T29 each pass after the first threaded the prior result',
+      (received[1] ?? '').includes('[prior 1] result-1') && (received[2] ?? '').includes('[prior 2] result-2'),
+      JSON.stringify(received),
+    )
+    check(
+      'T29 the final result was emitted once on the result slot',
+      JSON.stringify(captured) === JSON.stringify(['result-3']),
+      JSON.stringify(captured),
+    )
+  }
+
+  // T30 — df14b Loop guard: the imported boolean guard returns false once the
+  // first pass result feeds back, so the Loop exits early — only the first
+  // request reaches the group, and the final result is the last feedback.
+  {
+    const received: string[] = []
+    const captured: string[] = []
+    const guardCalls: Array<Record<string, unknown>> = []
+    const graph = graphOf({
+      R: { classType: 'ReqSource', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: ['R', 0], feedback: ['G', 0] } },
+      G: { classType: 'Group', inputs: { in: ['L', 0] } },
+      F: { classType: 'Final', inputs: { in: ['L', 1] } },
+    })
+    const testCores: Record<string, NodeCore> = {
+      ReqSource: requestSourceCore([
+        { artifact: 'req-A', priority: 0 },
+        { artifact: 'req-B', priority: -1 },
+        { artifact: 'req-C', priority: -2 },
+      ]),
+      Group: groupBodyCore(received),
+      Final: captureSinkCore(captured),
+    }
+    const movieFactory = createMovieCoreFactory({
+      graph,
+      cacheStore: makeCardStore(),
+      roomId: '!room:t30',
+      controlVerdict: async (_node, args): Promise<{ value: boolean; note: string }> => {
+        guardCalls.push({ ...args })
+        return { value: (args['iteration'] as number) < 1, note: 'guard tripped' }
+      },
+    })
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t30',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Loop') return movieFactory(classType, nodeId)
+        const core = testCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T30 guard-false Loop run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T30 only the first request reached the group before the guard stopped it',
+      received.length === 1 && (received[0] ?? '').startsWith('req-A'),
+      JSON.stringify(received),
+    )
+    check(
+      'T30 the guard saw the prior result and the final result was emitted once',
+      guardCalls.length === 1 && guardCalls[0]?.['input'] === 'result-1' && JSON.stringify(captured) === JSON.stringify(['result-1']),
+      JSON.stringify({ guardCalls, captured }),
+    )
+  }
+
+  // T31 — df14b Loop runaway: a self-feeding recurrence (the group result is
+  // wired back to BOTH the Loop's `in` and `feedback`, and the guard always
+  // continues) never drains, so the run's maxTokens budget stops it — no hang.
+  {
+    const received: string[] = []
+    const graph = graphOf({
+      R: { classType: 'ReqSource', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: [['R', 0], ['G', 0]], feedback: ['G', 0] } },
+      G: { classType: 'Group', inputs: { in: ['L', 0] } },
+    })
+    const testCores: Record<string, NodeCore> = {
+      ReqSource: requestSourceCore([{ artifact: 'seed-req', priority: 0 }]),
+      Group: groupBodyCore(received),
+    }
+    const movieFactory = createMovieCoreFactory({
+      graph,
+      cacheStore: makeCardStore(),
+      roomId: '!room:t31',
+      controlVerdict: async (): Promise<{ value: boolean; note: string }> => ({ value: true, note: '' }),
+    })
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t31',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Loop') return movieFactory(classType, nodeId)
+        const core = testCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: { maxTokens: 20, maxModelCallsPerNode: 10, wallClockMs: 5000 },
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check(
+      'T31 a runaway recurrence is stopped by the maxTokens budget (no hang)',
+      outcome.status === 'budget' && outcome.limit === 'maxTokens',
+      JSON.stringify(outcome),
+    )
+    check('T31 the runaway looped well past one pass before the budget tripped', received.length > 2, `passes=${String(received.length)}`)
+  }
+
+  // T32 — df14b Loop sequencer fallback: with NO feedback back-edge the Loop
+  // cannot recur, so it emits the whole request sequence on `out` in one pass
+  // (priority-ordered) plus its final result, then finishes.
+  {
+    const received: string[] = []
+    const captured: string[] = []
+    const graph = graphOf({
+      R: { classType: 'ReqSource', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: ['R', 0] } },
+      G: { classType: 'Group', inputs: { in: ['L', 0] } },
+      F: { classType: 'Final', inputs: { in: ['L', 1] } },
+    })
+    const testCores: Record<string, NodeCore> = {
+      ReqSource: requestSourceCore([
+        { artifact: 'req-B', priority: -1 },
+        { artifact: 'req-A', priority: 0 },
+        { artifact: 'req-C', priority: -2 },
+      ]),
+      Group: groupBodyCore(received),
+      Final: captureSinkCore(captured),
+    }
+    const movieFactory = createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t32' })
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t32',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Loop') return movieFactory(classType, nodeId)
+        const core = testCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T32 Loop sequencer fallback completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T32 the whole request sequence was emitted in priority order (A,B,C)',
+      JSON.stringify(received) === JSON.stringify(['req-A', 'req-B', 'req-C']),
+      JSON.stringify(received),
+    )
+    check(
+      'T32 the final result was emitted on the result slot',
+      captured.length === 1 && (captured[0] ?? '').includes('loop'),
+      JSON.stringify(captured),
+    )
+  }
+
+  // df14c — guarded-cycle admission. `topoSortGuarded` drops the Loop
+  // `feedback` back-edge so a Loop-guarded recurrence sorts as a residual DAG
+  // (the dataflow runtime path), while `topoSort` still rejects it (the batch
+  // path). An UNGUARDED cycle is rejected by BOTH sorts.
+  {
+    const guarded = graphOf({
+      S: { classType: 'TextInput', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: ['S', 0], feedback: ['G', 0] } },
+      G: { classType: 'TestEcho', inputs: { in: ['L', 0] } },
+    })
+    const strict = topoSort(guarded)
+    const loose = topoSortGuarded(guarded)
+    check('T33 a Loop-guarded recurrence is a cycle for the batch sort', !strict.ok, JSON.stringify(strict))
+    check(
+      'T33 the guarded sort admits the Loop recurrence as a residual DAG',
+      loose.ok && loose.order.length === 3,
+      JSON.stringify(loose),
+    )
+    check(
+      'T33 the guarded order keeps source → Loop → group',
+      loose.ok && loose.order.indexOf('S') < loose.order.indexOf('L') && loose.order.indexOf('L') < loose.order.indexOf('G'),
+      loose.ok ? JSON.stringify(loose.order) : 'n/a',
+    )
+
+    const unguarded = graphOf({
+      A: { classType: 'TestEcho', inputs: { in: ['B', 0] } },
+      B: { classType: 'TestEcho', inputs: { in: ['A', 0] } },
+    })
+    check('T33 an unguarded cycle is rejected by the batch sort', !topoSort(unguarded).ok, JSON.stringify(topoSort(unguarded)))
+    check('T33 an unguarded cycle is rejected by the guarded sort too', !topoSortGuarded(unguarded).ok, JSON.stringify(topoSortGuarded(unguarded)))
+
+    const acyclic = graphOf({
+      S: { classType: 'TextInput', inputs: {} },
+      L: { classType: 'Loop', inputs: { in: ['S', 0] } },
+      G: { classType: 'TestEcho', inputs: { in: ['L', 0] } },
+    })
+    const acyclicStrict = topoSort(acyclic)
+    const acyclicLoose = topoSortGuarded(acyclic)
+    check(
+      'T33 an acyclic graph sorts identically on both sorts',
+      acyclicStrict.ok && acyclicLoose.ok && JSON.stringify(acyclicStrict.order) === JSON.stringify(acyclicLoose.order),
+      `${JSON.stringify(acyclicStrict)} | ${JSON.stringify(acyclicLoose)}`,
+    )
+  }
+
+  // df17b — Subroutine compilation + Import node. A semantic group compiles to
+  // a callable sub-graph (entry binds argument tokens, exit yields results);
+  // the Import node runs it on a nested token engine, admitting only a call
+  // site whose arity matches.
+  {
+    // A host graph: external producer P → group{B} → external consumer X.
+    const host: PromptGraph = {
+      P: { class_type: 'ReqSource', inputs: {} },
+      B: { class_type: 'SubEcho', inputs: { in: ['P', 0] }, properties: { groupId: 0, groupTitle: 'Echoer' } },
+      X: { class_type: 'TestSink', inputs: { in: ['B', 0] } },
+    }
+    const sub = compileSubroutine(host, 0)
+    check('T34 compileSubroutine returns a subroutine for a known group', sub !== undefined, sub === undefined ? 'undefined' : sub.name)
+    check('T34 compileSubroutine returns undefined for an unknown group', compileSubroutine(host, 99) === undefined, 'group 99')
+    if (sub === undefined) throw new Error('T34 compilation failed unexpectedly')
+    check('T34 arity is one input / one output', sub.arity.inputs === 1 && sub.arity.outputs === 1, JSON.stringify(sub.arity))
+    check(
+      'T34 the entry member and the exit member are both B',
+      JSON.stringify(sub.entryNodes) === JSON.stringify(['B']) && JSON.stringify(sub.exitNodes) === JSON.stringify(['B']),
+      `entry=${JSON.stringify(sub.entryNodes)} exit=${JSON.stringify(sub.exitNodes)}`,
+    )
+    check(
+      'T34 the external inbound edge was redirected to a synthetic argument source',
+      JSON.stringify((sub.runGraph['B']?.inputs ?? {})['in']) === JSON.stringify(['__sub_in_0', 0]),
+      JSON.stringify(sub.runGraph['B']?.inputs),
+    )
+    check(
+      'T34 the synthetic argument source is present and input-less',
+      sub.runGraph['__sub_in_0']?.class_type === 'SubroutineInput' && Object.keys(sub.runGraph['__sub_in_0']?.inputs ?? {}).length === 0,
+      JSON.stringify(sub.runGraph['__sub_in_0']),
+    )
+    check(
+      'T34 the external producer/consumer are excluded from the run graph',
+      sub.runGraph['P'] === undefined && sub.runGraph['X'] === undefined,
+      Object.keys(sub.runGraph).join(','),
+    )
+    check('T34 the subroutine name defaults to the group title', sub.name === 'Echoer', sub.name)
+    const okArity = checkSubroutineArity(sub, 1)
+    const badArity = checkSubroutineArity(sub, 2)
+    check('T34 checkSubroutineArity accepts a matching call site', okArity.ok === true, JSON.stringify(okArity))
+    check(
+      'T34 checkSubroutineArity rejects a mismatch and names it',
+      badArity.ok === false && badArity.problem.includes('expects 1'),
+      JSON.stringify(badArity),
+    )
+
+    // The nested-run member factory: the subroutine body is one echo node.
+    const memberCoreFactory = (classType: string): NodeCore => {
+      if (classType === 'SubEcho') return subEchoCore()
+      throw new Error(`no member core for ${classType}`)
+    }
+    const resolveSubroutine = (name: string): Subroutine | undefined => (name === 'Echoer' ? sub : undefined)
+
+    /* -- T34 run: an Import calls the subroutine and emits its result ------ */
+    const captured: string[] = []
+    const runGraph = graphOf({
+      SRC: { classType: 'ReqSource', inputs: {} },
+      IMP: { classType: 'Import', inputs: { in: ['SRC', 0], subroutine: 'Echoer' } },
+      SINK: { classType: 'TestSink', inputs: { in: ['IMP', 0] } },
+    })
+    const runSubroutine = createSubroutineRunner({ budgets: BUDGETS, concurrency: 1, memberCoreFactory })
+    const runCores: Record<string, NodeCore> = {
+      ReqSource: requestSourceCore([{ artifact: 'hello', priority: 0 }]),
+      TestSink: captureSinkCore(captured),
+    }
+    const runMovieFactory = createMovieCoreFactory({ graph: runGraph, cacheStore: makeCardStore(), roomId: '!room:t34', resolveSubroutine, runSubroutine })
+    const runOutcome = await runDataflow({
+      graph: runGraph,
+      runId: 'verify-t34-run',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Import') return runMovieFactory(classType, nodeId)
+        const core = runCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T34 the Import run completes', runOutcome.status === 'completed', JSON.stringify(runOutcome))
+    check(
+      'T34 the subroutine echoed the bound argument out of the Import',
+      JSON.stringify(captured) === JSON.stringify(['[echo] hello']),
+      JSON.stringify(captured),
+    )
+
+    /* -- T34 mismatch: two arguments into an arity-1 subroutine ------------ */
+    const mismatchGraph = graphOf({
+      S1: { classType: 'ReqSource', inputs: {} },
+      S2: { classType: 'ReqSource2', inputs: {} },
+      IMP: { classType: 'Import', inputs: { in: [['S1', 0], ['S2', 0]], subroutine: 'Echoer' } },
+    })
+    const mismatchCores: Record<string, NodeCore> = {
+      ReqSource: requestSourceCore([{ artifact: 'a', priority: 0 }]),
+      ReqSource2: requestSourceCore([{ artifact: 'b', priority: 0 }]),
+    }
+    const mismatchMovieFactory = createMovieCoreFactory({ graph: mismatchGraph, cacheStore: makeCardStore(), roomId: '!room:t34m', resolveSubroutine, runSubroutine })
+    const mismatchOutcome = await runDataflow({
+      graph: mismatchGraph,
+      runId: 'verify-t34-mismatch',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Import') return mismatchMovieFactory(classType, nodeId)
+        const core = mismatchCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check(
+      'T34 an arity mismatch fails the run at the Import',
+      mismatchOutcome.status === 'failed' && mismatchOutcome.nodeId === 'IMP',
+      JSON.stringify(mismatchOutcome),
+    )
+    check(
+      'T34 the failure names the arity mismatch',
+      mismatchOutcome.status === 'failed' && mismatchOutcome.message.toLowerCase().includes('arity'),
+      mismatchOutcome.status === 'failed' ? mismatchOutcome.message : 'n/a',
+    )
+
+    /* -- T34 unresolved: an unknown subroutine name fails loudly ----------- */
+    const unresolvedGraph = graphOf({
+      SRC: { classType: 'ReqSource', inputs: {} },
+      IMP: { classType: 'Import', inputs: { in: ['SRC', 0], subroutine: 'Nope' } },
+    })
+    const unresolvedCores: Record<string, NodeCore> = { ReqSource: requestSourceCore([{ artifact: 'x', priority: 0 }]) }
+    const unresolvedMovieFactory = createMovieCoreFactory({ graph: unresolvedGraph, cacheStore: makeCardStore(), roomId: '!room:t34u', resolveSubroutine, runSubroutine })
+    const unresolvedOutcome = await runDataflow({
+      graph: unresolvedGraph,
+      runId: 'verify-t34-unresolved',
+      coreFactory: (classType: string, nodeId: string): NodeCore => {
+        if (classType === 'Import') return unresolvedMovieFactory(classType, nodeId)
+        const core = unresolvedCores[classType]
+        if (core === undefined) throw new Error(`no test core for ${classType}`)
+        return core
+      },
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check(
+      'T34 an unresolved subroutine name fails the run at the Import',
+      unresolvedOutcome.status === 'failed' && unresolvedOutcome.nodeId === 'IMP' && unresolvedOutcome.message.includes('unresolved subroutine'),
+      JSON.stringify(unresolvedOutcome),
     )
   }
 

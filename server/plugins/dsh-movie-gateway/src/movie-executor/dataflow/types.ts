@@ -228,6 +228,16 @@ export interface NodeCore {
   readonly usesModel: boolean
   /** True when this core may call a local tool (host-seat gate; df16). */
   readonly usesTool: boolean
+  /**
+   * df14b Loop — OR-readiness. When true the engine fires this node as soon as
+   * ANY linked input slot holds a token (popping one token per non-empty slot,
+   * best-effort) instead of the default zip-wave rule (every linked slot ready,
+   * one full wave per firing). This is what lets a control node re-fire on its
+   * own feedback wave: the Loop's `feedback` back-edge arrives alone after the
+   * group exit, with no matching `in` token, and must still trigger a firing.
+   * Absent/false keeps the existing zip-wave semantics for every other class.
+   */
+  readonly fireOnAny?: boolean | undefined
   /** Run one firing. Must reject (never hang) on malformed token shape. */
   invoke(input: CoreInput, binding: CoreBinding, seams: CoreSeams): Promise<CoreResult>
 }

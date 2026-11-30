@@ -469,12 +469,93 @@ function assembleCache(ctx: NodeHandlerContext, links: Array<[string, number]>):
   }
 }
 
+/**
+ * Build the handler for one control class (df14). A control node produces no
+ * artifact of its own: it forwards the incoming token down the branch an
+ * out-of-process boolean condition skill selects (§7.7 — never in-graph eval).
+ */
+function controlHandler(schema: MovieNodeSchema): NodeHandler {
+  return {
+    async run(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
+      if (schema.classType === 'Switch') return runSwitch(ctx)
+      if (schema.classType === 'Loop') return runLoop(ctx)
+      if (schema.classType === 'Import') return runImport(ctx)
+      throw new Error(`control node ${schema.classType} has no handler`)
+    },
+  }
+}
+
+/**
+ * The Switch node (df14a): resolve the incoming token, run the boolean
+ * condition skill, and forward the token down ONLY the matching output slot
+ * (`true` = slot 0, `false` = slot 1). The non-selected slot carries an empty
+ * artifact, which the runtimes' emission builder filters out, so exactly one
+ * branch fires — the emission `slot` is already the routing primitive, no engine
+ * change is needed.
+ *
+ * The verdict comes from the run's `controlVerdict` seam (an imported
+ * out-of-process skill). With no seam wired (offline) the token passes through
+ * `true`, so an unconfigured Switch behaves as a wire.
+ */
+async function runSwitch(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
+  const values = resolveSlotValues(ctx, ctx.inputs['in'])
+  const passthrough: unknown = values.length === 1 ? values[0] : values
+  const text = values
+    .map((entry): string => display(entry))
+    .filter((entry): boolean => entry !== '')
+    .join('\n\n')
+  // No seam (offline / no market+room) → pass-through `true` (an inert wire).
+  const verdict = ctx.controlVerdict === undefined ? true : await ctx.controlVerdict({ input: text })
+  const artifact = `[switch ${verdict ? 'true' : 'false'}] ${text}`
+  const outputs: unknown[] = verdict ? [passthrough, ''] : ['', passthrough]
+  return { outputs, artifact, media: 'canned' }
+}
+
+/**
+ * The Loop node on the BATCH runtime (df14b). The batch walk holds no per-node
+ * firing state and rejects every cycle (df14c keeps guarded-cycle admission
+ * dataflow-only), so a Loop here degenerates to a passthrough: the request
+ * sequence forwards to `out` (slot 0) with no recurrence and an empty `result`
+ * (slot 1, filtered out by the emission builder). The real stateful
+ * orchestrator — one request per pass, feedback threading, the boolean exit
+ * guard — lives in the dataflow core (`dataflow/cores.ts`), the only runtime
+ * that admits the guarded `feedback` back-edge.
+ */
+function runLoop(ctx: NodeHandlerContext): NodeHandlerOutput {
+  const values = resolveSlotValues(ctx, ctx.inputs['in'])
+  const passthrough: unknown = values.length === 1 ? values[0] : values
+  const text = values
+    .map((entry): string => display(entry))
+    .filter((entry): boolean => entry !== '')
+    .join('\n\n')
+  return { outputs: [passthrough, ''], artifact: `[loop passthrough] ${text}`, media: 'canned' }
+}
+
+/**
+ * The Import node on the BATCH runtime (df17b). Calling a compiled subroutine
+ * needs the nested token engine + entry/exit binding, which only the dataflow
+ * runtime provides (`dataflow/subroutine-runner.ts`), so the deprecated batch
+ * walk degenerates to a passthrough of the argument tokens on `out`. The real
+ * subroutine call — arity-checked, adapter-resolved, never inline code (§7.7) —
+ * lives in the dataflow Import core.
+ */
+function runImport(ctx: NodeHandlerContext): NodeHandlerOutput {
+  const values = resolveSlotValues(ctx, ctx.inputs['in'])
+  const passthrough: unknown = values.length === 1 ? values[0] : values
+  const text = values
+    .map((entry): string => display(entry))
+    .filter((entry): boolean => entry !== '')
+    .join('\n\n')
+  return { outputs: [passthrough], artifact: `[import passthrough] ${text}`, media: 'canned' }
+}
+
 /** Build the handler for one functional class by family dispatch (D4). */
 function handlerForSchema(schema: MovieNodeSchema): NodeHandler {
   switch (schema.family) {
     case 'source': return sourceHandler(schema)
     case 'generator': return generatorHandler(schema)
     case 'combiner': return combinerHandler(schema)
+    case 'control': return controlHandler(schema)
     default: throw new Error(`functional node ${schema.classType} has no family`)
   }
 }

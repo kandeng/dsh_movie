@@ -92,6 +92,26 @@ export interface WorkflowGroup {
   collapsed?: boolean
 }
 
+/**
+ * A semantic node group resolved at flatten time (Phase 3 §7.5, df17).
+ *
+ * A {@link WorkflowGroup} is aesthetic-only geometry the executor never sees.
+ * When the canvas is flattened to a {@link PromptGraph} (`workflowToPrompt`),
+ * each box is resolved against node positions and its members are stamped with
+ * `properties.groupId` (the box index) + `properties.groupTitle`. The executor
+ * rebuilds this manifest from those stamps — the group becomes a meaningful
+ * sub-routine boundary (entry/exit derivation, Loop/Switch gating, subroutine
+ * compilation) without ever depending on canvas geometry.
+ */
+export interface NodeGroupManifest {
+  /** Stable group id — the index of the source box in `WorkflowGraph.groups`. */
+  groupId: number
+  /** Group title carried from the visual box. */
+  title: string
+  /** Member node ids (prompt-graph string keys), in graph order. */
+  memberIds: string[]
+}
+
 /** The full editor workflow graph (what `loadWorkflow` / `graphEdited` carry). */
 export interface WorkflowGraph {
   /** Highest node id allocated so far. */
@@ -127,7 +147,9 @@ export interface PromptGraphNode {
   /**
    * Optional additive node properties carried through from the editor
    * (`WorkflowNode.properties`). The executor reads `importedSkills` from here
-   * for the Phase-7 D7 mode-2 run-time re-fetch; it is opaque to validation.
+   * for the Phase-7 D7 mode-2 run-time re-fetch; df17 stamps `groupId` (number)
+   * + `groupTitle` (string) resolved from the canvas group box at flatten time.
+   * All of it is opaque to validation.
    */
   properties?: Record<string, unknown>
 }

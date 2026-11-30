@@ -266,6 +266,109 @@ export async function executeNodeSkills(
   return { section: composeRunSection(blocks), notes }
 }
 
+/* -------------------------------------------------------------------------- */
+/* df14: boolean condition skill for the control nodes (Switch / Loop)         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The reduced boolean verdict of a control node's condition skill (df14).
+ *
+ * A Switch/Loop never evaluates code in-graph (§7.7); it runs an imported
+ * out-of-process skill and reduces the skill's primary `content` to a boolean.
+ * `decided` distinguishes a real verdict from a fail-safe default so the caller
+ * can log why a branch was taken.
+ */
+export interface ControlVerdict {
+  /** The verdict to act on (the parsed boolean, or the documented default). */
+  value: boolean
+  /** Whether a skill actually produced a parseable boolean. */
+  decided: boolean
+  /** Lifecycle note for the job log (`''` when a verdict was decided). */
+  note: string
+}
+
+/**
+ * Parse a boolean verdict from an executed skill's primary content (df14).
+ *
+ * Accepts, case-insensitively and trimmed: `true`/`false`, `yes`/`no`, `1`/`0`,
+ * a bare JSON boolean/number, or a JSON object carrying a boolean-ish
+ * `result`/`value`/`ok` field. Anything else yields `undefined` (no verdict) so
+ * the caller applies its own fail-safe default + lifecycle note. Deliberately
+ * tolerant: a skill's output is attacker-influenced text (R1), never code.
+ * @param content - the skill run's primary text output.
+ * @returns the parsed boolean, or `undefined` when unparseable.
+ */
+export function parseBooleanVerdict(content: string): boolean | undefined {
+  const text = content.trim()
+  if (text === '') return undefined
+  const lower = text.toLowerCase()
+  if (lower === 'true' || lower === 'yes' || lower === '1') return true
+  if (lower === 'false' || lower === 'no' || lower === '0') return false
+  try {
+    const parsed: unknown = JSON.parse(text)
+    const candidate: unknown =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).result ??
+          (parsed as Record<string, unknown>).value ??
+          (parsed as Record<string, unknown>).ok
+        : parsed
+    if (typeof candidate === 'boolean') return candidate
+    if (typeof candidate === 'number') return candidate !== 0
+    if (typeof candidate === 'string') return parseBooleanVerdict(candidate)
+  } catch {
+    // Not JSON — no verdict.
+  }
+  return undefined
+}
+
+/**
+ * Run a control node's imported condition skill and reduce it to a boolean
+ * verdict (df14). Mirrors {@link executeNodeSkills}'s trust posture: the market
+ * gates every call by warning level (clean/yellow auto, orange only after
+ * recorded consent, red never), and a consent-required / blocked / not-found /
+ * not-executable / unparseable outcome degrades to a fail-safe `false` WITH a
+ * lifecycle note rather than failing the run (R3). The FIRST imported skill that
+ * yields a parseable verdict wins. With NO imported skill the node is inert and
+ * defaults to `true` (a Switch then behaves as a pass-through wire).
+ * @param deps - the room-bound run + workspace seams.
+ * @param node - the control node about to route.
+ * @param args - arguments forwarded to the entrypoint (the incoming token text).
+ * @returns the verdict + a lifecycle note.
+ */
+export async function runControlVerdict(
+  deps: SkillExecuteDeps,
+  node: PromptGraphNode,
+  args: Readonly<Record<string, unknown>>,
+): Promise<ControlVerdict> {
+  const refs = importedSkillsOf(node.properties)
+  if (refs.length === 0) {
+    return { value: true, decided: false, note: 'control node has no imported condition skill; defaulting to true' }
+  }
+  for (const ref of refs) {
+    const outcome = await deps.runner.runSkill(ref.id, args)
+    switch (outcome.status) {
+      case 'ok': {
+        const verdict = parseBooleanVerdict(outcome.content)
+        if (verdict !== undefined) return { value: verdict, decided: true, note: '' }
+        return {
+          value: false,
+          decided: false,
+          note: `skill "${ref.id}" returned no parseable boolean ("${outcome.content.slice(0, 40)}"); defaulting to false`,
+        }
+      }
+      case 'not-executable':
+        return { value: false, decided: false, note: `skill "${ref.id}" is not executable; defaulting to false` }
+      case 'consent-required':
+        return { value: false, decided: false, note: `skill "${ref.id}" needs consent to run (orange); defaulting to false` }
+      case 'blocked':
+        return { value: false, decided: false, note: `skill "${ref.id}" is blocked (red); defaulting to false` }
+      case 'not-found':
+        return { value: false, decided: false, note: `skill "${ref.id}" could not run (unavailable); defaulting to false` }
+    }
+  }
+  return { value: false, decided: false, note: 'no condition skill produced a verdict; defaulting to false' }
+}
+
 /**
  * Turn a global skill id into a stable, filesystem-safe `.md` file name. The
  * colon in `<toolId>:<slug>` and any other non-`[A-Za-z0-9._-]` char is folded

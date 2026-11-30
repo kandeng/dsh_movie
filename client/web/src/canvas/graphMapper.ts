@@ -497,6 +497,46 @@ export function nextNodeId(nodes: MovieFlowNode[], base?: WorkflowGraph): number
 }
 
 /**
+ * Resolve canvas group-box membership for every node (Phase 3 §7.5, df17).
+ *
+ * A {@link WorkflowGroup} is a bounding rectangle with no node references, so
+ * membership is purely geometric: a node belongs to a box when its top-left
+ * `pos` falls inside `bounding`. When boxes nest, the SMALLEST enclosing box
+ * wins (the innermost sub-routine). `groupId` is the box's index in
+ * `graph.groups` — stable within one flatten. The executor never sees geometry,
+ * so this is the single place group identity is resolved; {@link workflowToPrompt}
+ * stamps it into each member's `properties`.
+ *
+ * @param graph - the editor workflow graph (the live canvas snapshot).
+ * @returns a `nodeId -> { groupId, title }` map for every node inside some box.
+ */
+function resolveGroupMembership(
+  graph: WorkflowGraph,
+): Map<number, { groupId: number; title: string }> {
+  const membership = new Map<number, { groupId: number; title: string }>();
+  const groups = graph.groups ?? [];
+  if (groups.length === 0) return membership;
+  for (const node of graph.nodes ?? []) {
+    const [nx, ny] = node.pos ?? [0, 0];
+    let best: { groupId: number; title: string; area: number } | undefined;
+    groups.forEach((group, index) => {
+      const [gx, gy, gw, gh] = group.bounding ?? [0, 0, 0, 0];
+      const inside = nx >= gx && nx <= gx + gw && ny >= gy && ny <= gy + gh;
+      if (!inside) return;
+      const area = gw * gh;
+      if (best === undefined || area < best.area) {
+        best = { groupId: index, title: group.title ?? "", area };
+      }
+    });
+    if (best !== undefined) {
+      const chosen = best as { groupId: number; title: string; area: number };
+      membership.set(node.id, { groupId: chosen.groupId, title: chosen.title });
+    }
+  }
+  return membership;
+}
+
+/**
  * Flatten an editor {@link WorkflowGraph} into an execution {@link PromptGraph}
  * (Phase-5 P5-M3: the link/widget resolution the SDK's M1 skeleton defers to the
  * canvas milestone). This is the client counterpart to the server verifier's
@@ -525,6 +565,7 @@ export function workflowToPrompt(graph: WorkflowGraph): PromptGraph {
   }
 
   const prompt: PromptGraph = {};
+  const groupMembership = resolveGroupMembership(graph);
   for (const node of graph.nodes ?? []) {
     const schema = schemaFor(node.type);
     const inputs: Record<string, unknown> = {};
@@ -553,11 +594,20 @@ export function workflowToPrompt(graph: WorkflowGraph): PromptGraph {
 
     const spec: PromptGraphNode = { class_type: node.type, inputs };
     if (node.title !== undefined) spec._meta = { title: node.title };
-    // Carry imported-skill refs (Phase-7 D7) into the prompt so the gateway's
-    // mode-2 run-time remedy can re-fetch a missing `skills/<id>.md` before the
-    // node executes. Additive + opaque to validation (only `importedSkills`).
+    // Additive + opaque node properties carried into the prompt:
+    //  - `importedSkills` (Phase-7 D7) so the gateway's mode-2 run-time remedy
+    //    can re-fetch a missing `skills/<id>.md` before the node executes.
+    //  - `groupId`/`groupTitle` (df17) resolved from the canvas group box, so
+    //    the executor sees sub-routine membership without any geometry.
+    const props: Record<string, unknown> = {};
     const imported = node.properties?.importedSkills;
-    if (Array.isArray(imported) && imported.length > 0) spec.properties = { importedSkills: imported };
+    if (Array.isArray(imported) && imported.length > 0) props.importedSkills = imported;
+    const group = groupMembership.get(node.id);
+    if (group !== undefined) {
+      props.groupId = group.groupId;
+      props.groupTitle = group.title;
+    }
+    if (Object.keys(props).length > 0) spec.properties = props;
     prompt[String(node.id)] = spec;
   }
   return prompt;

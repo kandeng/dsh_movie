@@ -84,6 +84,21 @@ export interface SkillExecutor {
 }
 
 /**
+ * df14: runs a control node's imported boolean condition skill (Switch/Loop) and
+ * reduces it to a verdict. `skill-import.runControlVerdict` bound to a room
+ * satisfies this; the runner binds it per node into
+ * `NodeHandlerContext.controlVerdict`. The market gates every call by warning
+ * level and an unrunnable skill degrades to a fail-safe default with a `note`,
+ * never a thrown failure (R3). Absent without a market + room.
+ * @param node - the control node about to route.
+ * @param args - the incoming token text the skill judges.
+ * @returns the boolean verdict + a lifecycle note.
+ */
+export interface ControlVerdictResolver {
+  (node: PromptGraphNode, args: Readonly<Record<string, unknown>>): Promise<{ value: boolean; note: string }>
+}
+
+/**
  * The Cache node's persistent card-list seam (the {@link WorkspaceStore} cache
  * subset). The runner binds it per node into `NodeHandlerContext.cache` when the
  * run carries both a store and a room; room-less offline runs skip it and the
@@ -119,6 +134,13 @@ export interface RunPromptDeps {
    * market + room, so runs are unaffected when none applies.
    */
   executeSkills?: SkillExecutor | undefined
+  /**
+   * Optional df14 control-verdict resolver. When present, a Switch/Loop node's
+   * imported boolean condition skill is run (gated by warning level) to pick its
+   * branch. Absent without a market + room, so a control node applies its
+   * documented default (Switch → pass-through `true`).
+   */
+  controlVerdict?: ControlVerdictResolver | undefined
   /** The D15 model-availability gate consulted before any model call. */
   availability: ModelAvailability
   /** The room this run was triggered from; empty/undefined → no room notices. */
@@ -280,6 +302,18 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                   deps.broadcast([{ type: 'progress', data: { prompt_id: promptId, node: id, value: percent, max: 100 } }])
                 },
                 signal: controller.signal,
+                // df14: the control node's boolean condition seam, bound to THIS
+                // node so the Switch/Loop handler only supplies the token text;
+                // the lifecycle note (default/blocked/consent) goes to the job log.
+                ...(deps.controlVerdict === undefined || node === undefined
+                  ? {}
+                  : {
+                      controlVerdict: async (args: Readonly<Record<string, unknown>>): Promise<boolean> => {
+                        const verdict = await (deps.controlVerdict as ControlVerdictResolver)(node, args)
+                        if (verdict.note !== '') job.append(`[control] ${verdict.note}\n`, { channel: 'log' })
+                        return verdict.value
+                      },
+                    }),
               }
               const result = await handler.run(ctx)
               outputsByNode.set(id, result.outputs)

@@ -10,11 +10,14 @@
  * @module @/canvas/nodeSkin
  */
 import {
+  IconArrowsSplit,
+  IconFileImport,
   IconFileText,
   IconLayoutGrid,
   IconListDetails,
   IconMovie,
   IconPhoto,
+  IconRepeat,
   IconVideo,
   IconVolume2,
 } from "@tabler/icons-vue";
@@ -54,6 +57,20 @@ const FAMILY_ACCENT: Readonly<Record<string, string>> = {
   source: "#13c2c2",
   generator: "#409eff",
   combiner: "#722ed1",
+  // df14 control nodes (Switch/Loop): amber, distinct from every media family.
+  control: "#fa8c16",
+};
+
+/**
+ * Per-class_type skin for the df14 control nodes: a routing/branch glyph rather
+ * than a modality icon (control nodes are modality-agnostic). Checked after the
+ * legacy movie-step table, before the family/modality resolution.
+ */
+const CONTROL_SKIN: Readonly<Record<string, NodeSkin>> = {
+  Switch: { icon: IconArrowsSplit, accent: "#fa8c16" },
+  Loop: { icon: IconRepeat, accent: "#fa8c16" },
+  // df17b Import: call a compiled subroutine (node group) as a callable unit.
+  Import: { icon: IconFileImport, accent: "#fa8c16" },
 };
 
 /** Unknown class type: neutral text icon + primary blue. */
@@ -67,6 +84,8 @@ const FALLBACK_SKIN: NodeSkin = { icon: IconFileText, accent: "#409eff" };
 export function nodeSkin(classType: string): NodeSkin {
   const legacy = TYPE_SKIN[classType];
   if (legacy !== undefined) return legacy;
+  const control = CONTROL_SKIN[classType];
+  if (control !== undefined) return control;
   const schema = schemaFor(classType);
   if (schema === undefined) return FALLBACK_SKIN;
   return {

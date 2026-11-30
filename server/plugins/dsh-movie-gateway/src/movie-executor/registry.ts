@@ -192,6 +192,15 @@ export interface NodeHandlerContext {
    * else the raw id.
    */
   nodeTitle?: ((sourceId: string) => string) | undefined
+  /**
+   * df14: run THIS control node's imported boolean condition skill and reduce it
+   * to a verdict (out-of-process; §7.7 — never in-graph eval). The `args` carry
+   * the resolved incoming token text so the skill can judge it. Absent when the
+   * run has no market/room skill runner (offline verification), in which case a
+   * control node applies its documented default (Switch → pass-through `true`).
+   * The binding closure logs any lifecycle note; the handler reads only the bool.
+   */
+  controlVerdict?: ((args: Readonly<Record<string, unknown>>) => Promise<boolean>) | undefined
 }
 
 /** One node execution result: the ordered output slot artifacts. */

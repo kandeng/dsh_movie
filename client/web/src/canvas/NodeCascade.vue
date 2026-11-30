@@ -55,11 +55,12 @@ interface Branch {
   templates: TemplateEntry[];
 }
 
-const FAMILY_ORDER: NodeFamily[] = ["source", "generator", "combiner"];
+const FAMILY_ORDER: NodeFamily[] = ["source", "generator", "combiner", "control"];
 const FAMILY_LABEL: Record<NodeFamily, string> = {
   source: "输入源",
   generator: "生成器",
   combiner: "实用工具",
+  control: "控制",
 };
 
 /**

@@ -58,8 +58,8 @@ export interface NodeWidgetSchema {
   max?: number
 }
 
-/** The role a functional node plays in a graph (Phase-5 D3). */
-export type NodeFamily = 'source' | 'generator' | 'combiner'
+/** The role a functional node plays in a graph (Phase-5 D3; df14 adds `control`). */
+export type NodeFamily = 'source' | 'generator' | 'combiner' | 'control'
 
 /** The media kind a functional node consumes/produces (Phase-5 D3). */
 export type NodeModality = 'text' | 'image' | 'video' | 'audio'
@@ -468,6 +468,68 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // of the dataflow bundle-as-token invariant (Phase 3 §7.3).
       { name: 'policy', type: 'COMBO', options: ['append', 'assemble'], default: 'append' },
     ],
+  },
+  // ── control: token routing driven by an out-of-process boolean skill (df14) ──
+  {
+    classType: 'Switch',
+    displayName: 'Switch',
+    description:
+      'Route each incoming token down its `true` or `false` output by running an imported boolean condition skill out-of-process (Phase 3 §7.7 — never in-graph eval). With no condition skill imported the token passes through `true` (the node behaves as a wire).',
+    category: 'movie/control',
+    family: 'control',
+    supportsSkillImport: true,
+    // One merged drop zone: the Switch is modality-agnostic, so a single
+    // variadic wildcard input accepts any upstream token and forwards it.
+    mergeInputs: true,
+    inputs: [{ name: 'in', type: '*', optional: true, variadic: true }],
+    // Two mutually-exclusive branches; the handler emits on exactly one (the
+    // other resolves to an empty artifact the emission builder filters out), so
+    // the emission `slot` is the routing primitive — no engine change needed.
+    outputs: [
+      { name: 'true', type: '*' },
+      { name: 'false', type: '*' },
+    ],
+    widgets: [],
+  },
+  {
+    classType: 'Loop',
+    displayName: 'Loop',
+    description:
+      'Drive a group iteratively. Feed the request sequence into the group ONE token at a time on `out`, threading each pass result back through `feedback` (the group exit to Loop.feedback back-edge). After every pass an imported boolean guard skill (out-of-process, Phase 3 §7.7 — never in-graph eval) decides whether to continue; the loop stops when the requests drain OR the guard returns false, then emits the final accumulated result on `result`. The run budgets (maxTokens / watchdog) bound a runaway recurrence.',
+    category: 'movie/control',
+    family: 'control',
+    supportsSkillImport: true,
+    // Two semantically distinct inputs — the request sequence (`in`) and the
+    // recurrence back-edge (`feedback`) — so they stay separate visible ports
+    // and are never merged/auto-routed by type.
+    inputs: [
+      { name: 'in', type: '*', optional: true, variadic: true },
+      { name: 'feedback', type: '*', optional: true },
+    ],
+    // `out` (slot 0) carries one request per iteration into the group entry;
+    // `result` (slot 1) carries the final accumulated result once, on stop. The
+    // emission `slot` is the routing primitive (same as Switch), so the two are
+    // independently wirable with no engine change beyond OR-readiness.
+    outputs: [
+      { name: 'out', type: '*' },
+      { name: 'result', type: '*' },
+    ],
+    widgets: [],
+  },
+  {
+    classType: 'Import',
+    displayName: 'Import',
+    description:
+      'Call a compiled subroutine (a node group pulled from the room workspace or a catalog, Phase 3 §7.5). Each incoming token on `in` binds to one subroutine entry point (arity must match the compiled graph); the subgraph runs on the token runtime — resolving to registered adapters, NEVER inline code execution (§7.7) — and its exit results are collected and emitted on `out`. An unresolved subroutine or an arity mismatch fails the run loudly.',
+    category: 'movie/control',
+    family: 'control',
+    supportsSkillImport: true,
+    // One variadic wildcard drop zone: the call site supplies exactly
+    // `subroutine.arity.inputs` tokens, bound positionally to the entry points.
+    mergeInputs: true,
+    inputs: [{ name: 'in', type: '*', optional: true, variadic: true }],
+    outputs: [{ name: 'out', type: '*' }],
+    widgets: [{ name: 'subroutine', type: 'STRING', default: '' }],
   },
 ]
 

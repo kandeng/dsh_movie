@@ -29,7 +29,7 @@
  * @module dsh-movie-gateway/movie-executor/dataflow/cores
  */
 
-import { isStoryboardBundleToken, stampBundleRoles, validateI2vBundle, type CacheCard, type CachePiece, type ExecToken, type PromptGraph, type TokenPiece } from '@dsh-movie/protocol'
+import { isStoryboardBundleToken, stampBundleRoles, validateI2vBundle, type CacheCard, type CachePiece, type ExecToken, type PromptGraph, type PromptGraphNode, type TokenPiece } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { isModelUnavailable } from '../errors.ts'
 import {
@@ -42,7 +42,8 @@ import {
   type NodeHandlerOutput,
 } from '../registry.ts'
 import type { EchoKind, RoomNotifier } from '../room-notifier.ts'
-import type { CacheCardStore, SkillExecutor, SkillResolver } from '../runner.ts'
+import type { CacheCardStore, ControlVerdictResolver, SkillExecutor, SkillResolver } from '../runner.ts'
+import type { SubroutineResolver, SubroutineRunner } from '../subroutine.ts'
 import type { CoreBinding, CoreInput, CoreResult, CoreSeams, NodeCore, TokenEmission } from './types.ts'
 
 /** The two legacy pipeline steps that produce real text rather than media. */
@@ -56,6 +57,20 @@ export interface MovieCoreDeps {
   resolveSkills?: SkillResolver | undefined
   /** Phase-7 D9b executable-skill runner (folded after the resolver). */
   executeSkills?: SkillExecutor | undefined
+  /**
+   * df14: run a control node's imported boolean condition skill (Switch/Loop)
+   * and reduce it to a verdict. Absent without a market + room, so a control
+   * node applies its documented default (Switch → pass-through `true`).
+   */
+  controlVerdict?: ControlVerdictResolver | undefined
+  /**
+   * df17b: resolve a compiled subroutine by name (Import node). Absent without
+   * a room workspace / catalog bridge, so an Import fails loudly rather than
+   * silently no-op'ing.
+   */
+  resolveSubroutine?: SubroutineResolver | undefined
+  /** df17b: run a compiled subroutine on a nested token engine (Import node). */
+  runSubroutine?: SubroutineRunner | undefined
   /** The Cache node's persistent card store; absent → ephemeral cards. */
   cacheStore?: CacheCardStore | undefined
   /** The room this run belongs to; empty/absent → no room notices/echoes. */
@@ -188,9 +203,149 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
   const cacheEnabled = cacheStore !== undefined && roomId !== undefined && roomId !== ''
   const roomEchoes = deps.notifier !== undefined && roomId !== undefined && roomId !== ''
   const notifier = deps.notifier
+  const controlVerdictDep = deps.controlVerdict
+
+  /**
+   * df14b: the Loop node's STATEFUL dataflow core. The factory builds one per
+   * Loop node per run, so the iteration state lives safely in this closure:
+   * - `pending` — the request queue, accumulated from the `in` slot in pop order
+   *   (the inbound priority queue already ordered them by priority);
+   * - `lastFeedback` / `results` — the prior pass result threaded into the next
+   *   request, and the full result history;
+   * - `awaitingFeedback` — set after each `out` emission so the Loop holds the
+   *   remaining requests until the group exit feeds back (one-at-a-time);
+   * - `iteration` / `done` — the pass counter and the terminal latch.
+   *
+   * Firing is OR-readiness (`fireOnAny`): the engine pops one token per
+   * non-empty slot, so a firing carries a new request and/or the prior feedback.
+   * From the second pass on, the imported boolean guard (out-of-process, §7.7)
+   * judges the prior result; the loop stops when the requests drain OR the guard
+   * returns false, then emits the final accumulated result on `result` (slot 1).
+   * With no guard seam wired the loop defaults to “continue” and processes every
+   * request. A runaway recurrence is bounded by the run's maxTokens/watchdog.
+   */
+  function makeLoopCore(spec: PromptGraphNode | undefined): NodeCore {
+    const feedbackInput = (spec?.inputs as Record<string, unknown> | undefined)?.['feedback']
+    const hasFeedbackEdge = Array.isArray(feedbackInput) && feedbackInput.length === 2 && typeof feedbackInput[1] === 'number'
+    const pending: string[] = []
+    const results: string[] = []
+    let lastFeedback = ''
+    let iteration = 0
+    let awaitingFeedback = false
+    let done = false
+
+    /** Latch the loop closed and emit the final accumulated result on slot 1. */
+    const finalEmission = (): TokenEmission[] => {
+      done = true
+      const last = results[results.length - 1]
+      const text = last !== undefined && last !== '' ? last : `[loop ${iteration} pass(es)]`
+      return [{ slot: 1, pieces: [{ artifact: text }] }]
+    }
+
+    return {
+      usesModel: false,
+      usesTool: false,
+      fireOnAny: true,
+      async invoke(input: CoreInput): Promise<CoreResult> {
+        // Partition this firing's popped tokens by the slot they landed on.
+        for (const token of input.tokens) {
+          if (token.dstSlot === 'feedback') {
+            const text = token.pieces.map((piece): string => piece.artifact).filter((entry): boolean => entry !== '').join('\n\n')
+            lastFeedback = text
+            if (text !== '') results.push(text)
+            awaitingFeedback = false
+          } else {
+            for (const piece of token.pieces) {
+              if (piece.artifact !== '') pending.push(piece.artifact)
+            }
+          }
+        }
+        if (done) return { emissions: [], artifact: '[loop done]' }
+
+        // Sequencer fallback (no feedback back-edge): emit every request now and
+        // finish — there is no recurrence to wait on.
+        if (!hasFeedbackEdge) {
+          const emissions: TokenEmission[] = pending.map((request, index): TokenEmission => ({
+            slot: 0,
+            pieces: [{ artifact: request }],
+            priority: -index,
+          }))
+          iteration += pending.length
+          pending.length = 0
+          emissions.push(...finalEmission())
+          return { emissions, artifact: `[loop sequenced ${iteration} request(s)]`, media: 'canned' }
+        }
+
+        // Recurrence: hold the remaining requests until the prior pass feeds back.
+        if (awaitingFeedback) {
+          return { emissions: [], artifact: `[loop awaiting feedback — ${pending.length} pending]` }
+        }
+        if (pending.length > 0) {
+          // From the second pass on, the imported boolean guard judges the prior
+          // result; false exits early. No seam (offline) → continue.
+          if (iteration > 0) {
+            let proceed = true
+            if (controlVerdictDep !== undefined && spec !== undefined) {
+              const verdict = await controlVerdictDep(spec, { input: lastFeedback, iteration })
+              if (verdict.note !== '') deps.log?.(`[control] ${verdict.note}\n`)
+              proceed = verdict.value
+            }
+            if (!proceed) {
+              return { emissions: finalEmission(), artifact: `[loop guard false after ${iteration} pass(es)]`, media: 'canned' }
+            }
+          }
+          const request = pending.shift() ?? ''
+          iteration++
+          awaitingFeedback = true
+          // Thread the prior pass result into the request the group will see.
+          const artifact = lastFeedback === '' ? request : `${request}\n[prior ${iteration - 1}] ${lastFeedback}`
+          return { emissions: [{ slot: 0, pieces: [{ artifact }] }], artifact: `[loop pass ${iteration}] ${request}`, media: 'canned' }
+        }
+        // Requests drained and not awaiting → terminate with the final result.
+        return { emissions: finalEmission(), artifact: `[loop completed ${iteration} pass(es)]`, media: 'canned' }
+      },
+    }
+  }
+
+  /**
+   * df17b: the Import node's core. It resolves a compiled subroutine by name
+   * (from the room workspace / catalog via the injected resolver), then runs it
+   * on a NESTED token engine through the injected runner — binding this
+   * firing's popped tokens as the subroutine's arguments (arity checked) and
+   * re-emitting the collected exit results on `out` (slot 0). The subroutine
+   * resolves to registered adapters only, never inline code execution (§7.7);
+   * an unresolved name, a missing resolver/runner, or an arity mismatch fails
+   * the run loudly rather than silently passing tokens through.
+   */
+  function makeImportCore(spec: PromptGraphNode | undefined): NodeCore {
+    return {
+      usesModel: false,
+      usesTool: false,
+      async invoke(input: CoreInput, binding: CoreBinding, seams: CoreSeams): Promise<CoreResult> {
+        const raw = input.widgets['subroutine'] ?? (spec?.inputs as Record<string, unknown> | undefined)?.['subroutine']
+        const name = String(raw ?? '').trim()
+        if (name === '') throw new Error('Import: no subroutine name configured')
+        const resolver = deps.resolveSubroutine
+        const runner = deps.runSubroutine
+        if (resolver === undefined || runner === undefined) {
+          throw new Error(`Import '${name}': no subroutine resolver/runner wired (room workspace or catalog unavailable)`)
+        }
+        const sub = await resolver(name)
+        if (sub === undefined) throw new Error(`Import: unresolved subroutine '${name}'`)
+        const result = await runner(sub, input.tokens, binding, seams)
+        return { emissions: result.emissions, artifact: result.artifact, media: 'canned' }
+      },
+    }
+  }
 
   return (classType: string, nodeId: string): NodeCore => {
     const spec = deps.graph[nodeId]
+    // df14b: the Loop is a stateful orchestrator — bypass the shared stateless
+    // adapter handler and build a per-node core holding its iteration state.
+    if (classType === 'Loop') return makeLoopCore(spec)
+    // df17b: the Import node calls a compiled subroutine on a nested engine —
+    // no registered adapter, so build a dedicated core closing over the seams.
+    if (classType === 'Import') return makeImportCore(spec)
     const family = familyOf(classType)
     const hasHandler = handlerFor(classType) !== undefined
     const usesModel = family === 'generator' || !hasHandler
@@ -247,6 +402,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           },
           ...(seams.progress === undefined ? {} : { progress: seams.progress }),
           signal: binding.signal,
+          // df14: the control node's boolean condition seam. Bound to THIS node's
+          // spec so the Switch/Loop handler just supplies the incoming token text;
+          // the lifecycle note (default/blocked/consent) goes to the job log.
+          ...(controlVerdictDep === undefined || spec === undefined
+            ? {}
+            : {
+                controlVerdict: async (args: Readonly<Record<string, unknown>>): Promise<boolean> => {
+                  const verdict = await controlVerdictDep(spec, args)
+                  if (verdict.note !== '') deps.log?.(`[control] ${verdict.note}\n`)
+                  return verdict.value
+                },
+              }),
         }
 
         /* -- df13 i2v bundle guard: one bundle token = one i2v invocation,

@@ -152,6 +152,8 @@ interface NodeRuntime {
   firing: boolean
   modelCalls: number
   emissionSeq: number
+  /** df14b: OR-readiness control node (Loop) — fires when any slot holds a token. */
+  fireOnAny: boolean
 }
 
 /**
@@ -263,6 +265,7 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
       firing: false,
       modelCalls: 0,
       emissionSeq: 0,
+      fireOnAny: core.fireOnAny === true,
     })
     nodeOrder.push(id)
   }
@@ -291,6 +294,14 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
   /** Whether every expected slot holds a full wave (zip-firing readiness). */
   function isReady(runtime: NodeRuntime): boolean {
     if (runtime.firing) return false
+    // df14b OR-readiness: a control node (Loop) fires as soon as ANY linked slot
+    // holds a token, so it can re-fire on its own feedback wave without a zip.
+    if (runtime.fireOnAny) {
+      for (const queue of runtime.queues.values()) {
+        if (queue.size > 0) return true
+      }
+      return false
+    }
     for (const [slot, perWave] of runtime.expectedPerWave) {
       const queue = runtime.queues.get(slot)
       if (queue === undefined || queue.size < perWave) return false
@@ -306,6 +317,20 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
   /** Pop one wave: `expectedPerWave(slot)` tokens per linked slot, or the seed. */
   function popWave(runtime: NodeRuntime): ExecToken[] {
     const tokens: ExecToken[] = []
+    // df14b OR-readiness: drain EVERY queued token from each non-empty linked
+    // slot (priority order preserved), so one firing carries the full set of
+    // newly-arrived requests and/or the prior feedback. The control core holds
+    // any surplus in its own state and re-emits one pass at a time.
+    if (runtime.fireOnAny) {
+      for (const queue of runtime.queues.values()) {
+        let popped = queue.pop()
+        while (popped !== undefined) {
+          tokens.push(popped.token)
+          popped = queue.pop()
+        }
+      }
+      return tokens
+    }
     if (runtime.expectedPerWave.size === 0) {
       const popped = (runtime.queues.get(SEED_SLOT) as TokenPriorityQueue).pop()
       if (popped !== undefined) tokens.push(popped.token)
