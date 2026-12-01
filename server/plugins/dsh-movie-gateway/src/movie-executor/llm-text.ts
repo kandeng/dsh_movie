@@ -130,6 +130,29 @@ async function admitImageBlocks(attachments: AttachmentStore, urls: string[], lo
   return blocks
 }
 
+/**
+ * Read the first turn-level failure recorded since `firstSeq` on a session log
+ * (`turn/end` with an error reason: upstream 403s, `UNKNOWN_MODEL` pins, ...).
+ * Used to surface the REAL cause when a turn leaves no assistant text instead
+ * of the opaque "produced no text".
+ * @param session - the agent's durable session.
+ * @param firstSeq - the log offset captured before the turn was submitted.
+ * @returns the failure message, or `null` when the turn log shows no error.
+ */
+function turnFailure(session: Session, firstSeq: number): string | null {
+  const length = Number(session.seq)
+  for (let seq = firstSeq; seq < length; seq++) {
+    const event = session.eventAt(SessionSeq(seq)) as
+      | { type: string; data?: { reason?: { kind?: string; error?: { message?: string } } } }
+      | undefined
+    if (event === undefined) break
+    if (event.type !== 'turn/end') continue
+    const reason = event.data?.reason
+    if (reason?.kind === 'error') return reason.error?.message ?? 'unknown turn error'
+  }
+  return null
+}
+
 /** The resolved upstream text sections the adapter folded into `inputs.resolved`. */
 function resolvedSections(inputs: Record<string, unknown>): string[] {
   const resolved = inputs['resolved']
@@ -387,8 +410,13 @@ export class LlmTextAgent {
     await this.deps.sessions.flush(agent.session)
     const text = finalAssistantText(agent.session, firstSeq).trim()
     if (text === '') {
-      this.deps.logger.warn('[movie-executor] %s produced no text', label)
-      throw new Error(`${label} produced no text`)
+      // Surface the upstream turn failure (403 entitlement, UNKNOWN_MODEL pin,
+      // ...) instead of the opaque "produced no text" — the node badge/tooltip
+      // is the only place the operator sees why a text step failed.
+      const failure = turnFailure(agent.session, firstSeq)
+      const detail = failure === null ? '' : `: ${failure.slice(0, 300)}`
+      this.deps.logger.warn('[movie-executor] %s produced no text%s', label, detail)
+      throw new Error(`${label} produced no text${detail}`)
     }
     return text
   }

@@ -34,6 +34,7 @@ import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
+import type { PromptGraph } from '@dsh-movie/protocol'
 // Pulls the optional `ctx.matrixChat` service-key merge used for the D15 room
 // notice + D8 artifact echo (type-only; the poster is fetched with `ctx.get`).
 import type {} from 'dsh-matrix-chat/types'
@@ -42,6 +43,19 @@ import type {} from 'dsh-matrix-chat/types'
 import type {} from 'dsh-movie-market/types'
 
 export type { MovieGateway, MovieGatewayInfo } from './types.ts'
+
+/**
+ * ACT: class types the routing media provider actually sends to the ComfyUI
+ * backend (image / video / audio generators). A submit carrying NONE of them —
+ * a pure LLM / text / control workflow — is backed solely by the Bailian seam
+ * and must NOT 503 just because the GPU engine is offline.
+ */
+const COMFY_BACKED_CLASSES: ReadonlySet<string> = new Set(['ImageGenerator', 'VideoGenerator', 'AudioGenerator'])
+
+/** True when any node of the submitted graph routes through the ComfyUI backend. */
+function graphNeedsComfyBackend(graph: PromptGraph): boolean {
+  return Object.values(graph).some((node) => COMFY_BACKED_CLASSES.has(node.class_type))
+}
 
 /**
  * Resolve the Bailian API key so the real-LLM gate matches the rest of the
@@ -302,8 +316,12 @@ export function apply(ctx: Context, config: Config): void {
         // fails OPEN on a transient overlay hiccup within its grace window, so a
         // healthy-but-momentarily-unreachable backend no longer 503s each prompt.
         // The activation probe above (force=true) still seeds the coverage cache.
+        // ACT: graph-aware — the gate only applies when the submitted graph
+        // actually contains a ComfyUI-backed generator; a Bailian-only workflow
+        // (TextInput/TextGenerator/…) runs with the GPU engine offline.
         ...(comfyProvider === undefined ? {} : {
-          beforeRun: async (): Promise<void> => {
+          beforeRun: async (graph: PromptGraph): Promise<void> => {
+            if (!graphNeedsComfyBackend(graph)) return
             const readiness = await comfyProvider.probe(false)
             if (!readiness.image && !readiness.video) {
               throw new Error('ComfyUI backend is not ready (health probe failed closed)')

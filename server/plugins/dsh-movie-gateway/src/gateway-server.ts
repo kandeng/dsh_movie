@@ -189,11 +189,13 @@ export interface GatewayServerDeps {
   movieMarket?: MarketBridge | undefined
   /**
    * Optional Phase-8 P8-M5 pre-run gate. When present, `POST /prompt` awaits it
-   * before scheduling the job; a throw (e.g. the ComfyUI health probe failing
-   * closed) rejects the submit with 503 so an unready backend never accepts
-   * work. Absent → runs are admitted as before.
+   * (handing over the validated graph) before scheduling the job; a throw
+   * (e.g. the ComfyUI health probe failing closed) rejects the submit with 503
+   * so an unready backend never accepts work. Absent → runs are admitted as
+   * before. The graph argument lets the gate stay out of the way of submits
+   * that never touch the GPU backend (pure LLM / text workflows).
    */
-  beforeRun?: (() => Promise<void>) | undefined
+  beforeRun?: ((graph: PromptGraph) => Promise<void>) | undefined
 }
 
 /**
@@ -1764,9 +1766,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
     // P8-M5: pre-run health gate (fail-closed). A throwing probe rejects the
     // submit with 503 rather than queueing work onto an unready GPU backend.
+    // The gate sees the validated graph so a graph-aware gate can admit
+    // GPU-free submits (pure LLM / text) while the engine is offline.
     if (beforeRun !== undefined) {
       try {
-        await beforeRun()
+        await beforeRun(prompt)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         logger.warn('[movie-gateway] /prompt refused by pre-run gate: %s', message)
