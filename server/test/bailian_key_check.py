@@ -30,7 +30,8 @@ import urllib.request
 
 MODELS = ("qwen3.8-max", "glm-5.2")
 PROMPT = "Reply with exactly one word: OK"
-ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+# .env lives in the parent directory (server/), one level above this script.
+ENV_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
 DEFAULT_BASE = "https://dashscope.aliyuncs.com"
 
 
