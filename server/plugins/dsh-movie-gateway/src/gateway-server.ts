@@ -76,6 +76,7 @@ import { validatePromptGraph } from './movie-executor/validate.ts'
 import { topoSort, topoSortGuarded } from './movie-executor/topo.ts'
 import { startPromptJob, type StepTextGenerator } from './movie-executor/runner.ts'
 import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dataflow/runner.ts'
+import { SpawnToolStep } from './movie-executor/tool-step.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -1812,6 +1813,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           ...(resolveSkills === undefined ? {} : { resolveSkills }),
           ...(executeSkills === undefined ? {} : { executeSkills }),
           ...(controlVerdict === undefined ? {} : { controlVerdict }),
+          // df16: the env-scrubbed local-tool seam (bash/ffmpeg) the Tool node's
+          // dataflow core invokes. The gateway process IS the trusted host, so
+          // the seam is always wired here; a run without it (e.g. an offline
+          // verifier) makes a Tool node fail loudly instead of spawning.
+          tool: new SpawnToolStep(),
           availability: executorAvailability,
           ...(roomId === '' ? {} : { roomId }),
           cache: workflowStore,

@@ -235,6 +235,19 @@ export function mergesInputs(classType: string): boolean {
 }
 
 /**
+ * df14a N-way Switch: true when a class type presents its several OUTPUT slots
+ * as ONE visible source handle while each fan-out edge keeps a distinct internal
+ * slot index (its "sequence number", schema `mergeOutputs`). The output analog of
+ * {@link mergesInputs}: the real fan-out width is derived from the wired edges,
+ * never the nominal `outputs` template, so serialization sizes the persisted slot
+ * list from the edges and the bridge assigns each new edge the smallest free
+ * sequence number on connect.
+ */
+export function mergesOutputs(classType: string): boolean {
+  return SCHEMA_BY_TYPE.get(classType)?.mergeOutputs === true;
+}
+
+/**
  * Route a source output type to the canonical input slot of a node: the FIRST
  * slot whose declared type is compatible (equal, a subtype, or the `*`
  * wildcard). For a merged Image Generator a TEXT source lands on `prompt`
@@ -432,7 +445,26 @@ export function vueFlowToWorkflow(
       link: inputLink.get(`${id}:in:${index}`) ?? null,
     }));
 
-    const outputDefs = schema?.outputs ?? (node.data?.outputs ?? []).map((slot) => ({ name: slot.name ?? "", type: slot.type ?? "*" }));
+    const nominalOutputs: readonly { name: string; type: string }[] =
+      schema?.outputs ?? (node.data?.outputs ?? []).map((slot) => ({ name: slot.name ?? "", type: slot.type ?? "*" }));
+    // df14a N-way Switch: a merged-output node's real fan-out width comes from
+    // the wired edges (their sequence numbers), not the nominal schema template,
+    // so derive the slot count from the highest wired output index. This keeps
+    // the persisted LiteGraph `outputs` array (and its per-slot `links`)
+    // consistent with a 3+ branch Switch the schema only describes as 2-way.
+    let outputDefs = nominalOutputs;
+    if (schema?.mergeOutputs === true) {
+      const prefix = `${id}:out:`;
+      let highest = -1;
+      for (const key of outputLinks.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const slot = Number(key.slice(prefix.length));
+        if (Number.isInteger(slot) && slot > highest) highest = slot;
+      }
+      const width = Math.max(nominalOutputs.length, highest + 1);
+      const seedType = nominalOutputs[0]?.type ?? "*";
+      outputDefs = Array.from({ length: width }, (_, i) => nominalOutputs[i] ?? { name: `out ${i}`, type: seedType });
+    }
     const outputs: WorkflowSlot[] = outputDefs.map((slot, index) => {
       const links = outputLinks.get(`${id}:out:${index}`) ?? [];
       return {
@@ -611,4 +643,68 @@ export function workflowToPrompt(graph: WorkflowGraph): PromptGraph {
     prompt[String(node.id)] = spec;
   }
   return prompt;
+}
+
+/**
+ * Extract a runnable sub-graph for the selected nodes (Phase 3 §7.9 — "Run
+ * selection", failure localization).
+ *
+ * The selection is expanded to its TRANSITIVE UPSTREAM CLOSURE: every node the
+ * selected nodes depend on (via inbound links, walked recursively) is pulled in
+ * so each root of the sub-graph is a real source with no dangling input. Edges
+ * that point DOWNSTREAM out of the selection (or sideways into an unselected
+ * node) are dropped — the run stops at the selected frontier. Group boxes are
+ * aesthetic geometry and are dropped so a partially-captured box never compiles
+ * into a half-populated subroutine boundary for the sub-run.
+ *
+ * The result is a plain {@link WorkflowGraph} that flows through the EXISTING
+ * `workflowToPrompt` -> `POST /comfy/api/prompt` path unchanged; the executor's
+ * single `execution_error` frame still names the first failing node so badges
+ * paint on matching ids.
+ *
+ * @param graph - The full editor graph.
+ * @param selectedIds - The selected node ids (Vue Flow string ids or numeric
+ *   ComfyUI ids; both are normalized). Ids that name no node are ignored.
+ * @returns A filtered graph: closure nodes + only the links among them.
+ */
+export function extractRunSelection(
+  graph: WorkflowGraph,
+  selectedIds: readonly (number | string)[],
+): WorkflowGraph {
+  const seeds = selectedIds.map((id): string => String(id));
+  if (seeds.length === 0) {
+    return { ...graph, nodes: [], links: [], groups: [] };
+  }
+
+  // Inbound adjacency: `${toNode}` -> [`${fromNode}`, ...] from the link tuples
+  // (`[linkId, fromNode, fromSlot, toNode, toSlot]`).
+  const inbound = new Map<string, string[]>();
+  for (const tuple of graph.links ?? []) {
+    const [, fromNode, , toNode] = tuple as WorkflowLinkTuple;
+    const to = String(toNode);
+    const list = inbound.get(to);
+    if (list === undefined) inbound.set(to, [String(fromNode)]);
+    else list.push(String(fromNode));
+  }
+
+  // Breadth-first transitive upstream closure from every selected seed.
+  const closure = new Set<string>();
+  const queue: string[] = [...seeds];
+  while (queue.length > 0) {
+    const id = queue.shift() as string;
+    if (closure.has(id)) continue;
+    closure.add(id);
+    for (const source of inbound.get(id) ?? []) {
+      if (!closure.has(source)) queue.push(source);
+    }
+  }
+
+  const nodes = (graph.nodes ?? []).filter((node): boolean => closure.has(String(node.id)));
+  const nodeIds = new Set<string>(nodes.map((node): string => String(node.id)));
+  const links = (graph.links ?? []).filter((tuple): boolean => {
+    const [, fromNode, , toNode] = tuple as WorkflowLinkTuple;
+    return nodeIds.has(String(fromNode)) && nodeIds.has(String(toNode));
+  });
+
+  return { ...graph, nodes, links, groups: [] };
 }

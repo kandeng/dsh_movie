@@ -36,6 +36,7 @@ import {
   displayNameOf,
   familyOf,
   handlerFor,
+  mergesOutputs,
   modalityOf,
   outputSlotSchema,
   type NodeHandlerContext,
@@ -44,6 +45,7 @@ import {
 import type { EchoKind, RoomNotifier } from '../room-notifier.ts'
 import type { CacheCardStore, ControlVerdictResolver, SkillExecutor, SkillResolver } from '../runner.ts'
 import type { SubroutineResolver, SubroutineRunner } from '../subroutine.ts'
+import { tokenizeCommand } from '../tool-step.ts'
 import type { CoreBinding, CoreInput, CoreResult, CoreSeams, NodeCore, TokenEmission } from './types.ts'
 
 /** The two legacy pipeline steps that produce real text rather than media. */
@@ -120,6 +122,44 @@ function resolvePiecesFromTokens(tokens: readonly ExecToken[], sourceId: string,
     tokens.find((token): boolean => token.srcNode === sourceId && (token.srcSlot === slotIndex || token.srcSlot === undefined)) ??
     tokens.find((token): boolean => token.srcNode === sourceId)
   return match?.pieces
+}
+
+/** Narrow an input value to a ComfyUI link tuple (same rule as validate.ts). */
+function isLink(value: unknown): value is [string | number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    (typeof value[0] === 'string' || typeof value[0] === 'number') &&
+    typeof value[1] === 'number'
+  )
+}
+
+/**
+ * df14a N-way Switch: the distinct OUTPUT slot indices of `nodeId` that carry at
+ * least one outbound link, ascending — the fan-out edge "sequence numbers". A
+ * merged-output node's real width is derived from these wired edges, never from
+ * its nominal schema `outputs` (only a type template), so the exclusive router
+ * polls exactly one boolean decision per wired branch and emits on the selected
+ * slot. Scans every consumer's link tuples (the graph IS the link set).
+ * @param graph - the validated prompt graph.
+ * @param nodeId - the producer node whose fan-out edges to collect.
+ * @returns the wired output slot indices, ascending and de-duplicated.
+ */
+function wiredOutputSlots(graph: PromptGraph, nodeId: string): number[] {
+  const slots = new Set<number>()
+  for (const node of Object.values(graph)) {
+    for (const value of Object.values((node.inputs ?? {}) as Record<string, unknown>)) {
+      const tuples: ReadonlyArray<[string | number, number]> = isLink(value)
+        ? [value]
+        : Array.isArray(value) && value.length > 0 && value.every(isLink)
+          ? (value as Array<[string | number, number]>)
+          : []
+      for (const tuple of tuples) {
+        if (String(tuple[0]) === nodeId) slots.add(tuple[1])
+      }
+    }
+  }
+  return [...slots].sort((a, b): number => a - b)
 }
 
 /** Turn handler outputs into per-slot emissions (one token piece per artifact).
@@ -338,6 +378,62 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
     }
   }
 
+  /**
+   * df16: the Tool node's core (`usesTool: true`). It runs a LOCAL command
+   * (bash or ffmpeg) through the env-scrubbed {@link ToolStep} seam and emits
+   * the child's stdout on `stdout` (slot 0). The command line comes ONLY from
+   * the STATIC `command` widget — the optional variadic `in` is a trigger/
+   * ordering edge whose token content is NEVER read into the command, so graph
+   * data flow can never reach a shell parser (no RCE-from-data-flow surface).
+   *
+   * Host-seat gate: the tool seam is wired only for a trusted run; when it is
+   * absent the node FAILS LOUDLY (like Import) rather than silently no-op'ing.
+   * A non-zero exit / spawn error rejects inside the seam, settling the run
+   * `failed` AT this node (failure localization). No jail / rlimits / timeout
+   * (the accepted df16 scope).
+   */
+  function makeToolCore(spec: PromptGraphNode | undefined): NodeCore {
+    return {
+      usesModel: false,
+      usesTool: true,
+      async invoke(input: CoreInput, _binding: CoreBinding, seams: CoreSeams): Promise<CoreResult> {
+        const specInputs = spec?.inputs as Record<string, unknown> | undefined
+        const executable = String(input.widgets['executable'] ?? specInputs?.['executable'] ?? 'bash').trim()
+        // The static command line — read from the widget ONLY, never from tokens.
+        const command = String(input.widgets['command'] ?? specInputs?.['command'] ?? '')
+        if (seams.tool === undefined) {
+          throw new Error(`Tool (${executable}): no local-tool seam wired (host seat required; df16 tool step disabled)`)
+        }
+        if (command.trim() === '') {
+          throw new Error(`Tool (${executable}): the static 'command' widget is empty`)
+        }
+        let result: { stdout: string; exitCode: number }
+        if (executable === 'bash') {
+          // bash takes the whole static line verbatim via `-c` (one argv slot).
+          result = await seams.tool.invoke('bash', ['-c', command])
+        } else if (executable === 'ffmpeg') {
+          // ffmpeg is spawned shell-free, so its static line is pre-tokenized.
+          result = await seams.tool.invoke('ffmpeg', tokenizeCommand(command))
+        } else {
+          throw new Error(`Tool: unsupported executable '${executable}' (allowed: bash, ffmpeg)`)
+        }
+        const stdout = result.stdout
+        // Empty stdout (e.g. ffmpeg writing to a file, progress on stderr) emits
+        // no token — emissionsOf filters the empty piece, so the node is a sink
+        // for that firing rather than forwarding a misleading placeholder.
+        const emissions = emissionsOf('ToolRunner', [stdout])
+        const shown = stdout.trim() === '' ? '[no stdout]' : stdout.trim().slice(0, 200)
+        return {
+          emissions,
+          artifact: `[tool ${executable}] ${shown}`,
+          outputs: [stdout],
+          modality: 'text',
+          media: false,
+        }
+      },
+    }
+  }
+
   return (classType: string, nodeId: string): NodeCore => {
     const spec = deps.graph[nodeId]
     // df14b: the Loop is a stateful orchestrator — bypass the shared stateless
@@ -346,10 +442,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
     // df17b: the Import node calls a compiled subroutine on a nested engine —
     // no registered adapter, so build a dedicated core closing over the seams.
     if (classType === 'Import') return makeImportCore(spec)
+    // df16: the Tool node runs a LOCAL command through the env-scrubbed tool
+    // seam — the only core with `usesTool: true`; no registered adapter.
+    if (classType === 'ToolRunner') return makeToolCore(spec)
     const family = familyOf(classType)
     const hasHandler = handlerFor(classType) !== undefined
     const usesModel = family === 'generator' || !hasHandler
     const modality = modalityOf(classType)
+    // df14a N-way Switch: a merged-output node's real fan-out width comes from
+    // the wired edges, not its nominal schema outputs. Compute the branch
+    // sequence numbers once per core (the graph is static) so the exclusive
+    // router knows how many boolean decisions to make and which slot to emit on.
+    const outputBranches = mergesOutputs(classType) ? wiredOutputSlots(deps.graph, nodeId) : undefined
 
     return {
       usesModel,
@@ -414,6 +518,10 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                   return verdict.value
                 },
               }),
+          // df14a N-way Switch: the wired fan-out edge sequence numbers, so the
+          // exclusive router polls one boolean decision per branch and emits on
+          // exactly the selected slot (absent for fixed-width nodes).
+          ...(outputBranches === undefined ? {} : { outputBranches }),
         }
 
         /* -- df13 i2v bundle guard: one bundle token = one i2v invocation,

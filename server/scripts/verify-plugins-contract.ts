@@ -94,9 +94,9 @@ check(
   'every legacy class stays deprecated with step 1..6',
   MOVIE_NODES.every((node, index): boolean => node.deprecated === true && node.step === index + 1),
 )
-check('FUNCTIONAL_NODES still holds 12 entries', FUNCTIONAL_NODES.length === 12, `got ${FUNCTIONAL_NODES.length}`)
+check('FUNCTIONAL_NODES still holds 16 entries', FUNCTIONAL_NODES.length === 16, `got ${FUNCTIONAL_NODES.length}`)
 
-// ── 3. supportsSkillImport flags (D7: Text Input + generators + legacy six) ──
+// ── 3. supportsSkillImport flags (D7: Text Input + generators + legacy six; df14/df17 control routers) ──
 
 const EXPECTED_IMPORTERS: ReadonlySet<string> = new Set([
   'TextInput',
@@ -104,6 +104,9 @@ const EXPECTED_IMPORTERS: ReadonlySet<string> = new Set([
   'ImageGenerator',
   'VideoGenerator',
   'AudioGenerator',
+  'Switch',
+  'Loop',
+  'Import',
   'MovieScript',
   'MovieShotPlan',
   'MovieAsset',
@@ -127,7 +130,7 @@ check(
 // ── 4. object_info is unaffected by the new schema field ──
 
 const info = buildObjectInfo(ALL)
-check('buildObjectInfo advertises all 18 class types', Object.keys(info).length === 18, `got ${Object.keys(info).length}`)
+check('buildObjectInfo advertises every class type', Object.keys(info).length === ALL.length, `got ${Object.keys(info).length}`)
 check(
   'supportsSkillImport never leaks into object_info entries',
   Object.values(info).every((entry): boolean => !JSON.stringify(entry).includes('supportsSkillImport')),

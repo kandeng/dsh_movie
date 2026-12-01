@@ -332,7 +332,10 @@ export function parseBooleanVerdict(content: string): boolean | undefined {
  * defaults to `true` (a Switch then behaves as a pass-through wire).
  * @param deps - the room-bound run + workspace seams.
  * @param node - the control node about to route.
- * @param args - arguments forwarded to the entrypoint (the incoming token text).
+ * @param args - arguments forwarded verbatim to the entrypoint: `input` (the
+ * incoming token text) plus, for the df14a N-way Switch, `branch` / `branches`
+ * (the polled edge sequence number and the wired fan-out width) so one boolean
+ * decision is made per fan-out edge and the first true wins.
  * @returns the verdict + a lifecycle note.
  */
 export async function runControlVerdict(

@@ -260,7 +260,37 @@ export interface PreviewMessage {
 /** `execution_success`: the whole prompt completed. */
 export interface ExecutionSuccessMessage {
   type: 'execution_success'
-  data: { prompt_id: string }
+  data: {
+    prompt_id: string
+    /**
+     * Rough per-run consumption record (Phase 3 §7.8, df15-lite). The dataflow
+     * runtime aggregates token/model activity in its `RunCounters`; this
+     * optional summary surfaces it on the completion frame so the client can
+     * show a one-line cost without a journal. Absent on the legacy batch
+     * runtime and on any completion that predates the cost record.
+     */
+    cost?: RunCostSummary
+  }
+}
+
+/**
+ * A rough per-run consumption summary surfaced on `execution_success`
+ * (Phase 3 §7.8). Mirrors the dataflow `RunCounters` subset that matters for a
+ * cost glance; it is a ROUGH record (no per-node journal, no replay/resume).
+ */
+export interface RunCostSummary {
+  /** Token firings executed across the graph. */
+  executed: number
+  /** Tokens emitted by cores. */
+  emitted: number
+  /** Tokens delivered to a downstream input. */
+  delivered: number
+  /** Tokens dropped (no subscriber / filtered). */
+  dropped: number
+  /** Nodes that failed (always 0 on a completed run). */
+  failed: number
+  /** Model/LLM invocations counted by cores. */
+  modelCalls: number
 }
 
 /** `execution_error`: a node failed. */

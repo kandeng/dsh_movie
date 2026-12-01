@@ -25,7 +25,7 @@ import { useExecStatus } from "@/composables/useExecStatus";
 import { useCanvasScript, type CanvasScriptStage } from "@/composables/useCanvasScript";
 import { useMovieRun } from "@/composables/useMovieRun";
 import { buildDemoWorkflow, buildDemoPrompt, findMovieNode } from "@/utils/demoWorkflow";
-import { mergesInputs, routeInputSlotByType, schemaFor, workflowToPrompt, type MovieNodeData, type NodeWidgetView, type ContentRef } from "@/canvas/graphMapper";
+import { mergesInputs, routeInputSlotByType, schemaFor, workflowToPrompt, extractRunSelection, type MovieNodeData, type NodeWidgetView, type ContentRef } from "@/canvas/graphMapper";
 import { fetchMediaBlobUrl } from "@/lib/matrixMedia";
 import { nodeSkin } from "@/canvas/nodeSkin";
 import { previewKind, type TextPreviewKind } from "@/utils/textPreview";
@@ -114,6 +114,15 @@ const currentGraph = ref<WorkflowGraph | null>(null);
 // socket is gone under Path B, so the parent-side socket now drives the canvas).
 watch(execStatus.statusById, (byId) => {
   for (const [id, status] of byId) bridge.setNodeStatus(id, status);
+});
+
+// Phase 3 §7.8 — rough per-run cost record. When the dataflow runtime completes
+// it attaches a `cost` summary to the `execution_success` frame; surface it as a
+// one-line toast (numeric detail is language-neutral, only the label is keyed).
+watch(execStatus.lastCost, (cost) => {
+  if (cost === null) return;
+  const detail = `${String(cost.executed)} firing(s) · ${String(cost.emitted)} emitted · ${String(cost.dropped)} dropped · ${String(cost.modelCalls)} model call(s)`;
+  ElMessage.success(`${translate("本次运行消耗")}：${detail}`);
 });
 
 // ── P3-M5：主机独占协作（design doc §4）。roomRole 解析 auth/role 并订阅唯一的
@@ -1003,6 +1012,51 @@ async function runCurrentGraph() {
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     ElMessage.success(translate("已提交工作流，观察节点状态徽章"));
+  } catch {
+    ElMessage.error(translate("工作流提交失败"));
+  } finally {
+    runningDemo.value = false;
+  }
+}
+
+/**
+ * Run ONLY the selected nodes plus their transitive upstream (Phase 3 §7.9 —
+ * "Run selection", failure localization). The selection is expanded to a
+ * runnable sub-graph by {@link extractRunSelection} (every root becomes a real
+ * source, downstream-only edges dropped), flattened with the SAME
+ * `workflowToPrompt`, and POSTed to `/comfy/api/prompt` exactly like
+ * {@link runCurrentGraph} — so the shared Leg B `/ws` lifecycle frames paint the
+ * node badges and the single `execution_error` frame still names the first
+ * failing node within the selection.
+ */
+async function runSelection() {
+  if (editingNodeId.value !== null) return;
+  if (runningDemo.value) return;
+  const graph = currentGraph.value;
+  const ids = selectedIds.value;
+  if (graph === null || ids.length === 0) {
+    ElMessage.warning(translate("请先选择要运行的节点"));
+    return;
+  }
+  const subGraph = extractRunSelection(graph, ids);
+  if (subGraph.nodes.length === 0) {
+    ElMessage.warning(translate("所选节点不在当前画布中"));
+    return;
+  }
+  runningDemo.value = true;
+  paintedCount.value = 0;
+  execStatus.reset();
+  try {
+    const body: Record<string, unknown> = { prompt: workflowToPrompt(subGraph) };
+    const roomId = activeRoomId.value;
+    if (roomId) body["room_id"] = roomId;
+    const resp = await fetch("/comfy/api/prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    ElMessage.success(translate("已提交所选子图，观察节点状态徽章"));
   } catch {
     ElMessage.error(translate("工作流提交失败"));
   } finally {
@@ -2197,6 +2251,17 @@ function goLogin() {
                 @click="runCurrentGraph">
                 <span class="toolIcon" :style="{ '--tool-icon': `url(&quot;${iconCanvasRun}&quot;)` }" aria-hidden="true" />
                 <span class="barLabel">{{ runningDemo ? translate("运行中…") : translate("运行") }}</span>
+              </button>
+            </el-tooltip>
+            <el-tooltip :content="translate('运行所选（仅执行选中节点及其上游）')" placement="top" :show-arrow="false" :hide-after="0" :enterable="false">
+              <button
+                type="button"
+                class="barButton runButton"
+                :disabled="!canvasReady || !roomRole.isHost.value || runningDemo || selectedIds.length === 0"
+                aria-label="运行所选节点"
+                @click="runSelection">
+                <span class="toolIcon" :style="{ '--tool-icon': `url(&quot;${iconCanvasRun}&quot;)` }" aria-hidden="true" />
+                <span class="barLabel">{{ translate("运行所选") }}</span>
               </button>
             </el-tooltip>
             <!-- 三倍间隔：把「运行」动词与指针工具组分开。 -->

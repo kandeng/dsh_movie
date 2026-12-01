@@ -29,7 +29,7 @@
  * @module dsh-movie-gateway/movie-executor/dataflow/runner
  */
 
-import type { ExecMessage, PromptGraph } from '@dsh-movie/protocol'
+import type { ExecMessage, PromptGraph, RunCostSummary } from '@dsh-movie/protocol'
 import type { JobId, JobOutcome } from '@deepseek-ai/dsh-jobs'
 import { isModelUnavailable } from '../errors.ts'
 import type { RunPromptDeps } from '../runner.ts'
@@ -38,7 +38,7 @@ import { createMovieCoreFactory } from './cores.ts'
 import { runDataflow, type DataflowEventSink, type DataflowOutcome } from './engine.ts'
 import { createSubroutineRunner } from './subroutine-runner.ts'
 import type { SubroutineResolver } from '../subroutine.ts'
-import type { RunBudgets } from './types.ts'
+import type { RunBudgets, ToolStep } from './types.ts'
 
 /** The job-surface subset the pure driver needs (the real `Job` satisfies it). */
 export interface DataflowJobHooks {
@@ -59,6 +59,12 @@ export interface RunDataflowPromptDeps extends RunPromptDeps {
    * Absent → an Import fails loudly (no silent pass-through).
    */
   resolveSubroutine?: SubroutineResolver | undefined
+  /**
+   * df16: the env-scrubbed local-tool seam the Tool node's core invokes.
+   * Absent → a Tool node fails loudly (like Import), so an untrusted run can
+   * never spawn a child process.
+   */
+  tool?: ToolStep | undefined
 }
 
 /** Defaults: enough headroom for real runs, tight enough to never hang a room. */
@@ -242,6 +248,7 @@ export async function runDataflowPrompt(
       availability: deps.availability,
       ...(deps.stepText === undefined ? {} : { text: deps.stepText }),
       media: deps.mediaProvider,
+      ...(deps.tool === undefined ? {} : { tool: deps.tool }),
     },
     budgets,
     ...(deps.roomId === undefined ? {} : { roomId: deps.roomId }),
@@ -251,13 +258,29 @@ export async function runDataflowPrompt(
   })
 
   switch (outcome.status) {
-    case 'completed':
+    case 'completed': {
+      // Phase 3 §7.8 — rough per-run consumption record. The engine already
+      // aggregates everything in RunCounters, so surface a cost glance on the
+      // completion frame, the job progress line, the result string, and one
+      // job-log line (no journal, no replay/resume — df15 stays dropped).
+      const c = outcome.counters
+      const cost: RunCostSummary = {
+        executed: c.executed,
+        emitted: c.emitted,
+        delivered: c.delivered,
+        dropped: c.dropped,
+        failed: c.failed,
+        modelCalls: c.modelCalls,
+      }
+      const costLine = `cost: ${String(c.executed)} firing(s), ${String(c.emitted)} emitted, ${String(c.delivered)} delivered, ${String(c.dropped)} dropped, ${String(c.modelCalls)} model call(s)`
       deps.broadcast([
         { type: 'executing', data: { prompt_id: promptId, node: null } },
-        { type: 'execution_success', data: { prompt_id: promptId } },
+        { type: 'execution_success', data: { prompt_id: promptId, cost } },
       ] as ExecMessage[])
-      job.updateProgress(`done: ${String(outcome.counters.executed)} firing(s), ${String(executed.length)} node(s)`)
-      return { status: 'completed', result: `${String(outcome.counters.executed)} token firing(s) across ${String(executed.length)} node(s)` }
+      job.append(`${costLine}\n`, { channel: 'log' })
+      job.updateProgress(`done: ${String(c.executed)} firing(s), ${String(executed.length)} node(s), ${String(c.modelCalls)} model call(s)`)
+      return { status: 'completed', result: `${String(c.executed)} token firing(s) across ${String(executed.length)} node(s); ${costLine}` }
+    }
     case 'failed':
       // The sink already broadcast the single execution_error; this guard only
       // fires for engine-level failures that never reached a sink callback.

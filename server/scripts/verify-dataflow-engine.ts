@@ -19,6 +19,7 @@ import {
   type DataflowOutcome,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/engine.ts'
 import { createMovieCoreFactory } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/cores.ts'
+import { SpawnToolStep, TOOL_ALLOWED_ENV, scrubEnv, tokenizeCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/tool-step.ts'
 import { handlerFor } from '../plugins/dsh-movie-gateway/src/movie-executor/registry.ts'
 import { runDataflowPrompt, execRuntimeFromEnv, type DataflowJobHooks, type RunDataflowPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/runner.ts'
 import { createBadgeTracker } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/badges.ts'
@@ -36,6 +37,7 @@ import type {
   NodeCore,
   RunBudgets,
   TokenEmission,
+  ToolStep,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/types.ts'
 import type { ModelAvailability } from '../plugins/dsh-movie-gateway/src/movie-executor/model-catalog.ts'
 
@@ -289,6 +291,32 @@ function makeCardStore(): TestCardStore {
     },
     dump(roomId: string, nodeId: string): CacheCard[] {
       return byKey.get(`${roomId}:${nodeId}`) ?? []
+    },
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* df16 Tool-node fixtures: a MOCK ToolStep that records every invocation so a  */
+/* test can assert the exact (command, argv) the core spawned — proving the     */
+/* command comes ONLY from the static widget and never from token data flow.    */
+/* -------------------------------------------------------------------------- */
+
+/** One recorded tool invocation: the binary plus its verbatim argv. */
+interface MockToolCall {
+  command: string
+  args: readonly string[]
+}
+
+/** Build a mock {@link ToolStep} returning a fixed stdout, recording each call. */
+function makeMockTool(stdout: string): { tool: ToolStep; calls: MockToolCall[] } {
+  const calls: MockToolCall[] = []
+  return {
+    calls,
+    tool: {
+      async invoke(command: string, args: readonly string[]): Promise<{ stdout: string; exitCode: number }> {
+        calls.push({ command, args })
+        return { stdout, exitCode: 0 }
+      },
     },
   }
 }
@@ -615,7 +643,19 @@ async function main(): Promise<void> {
     check('T14 per-token frames carry the token id', typeof executingA?.token === 'string' && executingA.token !== '', JSON.stringify(executingA))
     const executedA = frames[5]?.data as { output?: Record<string, unknown> }
     check('T14 executed frame keeps the batch output shape', executedA?.output?.['artifact'] === 'hi' && executedA?.output?.['media'] === 'canned', JSON.stringify(executedA?.output))
-    check('T14 job log recorded both node artifacts', logLines.length === 2 && (logLines[0] ?? '').includes('[TextInput] hi'), JSON.stringify(logLines))
+    check('T14 job log recorded both node artifacts', logLines.length >= 2 && (logLines[0] ?? '').includes('[TextInput] hi'), JSON.stringify(logLines))
+    // Phase 3 §7.8 — the completion frame, the job result, and the job log all
+    // carry the rough per-run cost record (no journal, df15 stays dropped).
+    const success = frames.find((frame): boolean => frame.type === 'execution_success')
+    const cost = (success?.data as { cost?: { executed: number; emitted: number; delivered: number; dropped: number; failed: number; modelCalls: number } } | undefined)?.cost
+    check(
+      'T14 execution_success carries the rough cost summary',
+      cost !== undefined && cost.executed === 2 && cost.modelCalls === 0 && cost.failed === 0 && Number.isFinite(cost.emitted) && Number.isFinite(cost.delivered) && Number.isFinite(cost.dropped),
+      JSON.stringify(cost),
+    )
+    const resultText = (outcome as { result?: string }).result ?? ''
+    check('T14 the job result string carries the cost line', resultText.includes('cost:') && resultText.includes('2 token firing(s)'), JSON.stringify(outcome))
+    check('T14 the job log appended one cost summary line', (logLines[logLines.length - 1] ?? '').startsWith('cost:'), JSON.stringify(logLines[logLines.length - 1]))
   }
 
   // T15 — a D15 failure broadcasts exactly ONE execution_error with the batch
@@ -1031,11 +1071,13 @@ async function main(): Promise<void> {
     )
   }
 
-  // T25 — df14a Switch (true verdict): the real control handler routes the
-  // incoming token down ONLY the `true` output (slot 0). The `false` branch
-  // (slot 1) never receives a token, so its sink stays inactive and the run
-  // still settles `completed` — an un-fired branch is NOT a deadlock residual
-  // (residuals count QUEUED tokens only).
+  // T25 — df14a N-way Switch (first-true-wins): with a constant-true condition
+  // skill the router polls branch 0 first, selects it, and forwards the token
+  // down ONLY output slot 0. Branch 1 never receives a token, so its sink stays
+  // inactive and the run still settles `completed` — an un-fired branch is NOT a
+  // deadlock residual (residuals count QUEUED tokens only). The skill is polled
+  // once per branch in sequence order and short-circuits on the first true, so a
+  // constant-true skill resolves in a single call (the legacy 2-way `true` case).
   {
     const graph = graphOf({
       T: { classType: 'TextInput', inputs: { text: 'go' } },
@@ -1073,21 +1115,27 @@ async function main(): Promise<void> {
     })
     check('T25 Switch true-verdict run completes', outcome.status === 'completed', JSON.stringify(outcome))
     check(
-      'T25 the true branch fired and the false branch stayed inactive',
+      'T25 branch 0 fired and branch 1 stayed inactive',
       recorder.executed.includes('A') && !recorder.executed.includes('B'),
       JSON.stringify(recorder.executed),
     )
     check(
-      'T25 the condition seam saw the routed token text',
-      verdictArgs.length === 1 && verdictArgs[0]?.['input'] === 'go',
+      'T25 the condition seam saw the routed token text plus the branch context',
+      verdictArgs.length === 1 &&
+        verdictArgs[0]?.['input'] === 'go' &&
+        verdictArgs[0]?.['branch'] === 0 &&
+        verdictArgs[0]?.['branches'] === 2,
       JSON.stringify(verdictArgs),
     )
-    check('T25 the Switch artifact names the chosen branch', switchArtifact === '[switch true] go', switchArtifact)
+    check('T25 the Switch artifact names the chosen branch', switchArtifact === '[switch → 0 of 2] go', switchArtifact)
   }
 
-  // T26 — df14a Switch (false verdict): the token routes down ONLY the `false`
-  // output (slot 1); the condition skill's lifecycle note reaches the job log
-  // (a verdict is never a hard failure — R3 fail-safe).
+  // T26 — df14a N-way Switch (branch-aware verdict): the condition skill returns
+  // true ONLY for branch 1, so the router skips branch 0 and forwards the token
+  // down output slot 1; the selected branch's lifecycle note reaches the job log
+  // (a verdict is never a hard failure — R3 fail-safe). This is the N-way form of
+  // the legacy "false routes to slot 1" case: each fan-out edge gets its own
+  // boolean decision and the first true wins (exclusive).
   {
     const graph = graphOf({
       T: { classType: 'TextInput', inputs: { text: 'stop' } },
@@ -1104,7 +1152,10 @@ async function main(): Promise<void> {
         graph,
         cacheStore: makeCardStore(),
         roomId: '!room:t26',
-        controlVerdict: async (): Promise<{ value: boolean; note: string }> => ({ value: false, note: 'condition unmet' }),
+        controlVerdict: async (_node, args): Promise<{ value: boolean; note: string }> => ({
+          value: args['branch'] === 1,
+          note: args['branch'] === 1 ? 'condition unmet' : '',
+        }),
         log: (line: string): void => {
           logLines.push(line)
         },
@@ -1115,14 +1166,14 @@ async function main(): Promise<void> {
       sink: recorder,
       concurrency: 1,
     })
-    check('T26 Switch false-verdict run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check('T26 Switch branch-1 verdict run completes', outcome.status === 'completed', JSON.stringify(outcome))
     check(
-      'T26 the false branch fired and the true branch stayed inactive',
+      'T26 branch 1 fired and branch 0 stayed inactive',
       recorder.executed.includes('B') && !recorder.executed.includes('A'),
       JSON.stringify(recorder.executed),
     )
     check(
-      'T26 the lifecycle note reached the job log',
+      'T26 the selected branch lifecycle note reached the job log',
       logLines.some((line): boolean => line.includes('[control]') && line.includes('condition unmet')),
       JSON.stringify(logLines),
     )
@@ -1616,6 +1667,382 @@ async function main(): Promise<void> {
       'T34 an unresolved subroutine name fails the run at the Import',
       unresolvedOutcome.status === 'failed' && unresolvedOutcome.nodeId === 'IMP' && unresolvedOutcome.message.includes('unresolved subroutine'),
       JSON.stringify(unresolvedOutcome),
+    )
+  }
+
+  // T35 — df14a N-way Switch (3 branches, first-true-wins): a Switch fans out to
+  // THREE sub-routine sinks (out-0→A, out-1→B, out-2→C). The condition skill
+  // returns true ONLY for branch 2, so the router polls branches 0,1,2 in
+  // sequence order and forwards the token down ONLY slot 2 — proving the
+  // merged-output width is derived from the wired edges (3), not the nominal
+  // 2-way schema template, and that exactly one branch fires (exclusive).
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'pick' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0] } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+      C: { classType: 'SaveOutput', inputs: { media: ['S', 2] } },
+    })
+    const verdictArgs: Array<Record<string, unknown>> = []
+    let switchArtifact = ''
+    const recorder = makeRecorder()
+    const sink: DataflowEventSink = {
+      ...recorder,
+      tokenExecuted(nodeId: string, token: ExecToken, result: CoreResult): void {
+        recorder.tokenExecuted(nodeId, token, result)
+        if (nodeId === 'S') switchArtifact = result.artifact ?? ''
+      },
+    }
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t35',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t35',
+        controlVerdict: async (_node, args): Promise<{ value: boolean; note: string }> => {
+          verdictArgs.push({ ...args })
+          return { value: args['branch'] === 2, note: '' }
+        },
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink,
+      concurrency: 1,
+    })
+    check('T35 3-way Switch run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T35 only branch 2 fired; branches 0 and 1 stayed inactive',
+      recorder.executed.includes('C') && !recorder.executed.includes('A') && !recorder.executed.includes('B'),
+      JSON.stringify(recorder.executed),
+    )
+    check(
+      'T35 the skill was polled once per branch in sequence order',
+      verdictArgs.length === 3 &&
+        verdictArgs[0]?.['branch'] === 0 &&
+        verdictArgs[1]?.['branch'] === 1 &&
+        verdictArgs[2]?.['branch'] === 2 &&
+        verdictArgs[0]?.['branches'] === 3,
+      JSON.stringify(verdictArgs),
+    )
+    check('T35 the Switch artifact names the chosen branch', switchArtifact === '[switch → 2 of 3] pick', switchArtifact)
+  }
+
+  // T36 — df14a N-way Switch (force-branch override): the `branch` widget >= 0
+  // pins the route to that sequence number and BYPASSES the condition skill
+  // entirely (deterministic debugging / failure localization — an always-true
+  // Switch plus a forced branch runs exactly one sub-routine). Here branch 1 is
+  // forced across three fan-out edges, so B fires and the skill is never called.
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'force' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0], branch: 1 } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+      C: { classType: 'SaveOutput', inputs: { media: ['S', 2] } },
+    })
+    let verdictCalls = 0
+    let switchArtifact = ''
+    const recorder = makeRecorder()
+    const sink: DataflowEventSink = {
+      ...recorder,
+      tokenExecuted(nodeId: string, token: ExecToken, result: CoreResult): void {
+        recorder.tokenExecuted(nodeId, token, result)
+        if (nodeId === 'S') switchArtifact = result.artifact ?? ''
+      },
+    }
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t36',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t36',
+        controlVerdict: async (): Promise<{ value: boolean; note: string }> => {
+          verdictCalls++
+          return { value: true, note: '' }
+        },
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink,
+      concurrency: 1,
+    })
+    check('T36 forced-branch Switch run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T36 the forced branch 1 fired and the others stayed inactive',
+      recorder.executed.includes('B') && !recorder.executed.includes('A') && !recorder.executed.includes('C'),
+      JSON.stringify(recorder.executed),
+    )
+    check('T36 the force override bypassed the condition skill', verdictCalls === 0, `calls=${String(verdictCalls)}`)
+    check('T36 the Switch artifact marks the forced branch', switchArtifact === '[switch → 1 of 3 forced] force', switchArtifact)
+  }
+
+  // T37 — df14a N-way Switch (no branch selected): exclusive routing requires
+  // EXACTLY one edge to fire, so a condition skill that rejects every branch
+  // fails the run loudly at the Switch rather than silently dropping the token
+  // (a silent drop would hide the mis-route — the failure-localization goal).
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'reject' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0] } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t37',
+      coreFactory: createMovieCoreFactory({
+        graph,
+        cacheStore: makeCardStore(),
+        roomId: '!room:t37',
+        controlVerdict: async (): Promise<{ value: boolean; note: string }> => ({ value: false, note: '' }),
+      }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check(
+      'T37 an all-false verdict fails the run at the Switch',
+      outcome.status === 'failed' && outcome.nodeId === 'S' && outcome.message.includes('no branch selected'),
+      JSON.stringify(outcome),
+    )
+    check(
+          'T37 no downstream branch fired',
+          !recorder.executed.includes('A') && !recorder.executed.includes('B'),
+          JSON.stringify(recorder.executed),
+        )
+  }
+
+  // T38 — df14a N-way Switch (forced branch not wired): a `branch` override that
+  // names a sequence number with no fan-out edge fails the run loudly rather
+  // than silently mis-routing or emitting on a slot nothing subscribes to.
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'bad' } },
+      S: { classType: 'Switch', inputs: { in: ['T', 0], branch: 5 } },
+      A: { classType: 'SaveOutput', inputs: { media: ['S', 0] } },
+      B: { classType: 'SaveOutput', inputs: { media: ['S', 1] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t38',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t38' }),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check(
+      'T38 a forced branch that is not wired fails the run at the Switch',
+      outcome.status === 'failed' && outcome.nodeId === 'S' && outcome.message.includes('not wired'),
+      JSON.stringify(outcome),
+    )
+  }
+
+  // T39 — df16 Tool node (bash, MOCK seam): a TextInput trigger fires a
+  // ToolRunner whose STATIC `command` widget is run via the tool seam as
+  // `bash -c <command>`; the child's stdout is emitted on `stdout` (slot 0) and
+  // flows to a downstream SaveOutput. Proves the core reads the widgets, calls
+  // the seam with the right argv, and forwards stdout downstream.
+  {
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'trigger' } },
+      W: { classType: 'ToolRunner', inputs: { in: ['T', 0], executable: 'bash', command: 'echo hello' } },
+      O: { classType: 'SaveOutput', inputs: { media: ['W', 0] } },
+    })
+    const mock = makeMockTool('hello\n')
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t39',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t39' }),
+      seams: { availability: AVAILABILITY, tool: mock.tool },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T39 bash Tool node run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T39 the seam was invoked once as `bash -c <static command>`',
+      mock.calls.length === 1 && mock.calls[0]!.command === 'bash' && mock.calls[0]!.args.join(' ') === '-c echo hello',
+      JSON.stringify(mock.calls),
+    )
+    check(
+      'T39 the Tool node fired and its stdout reached the downstream SaveOutput',
+      recorder.executed.includes('W') && recorder.executed.includes('O'),
+      JSON.stringify(recorder.executed),
+    )
+  }
+
+  // T40 — df16 env-scrub security: the spawned child inherits ONLY the
+  // allowlisted PATH/HOME/TEMP, so no DSH_* secret, API key or token in the
+  // gateway's own environment can leak into a command. Asserted both at the
+  // pure `scrubEnv` boundary AND by really spawning a child that echoes the
+  // (absent) secrets. A non-zero exit must also reject loudly (failure
+  // localization) rather than resolving with empty stdout.
+  {
+    const poisoned: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HOME: '/home/test',
+      TEMP: '/tmp',
+      DSH_API_KEY: 'super-secret',
+      DSH_DB_PASSWORD: 'hunter2',
+      OPENAI_API_KEY: 'sk-leak',
+      RANDOM_VAR: 'noise',
+    }
+    const scrubbed = scrubEnv(poisoned)
+    const scrubbedKeys = Object.keys(scrubbed).sort()
+    check(
+      'T40 scrubEnv keeps only the allowlisted PATH/HOME/TEMP',
+      scrubbedKeys.join(',') === [...TOOL_ALLOWED_ENV].sort().join(','),
+      JSON.stringify(scrubbedKeys),
+    )
+    check(
+      'T40 scrubEnv drops every DSH_*/secret/key/password variable',
+      !Object.keys(scrubbed).some((key): boolean => key.startsWith('DSH_') || key.includes('API_KEY') || key.includes('PASSWORD') || key.includes('SECRET')),
+      JSON.stringify(Object.keys(scrubbed)),
+    )
+    // Real spawn: the child echoes the poisoned secrets — all must be empty,
+    // while the allowlisted PATH still resolves (proves env REPLACES, not merges).
+    const spawnTool = new SpawnToolStep(poisoned)
+    const probe = await spawnTool.invoke('bash', ['-c', 'echo "[$DSH_API_KEY][$OPENAI_API_KEY][$DSH_DB_PASSWORD][$RANDOM_VAR][$PATH]"'])
+    check(
+      'T40 the spawned child sees no secret values (only the allowlisted PATH)',
+      !probe.stdout.includes('super-secret') && !probe.stdout.includes('sk-leak') && !probe.stdout.includes('hunter2') && !probe.stdout.includes('noise') && probe.stdout.includes('/usr/bin'),
+      probe.stdout.trim(),
+    )
+    // A non-zero exit rejects with the stderr diagnostic (never a silent resolve).
+    let rejected = ''
+    try {
+      await new SpawnToolStep(poisoned).invoke('bash', ['-c', 'echo oops >&2; exit 3'])
+    } catch (error) {
+      rejected = error instanceof Error ? error.message : String(error)
+    }
+    check(
+      'T40 a non-zero exit rejects loudly with the exit code and stderr',
+      rejected.includes('exited 3') && rejected.includes('oops'),
+      rejected,
+    )
+  }
+
+  // T41 — df16 static-widget-only: the optional variadic `in` is a TRIGGER edge
+  // whose token content must NEVER reach the command. A malicious upstream
+  // string is fed into `in` while the static widget stays `echo safe`; the
+  // recorded argv must be exactly the static command with no injection text.
+  {
+    const injection = 'INJECT; rm -rf /'
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: injection } },
+      W: { classType: 'ToolRunner', inputs: { in: ['T', 0], executable: 'bash', command: 'echo safe' } },
+    })
+    const mock = makeMockTool('safe\n')
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t41',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t41' }),
+      seams: { availability: AVAILABILITY, tool: mock.tool },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T41 the trigger-token run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    const argBlob = mock.calls.map((call): string => `${call.command} ${call.args.join(' ')}`).join(' | ')
+    check('T41 the command came ONLY from the static widget', mock.calls.length === 1 && argBlob === 'bash -c echo safe', argBlob)
+    check('T41 the upstream token text NEVER reached the spawned command', !argBlob.includes('INJECT') && !argBlob.includes('rm -rf'), argBlob)
+  }
+
+  // T42 — df16 host-seat gate: with NO tool seam wired (an untrusted/offline
+  // run) the Tool node FAILS LOUDLY at the node, like Import, rather than
+  // silently no-op'ing or spawning. An empty static command also fails loudly.
+  {
+    const graph = graphOf({
+      W: { classType: 'ToolRunner', inputs: { executable: 'bash', command: 'echo hi' } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t42',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t42' }),
+      seams: { availability: AVAILABILITY }, // deliberately NO tool seam
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check(
+      'T42 a Tool node with no tool seam fails loudly at the node',
+      outcome.status === 'failed' && outcome.nodeId === 'W' && outcome.message.includes('no local-tool seam'),
+      JSON.stringify(outcome),
+    )
+
+    const emptyGraph = graphOf({
+      W: { classType: 'ToolRunner', inputs: { executable: 'bash', command: '   ' } },
+    })
+    const mock = makeMockTool('unused\n')
+    const emptyOutcome = await runDataflow({
+      graph: emptyGraph,
+      runId: 'verify-t42-empty',
+      coreFactory: createMovieCoreFactory({ graph: emptyGraph, cacheStore: makeCardStore(), roomId: '!room:t42e' }),
+      seams: { availability: AVAILABILITY, tool: mock.tool },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check(
+      'T42 an empty static command fails loudly without spawning',
+      emptyOutcome.status === 'failed' && emptyOutcome.nodeId === 'W' && emptyOutcome.message.includes('empty') && mock.calls.length === 0,
+      JSON.stringify(emptyOutcome),
+    )
+  }
+
+  // T43 — df16 ffmpeg path: the `ffmpeg` executable tokenizes the static command
+  // line into argv (spawned shell-free), unlike bash which takes it verbatim via
+  // `-c`. Also unit-checks the tokenizer's quote/escape handling.
+  {
+    const quoted = tokenizeCommand('-i in.mp4 -vf "scale=640:480" out.mp4')
+    check(
+      'T43 tokenizeCommand splits on whitespace and strips double quotes',
+      JSON.stringify(quoted) === JSON.stringify(['-i', 'in.mp4', '-vf', 'scale=640:480', 'out.mp4']),
+      JSON.stringify(quoted),
+    )
+    const escaped = tokenizeCommand("-filter 'a b' c\\ d")
+    check(
+      'T43 tokenizeCommand honors single quotes and backslash escapes',
+      JSON.stringify(escaped) === JSON.stringify(['-filter', 'a b', 'c d']),
+      JSON.stringify(escaped),
+    )
+    const graph = graphOf({
+      W: { classType: 'ToolRunner', inputs: { executable: 'ffmpeg', command: '-version' } },
+    })
+    const mock = makeMockTool('ffmpeg version 6.0\n')
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t43',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t43' }),
+      seams: { availability: AVAILABILITY, tool: mock.tool },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T43 the ffmpeg Tool node run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check(
+      'T43 ffmpeg is invoked with the tokenized static argv (no shell)',
+      mock.calls.length === 1 && mock.calls[0]!.command === 'ffmpeg' && mock.calls[0]!.args.join(',') === '-version',
+      JSON.stringify(mock.calls),
     )
   }
 

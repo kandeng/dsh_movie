@@ -14,7 +14,7 @@
 
 import { onScopeDispose, ref, type Ref } from "vue";
 import { connectExecSocket, type ExecSocket } from "@dsh-movie/sdk";
-import type { ExecMessage, NodeRunStatus } from "@dsh-movie/protocol";
+import type { ExecMessage, NodeRunStatus, RunCostSummary } from "@dsh-movie/protocol";
 import { sdkConfig } from "@/config";
 
 /** The handle returned by {@link useExecStatus}. */
@@ -25,6 +25,12 @@ export interface ExecStatusHandle {
   statusById: Ref<Map<number, NodeRunStatus>>;
   /** Per-node last `executed` output payload, keyed by numeric node id. */
   outputById: Ref<Map<number, unknown>>;
+  /**
+   * The rough per-run consumption summary (Phase 3 §7.8) from the latest
+   * `execution_success` frame, or `null` until a run completes. Cleared on
+   * {@link ExecStatusHandle.reset}. Absent on the legacy batch runtime.
+   */
+  lastCost: Ref<RunCostSummary | null>;
   /** Read a node's status (defaults to `idle`). */
   statusOf(id: number): NodeRunStatus;
   /** Read a node's last output (or `undefined`). */
@@ -52,6 +58,7 @@ export function useExecStatus(options: { autoConnect?: boolean } = {}): ExecStat
   const connected = ref(false);
   const statusById = ref<Map<number, NodeRunStatus>>(new Map());
   const outputById = ref<Map<number, unknown>>(new Map());
+  const lastCost = ref<RunCostSummary | null>(null);
   let socket: ExecSocket | null = null;
 
   function setStatus(id: number, status: NodeRunStatus): void {
@@ -111,9 +118,15 @@ export function useExecStatus(options: { autoConnect?: boolean } = {}): ExecStat
         }
         break;
       }
+      case "execution_success": {
+        // Phase 3 §7.8: surface the rough per-run cost record (when the
+        // dataflow runtime attached one) for the studio toast/inspector.
+        lastCost.value = message.data.cost ?? null;
+        break;
+      }
       default:
-        // status / queued / execution_start / preview / execution_success carry
-        // no per-node badge transition for the inspector.
+        // status / queued / execution_start / preview carry no per-node badge
+        // transition for the inspector.
         break;
     }
   }
@@ -148,6 +161,7 @@ export function useExecStatus(options: { autoConnect?: boolean } = {}): ExecStat
   function reset(): void {
     statusById.value = new Map();
     outputById.value = new Map();
+    lastCost.value = null;
   }
 
   if (autoConnect) connect();
@@ -157,6 +171,7 @@ export function useExecStatus(options: { autoConnect?: boolean } = {}): ExecStat
     connected,
     statusById,
     outputById,
+    lastCost,
     statusOf: (id) => statusById.value.get(id) ?? "idle",
     outputOf: (id) => outputById.value.get(id),
     reset,

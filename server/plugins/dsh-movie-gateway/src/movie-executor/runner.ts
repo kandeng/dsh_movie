@@ -91,7 +91,10 @@ export interface SkillExecutor {
  * level and an unrunnable skill degrades to a fail-safe default with a `note`,
  * never a thrown failure (R3). Absent without a market + room.
  * @param node - the control node about to route.
- * @param args - the incoming token text the skill judges.
+ * @param args - the verdict arguments forwarded to the skill: `input` (the
+ * resolved incoming token text) plus, for the df14a N-way Switch, `branch` (the
+ * fan-out edge sequence number being polled) and `branches` (the wired fan-out
+ * width) — one boolean decision per edge, first true wins (exclusive).
  * @returns the boolean verdict + a lifecycle note.
  */
 export interface ControlVerdictResolver {

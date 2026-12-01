@@ -3477,6 +3477,8 @@
   "版本历史": "Version history",
   "收起历史": "Collapse history",
   "运行（执行当前工作流）": "Run (execute the current workflow)",
+  "运行所选": "Run selection",
+  "运行所选（仅执行选中节点及其上游）": "Run selection (execute only the selected nodes and their upstream)",
   "光标（悬停高亮节点与连线）": "Cursor (hover to highlight nodes and edges)",
   "移动画布（拖拽一次平移画布）": "Pan Canvas (drag once to pan the canvas)",
   "添加节点（级联菜单创建节点或模板）": "Add Node (create nodes or templates from the cascade menu)",

@@ -100,6 +100,20 @@ export interface MovieNodeSchema {
    * label, keeping the generator family's one-dot look consistent.
    */
   mergeInputs?: boolean
+  /**
+   * Whether the canvas presents this node's several OUTPUT slots as ONE visible
+   * source handle while each fan-out edge keeps a distinct internal slot index
+   * (its "sequence number", shown on hover). The output analog of
+   * {@link mergeInputs}: the slots stay distinct in storage and the executor
+   * (the emission `slot` is the routing primitive), only the rendering merges
+   * them. On connect the bridge assigns the next unused sequence number to the
+   * new edge, so an N-way Switch shows a single dot yet routes EXCLUSIVELY down
+   * whichever edge its condition selects. With this flag the nominal `outputs`
+   * array is just a TYPE TEMPLATE (slot 0's type seeds the handle); the real
+   * fan-out width is derived from the wired edges, never from the schema, so
+   * validation and serialization must special-case it.
+   */
+  mergeOutputs?: boolean
   /** Connection inputs. */
   inputs: readonly NodeSlotSchema[]
   /** Connection outputs. */
@@ -474,22 +488,35 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     classType: 'Switch',
     displayName: 'Switch',
     description:
-      'Route each incoming token down its `true` or `false` output by running an imported boolean condition skill out-of-process (Phase 3 §7.7 — never in-graph eval). With no condition skill imported the token passes through `true` (the node behaves as a wire).',
+      'Route each incoming token down EXACTLY ONE of its fan-out edges (Phase 3 §7.7 — never in-graph eval). The canvas shows a single output handle; every edge you draw gets its own sequence number (0, 1, 2, …) revealed on hover. With `branch` >= 0 the route is pinned to that sequence number (deterministic debugging / failure localization — an always-true Switch plus a forced branch runs exactly one sub-routine). Otherwise an imported boolean condition skill is polled once per branch in sequence order and the FIRST branch it returns true for wins (exclusive). With no condition skill imported the token passes through branch 0 (the node behaves as a wire). If the skill rejects every branch the run fails loudly rather than silently dropping the token.',
     category: 'movie/control',
     family: 'control',
     supportsSkillImport: true,
     // One merged drop zone: the Switch is modality-agnostic, so a single
     // variadic wildcard input accepts any upstream token and forwards it.
     mergeInputs: true,
+    // One merged SOURCE handle: each fan-out edge keeps a distinct internal slot
+    // index (its sequence number). The emission `slot` is already the routing
+    // primitive, so N-way exclusive routing needs NO engine change — the handler
+    // emits the token on exactly one slot and every other slot resolves to an
+    // empty artifact the emission builder filters out.
+    mergeOutputs: true,
     inputs: [{ name: 'in', type: '*', optional: true, variadic: true }],
-    // Two mutually-exclusive branches; the handler emits on exactly one (the
-    // other resolves to an empty artifact the emission builder filters out), so
-    // the emission `slot` is the routing primitive — no engine change needed.
+    // TYPE TEMPLATE only: with `mergeOutputs` the real fan-out width comes from
+    // the wired edges, not this array. Slot 0's wildcard type seeds the single
+    // visible handle; the nominal `true`/`false` names document the legacy 2-way
+    // case (branch 0 = true, branch 1 = false) and keep saved graphs stable.
     outputs: [
       { name: 'true', type: '*' },
       { name: 'false', type: '*' },
     ],
-    widgets: [],
+    widgets: [
+      // df14a N-way: `-1` (default) = poll the condition skill per branch (first
+      // true wins); `>= 0` = pin the route to that edge sequence number,
+      // bypassing the skill entirely. A forced branch that is not wired fails the
+      // run loudly rather than silently mis-routing.
+      { name: 'branch', type: 'INT', default: -1, min: -1 },
+    ],
   },
   {
     classType: 'Loop',
@@ -530,6 +557,31 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     inputs: [{ name: 'in', type: '*', optional: true, variadic: true }],
     outputs: [{ name: 'out', type: '*' }],
     widgets: [{ name: 'subroutine', type: 'STRING', default: '' }],
+  },
+  // ── df16 tool: a static, env-scrubbed local command (bash / ffmpeg) ──
+  {
+    classType: 'ToolRunner',
+    displayName: 'Tool',
+    description:
+      'Run a LOCAL command (bash or ffmpeg) and emit its stdout (Phase 3 §7.7, df16). The command line comes ONLY from the static `command` widget — it is NEVER token-interpolated, so upstream data flow can never inject shell (no RCE from the graph). The optional variadic `in` is a trigger/ordering edge only: its tokens gate WHEN the command runs but are never read into the command. The child is spawned with an env-scrubbed environment (PATH/HOME/TEMP only — every DSH_* secret, API key and token is dropped). Accepted risks (no jail by design): there is NO Docker/nsjail isolation, NO rlimits/path allowlist and NO per-command timeout, so a command may touch the host filesystem and a hung command wedges the run until the wall-clock watchdog trips.',
+    category: 'movie/tool',
+    family: 'generator',
+    modality: 'text',
+    // Single merged drop zone: the trigger input is modality-agnostic, so one
+    // variadic wildcard slot accepts an edge from any upstream node. The tokens
+    // are a trigger/ordering signal only — never read into the command.
+    mergeInputs: true,
+    inputs: [{ name: 'in', type: '*', optional: true, variadic: true }],
+    outputs: [{ name: 'stdout', type: 'TEXT' }],
+    widgets: [
+      // The interpreter/binary to spawn. `bash` runs `command` as a shell line
+      // (`bash -c <command>`); `ffmpeg` runs it as an argument line
+      // (`ffmpeg <command>`). The allowlist is exactly these two (df16 scope).
+      { name: 'executable', type: 'COMBO', options: ['bash', 'ffmpeg'], default: 'bash' },
+      // The STATIC command line. Authored on the widget only; never built from
+      // incoming tokens, so the data flow can never reach the shell.
+      { name: 'command', type: 'STRING', multiline: true, default: '' },
+    ],
   },
 ]
 

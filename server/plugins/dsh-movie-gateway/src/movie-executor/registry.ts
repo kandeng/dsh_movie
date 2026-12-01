@@ -99,6 +99,20 @@ export function modalityOf(classType: string): NodeModality | undefined {
 }
 
 /**
+ * df14a N-way Switch: true when a `class_type` presents its several OUTPUT slots
+ * as ONE visible source handle while each fan-out edge keeps a distinct internal
+ * slot index (schema `mergeOutputs`). The real fan-out width is then derived
+ * from the wired edges, NOT the nominal `outputs` array (which is only a type
+ * template), so link validation must skip the static slot-range check for such
+ * a source and the executor learns the branch set from the graph.
+ * @param classType - the node class to check.
+ * @returns true when the class merges its output slots on the canvas.
+ */
+export function mergesOutputs(classType: string): boolean {
+  return SCHEMA_BY_TYPE.get(classType)?.mergeOutputs === true
+}
+
+/**
  * The catalog display name of a `class_type` (the Cache node's card naming
  * falls back to it when a source node carries no custom canvas title).
  * @param classType - the node class to look up.
@@ -195,17 +209,34 @@ export interface NodeHandlerContext {
   /**
    * df14: run THIS control node's imported boolean condition skill and reduce it
    * to a verdict (out-of-process; §7.7 — never in-graph eval). The `args` carry
-   * the resolved incoming token text so the skill can judge it. Absent when the
-   * run has no market/room skill runner (offline verification), in which case a
-   * control node applies its documented default (Switch → pass-through `true`).
-   * The binding closure logs any lifecycle note; the handler reads only the bool.
+   * the resolved incoming token text (`input`) plus, for the df14a N-way Switch,
+   * the polled edge sequence number (`branch`) and wired fan-out width
+   * (`branches`) so the skill makes one boolean decision per edge. Absent when
+   * the run has no market/room skill runner (offline verification), in which
+   * case a control node applies its documented default (Switch → branch 0). The
+   * binding closure logs any lifecycle note; the handler reads only the bool.
    */
   controlVerdict?: ((args: Readonly<Record<string, unknown>>) => Promise<boolean>) | undefined
+  /**
+   * df14a N-way Switch: the distinct OUTPUT slot indices of THIS node that have
+   * at least one wired fan-out edge, ascending — the edge "sequence numbers" the
+   * exclusive router polls and emits on. Populated by a runtime that knows the
+   * graph edges (the dataflow core); absent on the deprecated batch walk, where
+   * the Switch falls back to its nominal 2-way `true`/`false` slots. A
+   * merged-output node's real width comes from this list, never the schema.
+   */
+  outputBranches?: readonly number[] | undefined
 }
 
 /** One node execution result: the ordered output slot artifacts. */
 export interface NodeHandlerOutput {
-  /** Artifact per output slot index (must match the schema's outputs). */
+  /**
+   * Artifact per output slot index. For a fixed-width node this matches the
+   * schema's `outputs` length; a merged-output node (df14a N-way Switch) returns
+   * one entry per WIRED fan-out edge (its `outputBranches` width), emitting the
+   * token on exactly the selected slot and an empty artifact — filtered out by
+   * the emission builder — on every other slot.
+   */
   outputs: unknown[]
   /** A short display artifact for the lifecycle log / `executed` payload. */
   artifact?: string | undefined

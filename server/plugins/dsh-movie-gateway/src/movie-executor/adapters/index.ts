@@ -486,16 +486,27 @@ function controlHandler(schema: MovieNodeSchema): NodeHandler {
 }
 
 /**
- * The Switch node (df14a): resolve the incoming token, run the boolean
- * condition skill, and forward the token down ONLY the matching output slot
- * (`true` = slot 0, `false` = slot 1). The non-selected slot carries an empty
- * artifact, which the runtimes' emission builder filters out, so exactly one
- * branch fires — the emission `slot` is already the routing primitive, no engine
- * change is needed.
+ * The Switch node (df14a, N-way exclusive): resolve the incoming token, pick
+ * EXACTLY ONE fan-out edge, and forward the token down only that edge's output
+ * slot. The canvas shows a single merged source handle; each wired edge keeps a
+ * distinct internal slot index (its "sequence number"), supplied by the runtime
+ * as `ctx.outputBranches`. Every non-selected slot carries an empty artifact,
+ * which the runtimes' emission builder filters out, so exactly one branch fires
+ * — the emission `slot` is already the routing primitive, no engine change is
+ * needed.
  *
- * The verdict comes from the run's `controlVerdict` seam (an imported
- * out-of-process skill). With no seam wired (offline) the token passes through
- * `true`, so an unconfigured Switch behaves as a wire.
+ * Selection, in priority order:
+ *  1. a `branch` widget >= 0 pins the route to that sequence number ( bypassing
+ *     the skill — deterministic debugging / failure localization);
+ *  2. otherwise the run's `controlVerdict` seam (an imported out-of-process
+ *     boolean skill, §7.7 — never in-graph eval) is polled once per branch in
+ *     sequence order and the FIRST true wins; the skill sees
+ *     `{ input, branch, branches }` so an N-way condition can pick one edge;
+ *  3. with no seam wired (offline) the token passes through branch 0, so an
+ *     unconfigured Switch behaves as a wire.
+ *
+ * If the skill rejects EVERY branch the run fails loudly — exclusive routing
+ * means exactly one edge must fire, so a silent drop would hide the mis-route.
  */
 async function runSwitch(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
   const values = resolveSlotValues(ctx, ctx.inputs['in'])
@@ -504,10 +515,48 @@ async function runSwitch(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
     .map((entry): string => display(entry))
     .filter((entry): boolean => entry !== '')
     .join('\n\n')
-  // No seam (offline / no market+room) → pass-through `true` (an inert wire).
-  const verdict = ctx.controlVerdict === undefined ? true : await ctx.controlVerdict({ input: text })
-  const artifact = `[switch ${verdict ? 'true' : 'false'}] ${text}`
-  const outputs: unknown[] = verdict ? [passthrough, ''] : ['', passthrough]
+
+  // The wired fan-out edges' sequence numbers, ascending. A runtime that knows
+  // the graph (the dataflow core) supplies them; the deprecated batch walk does
+  // not, so fall back to the nominal 2-way `true`/`false` slots — a 2-edge Switch
+  // then behaves exactly as the legacy binary router.
+  const branches: readonly number[] =
+    ctx.outputBranches !== undefined && ctx.outputBranches.length > 0 ? ctx.outputBranches : [0, 1]
+  const width = branches.reduce((widest, slot): number => Math.max(widest, slot), 0) + 1
+
+  // A `branch` widget >= 0 pins the route, bypassing the condition skill.
+  const forcedRaw = Number(ctx.inputs['branch'] ?? -1)
+  const forced = Number.isInteger(forcedRaw) ? forcedRaw : -1
+
+  let selected: number
+  if (forced >= 0) {
+    if (!branches.includes(forced)) {
+      throw new Error(`Switch: forced branch ${forced} is not wired (wired sequence numbers: ${branches.join(', ')})`)
+    }
+    selected = forced
+  } else if (ctx.controlVerdict === undefined) {
+    // No seam (offline / no market+room): inert wire to the first branch.
+    selected = branches[0] as number
+  } else {
+    // One boolean decision per branch, in sequence order; the FIRST true wins.
+    selected = -1
+    for (const branch of branches) {
+      const chosen = await ctx.controlVerdict({ input: text, branch, branches: branches.length })
+      if (chosen) {
+        selected = branch
+        break
+      }
+    }
+    if (selected < 0) {
+      throw new Error(
+        `Switch: no branch selected — the condition skill returned false for all ${branches.length} branch(es) (sequence numbers: ${branches.join(', ')}); exclusive routing requires exactly one`,
+      )
+    }
+  }
+
+  const outputs: unknown[] = new Array<unknown>(width).fill('')
+  outputs[selected] = passthrough
+  const artifact = `[switch → ${selected} of ${branches.length}${forced >= 0 ? ' forced' : ''}] ${text}`
   return { outputs, artifact, media: 'canned' }
 }
 
@@ -549,8 +598,39 @@ function runImport(ctx: NodeHandlerContext): NodeHandlerOutput {
   return { outputs: [passthrough], artifact: `[import passthrough] ${text}`, media: 'canned' }
 }
 
+/**
+ * The Tool node on the BATCH runtime (df16). Spawning an env-scrubbed child
+ * needs the dataflow `ToolStep` seam, which only the token runtime wires
+ * (`dataflow/cores.ts` makeToolCore), so the deprecated batch walk degenerates
+ * to a passthrough of the trigger tokens on `stdout`. The real local-command
+ * execution — static-widget command, bash/ffmpeg, env-scrubbed child — lives in
+ * the dataflow Tool core.
+ */
+function runTool(ctx: NodeHandlerContext): NodeHandlerOutput {
+  const values = resolveSlotValues(ctx, ctx.inputs['in'])
+  const passthrough: unknown = values.length === 1 ? values[0] : values
+  const executable = display(ctx.inputs['executable'] ?? 'bash')
+  return {
+    outputs: [passthrough],
+    artifact: `[tool ${executable} passthrough — the batch runtime has no local-tool seam]`,
+    media: 'canned',
+  }
+}
+
+/** Build the (batch passthrough) handler for the Tool class (df16). */
+function toolHandler(_schema: MovieNodeSchema): NodeHandler {
+  return {
+    async run(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
+      return runTool(ctx)
+    },
+  }
+}
+
 /** Build the handler for one functional class by family dispatch (D4). */
 function handlerForSchema(schema: MovieNodeSchema): NodeHandler {
+  // df16: the Tool node is a generator-family class but runs a LOCAL command,
+  // not a model — give it a dedicated (batch passthrough) handler.
+  if (schema.classType === 'ToolRunner') return toolHandler(schema)
   switch (schema.family) {
     case 'source': return sourceHandler(schema)
     case 'generator': return generatorHandler(schema)
@@ -560,7 +640,7 @@ function handlerForSchema(schema: MovieNodeSchema): NodeHandler {
   }
 }
 
-/** The built-in handlers for all twelve functional class types. */
+/** The built-in handlers for all thirteen functional class types. */
 export const BUILTIN_NODE_HANDLERS: Readonly<Record<string, NodeHandler>> = Object.fromEntries(
   FUNCTIONAL_NODES.map((schema): [string, NodeHandler] => [schema.classType, handlerForSchema(schema)]),
 )

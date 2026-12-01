@@ -15,7 +15,7 @@
  */
 
 import { slotCompatible, type PromptGraph, type PromptGraphNode } from '@dsh-movie/protocol'
-import { classTypeOutputs, inputSlotSchema, isKnownClassType, outputSlotSchema } from './registry.ts'
+import { classTypeOutputs, inputSlotSchema, isKnownClassType, mergesOutputs, outputSlotSchema } from './registry.ts'
 
 /** The per-node error bundle returned in a failed validation. */
 export interface NodeError {
@@ -111,8 +111,13 @@ export function validatePromptGraph(graph: PromptGraph): PromptValidation {
           continue
         }
         const sourceNode: PromptGraphNode | undefined = graph[sourceId]
+        // df14a N-way Switch: a merged-output source's real fan-out width comes
+        // from the wired edges, not its nominal schema `outputs` (only a type
+        // template), so ANY non-negative slot index is a valid edge sequence
+        // number — skip the static upper-bound check but still reject negatives.
+        const mergedSource = sourceNode !== undefined && mergesOutputs(sourceNode.class_type)
         const sourceOutputs = sourceNode === undefined ? undefined : classTypeOutputs(sourceNode.class_type)
-        if (sourceOutputs !== undefined && (slot < 0 || slot >= sourceOutputs.length)) {
+        if (slot < 0 || (!mergedSource && sourceOutputs !== undefined && slot >= sourceOutputs.length)) {
           addError(id, classType, `input "${inputKey}" links to out-of-range slot ${slot} on node "${sourceId}"`)
           continue
         }

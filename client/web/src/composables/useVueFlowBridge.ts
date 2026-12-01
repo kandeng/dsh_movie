@@ -38,6 +38,7 @@ import type {
 import {
   inHandle,
   mergesInputs,
+  mergesOutputs,
   nextNodeId,
   outHandle,
   routeInputSlotByType,
@@ -507,7 +508,31 @@ export function useVueFlowBridge(options: UseVueFlowBridgeOptions = {}): VueFlow
     return routed >= 0 ? inHandle(routed) : fallback;
   }
 
+  /**
+   * df14a N-way Switch: resolve the SOURCE handle for a connection. A
+   * merged-output node shows ONE source handle, so every drag leaves from slot
+   * 0; assign the new edge the smallest free output sequence number so each
+   * fan-out edge keeps a distinct internal slot (the emission `slot` routing
+   * primitive) while the canvas stays a single dot. Every other node keeps the
+   * handle the user actually dragged from.
+   */
+  function routeMergedOutputHandle(connection: Connection): string {
+    const fallback = connection.sourceHandle ?? outHandle(0);
+    const sourceClassType = flow.findNode(connection.source)?.data?.classType ?? "";
+    if (!mergesOutputs(sourceClassType)) return fallback;
+    const used = new Set<number>();
+    for (const edge of flow.getEdges.value) {
+      if (edge.source !== connection.source || !edge.sourceHandle) continue;
+      const slot = Number(edge.sourceHandle.split("-")[1] ?? 0);
+      if (Number.isInteger(slot)) used.add(slot);
+    }
+    let next = 0;
+    while (used.has(next)) next += 1;
+    return outHandle(next);
+  }
+
   const offConnect = flow.onConnect((connection: Connection) => {
+    const sourceHandle = routeMergedOutputHandle(connection);
     const targetHandle = routeMergedHandle(connection);
     retireStaleEdge(connection.target, targetHandle);
     const link = allocateLinkId();
@@ -515,7 +540,7 @@ export function useVueFlowBridge(options: UseVueFlowBridgeOptions = {}): VueFlow
       id: `link-${link}`,
       source: connection.source,
       target: connection.target,
-      sourceHandle: connection.sourceHandle ?? outHandle(0),
+      sourceHandle,
       targetHandle,
       data: { linkId: link },
     } as MovieFlowEdge;

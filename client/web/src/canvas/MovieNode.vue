@@ -24,7 +24,7 @@ import { computed, inject } from "vue";
 import { Handle, Position, useVueFlow, type NodeProps } from "@vue-flow/core";
 import { IconCircleDashed, IconCircleDot, IconVolume2 } from "@tabler/icons-vue";
 import { translate } from "@dsh-movie/i18n/vue";
-import { mergesInputs, schemaFor, type MovieNodeData } from "@/canvas/graphMapper";
+import { mergesInputs, mergesOutputs, schemaFor, type MovieNodeData } from "@/canvas/graphMapper";
 import { nodeSkin } from "@/canvas/nodeSkin";
 import { CANVAS_TOOL_KEY } from "@/canvas/toolContext";
 
@@ -95,6 +95,53 @@ const anyInputConnected = computed(() =>
  */
 const mergedAriaLabel = computed(() =>
   renderedInputs.value.map((slot) => `${slot.name || "in"} · ${slot.type}`).join("  |  "));
+
+/**
+ * df14a N-way Switch: merged-OUTPUT rendering (schema `mergeOutputs`). The
+ * node's several fan-out edges collapse to ONE visible source handle, but each
+ * edge keeps a distinct internal slot index (its sequence number) so the
+ * executor's per-slot routing stays the primitive. The handle count is DYNAMIC
+ * — derived from the wired edges, not the nominal schema template — so a fresh
+ * Switch shows one dot and every new edge adds an invisible same-position anchor.
+ */
+const mergedOutputs = computed(() => mergesOutputs(data.value.classType));
+
+/** Output slot indices that currently carry a fan-out edge, ascending. */
+const wiredOutputBranches = computed(() => {
+  const slots: number[] = [];
+  for (const edge of edges.value) {
+    if (edge.source !== props.id || !edge.sourceHandle) continue;
+    const slot = Number(edge.sourceHandle.split("-")[1] ?? -1);
+    if (Number.isInteger(slot) && slot >= 0) slots.push(slot);
+  }
+  return [...new Set(slots)].sort((a, b) => a - b);
+});
+
+/**
+ * The output slots rendered as handles. A fixed-width node renders its schema
+ * outputs verbatim; a merged-output node renders one collapsed anchor per wired
+ * fan-out edge (at least the nominal width, so a brand-new Switch still has a
+ * dot to drag from).
+ */
+const renderedOutputs = computed(() => {
+  const nominal = data.value.outputs ?? [];
+  if (!mergedOutputs.value) return nominal;
+  const highest = wiredOutputBranches.value.length > 0
+    ? wiredOutputBranches.value[wiredOutputBranches.value.length - 1]!
+    : -1;
+  const width = Math.max(nominal.length, highest + 1);
+  const seed = nominal[0];
+  return Array.from({ length: width }, (_, i) => nominal[i] ?? seed ?? { name: `out ${i}`, type: "*", link: null });
+});
+
+/** Any fan-out edge connected — drives the single merged dot's filled state. */
+const anyOutputConnected = computed(() => wiredOutputBranches.value.length > 0);
+
+/** Accessibility label for the merged source handle (its edge sequence numbers). */
+const mergedOutputAriaLabel = computed(() =>
+  wiredOutputBranches.value.length > 0
+    ? `fan-out branches ${wiredOutputBranches.value.join(", ")}`
+    : "output");
 
 function asText(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -198,14 +245,26 @@ const mediaName = computed(() => {
           class="handleIcon" :size="18" aria-hidden="true" />
       </Handle>
       <Handle
-        v-for="(slot, i) in (data.outputs ?? [])" :key="`hout-${i}`"
+        v-for="(slot, i) in renderedOutputs" :key="`hout-${i}`"
         :id="`out-${i}`" type="source" :position="Position.Right"
-        class="nodeHandle" :class="{ connected: connectedHandles.has(`out-${i}`) }"
-        :style="{ top: `${((i + 1) / ((data.outputs ?? []).length + 1)) * 100}%` }"
-        :aria-label="`${slot.name || `out ${i}`} · ${slot.type}`">
-        <span class="portLabel portOut">{{ slot.name || `out ${i}` }}</span>
-        <component :is="connectedHandles.has(`out-${i}`) ? IconCircleDot : IconCircleDashed" class="handleIcon" :size="18" aria-hidden="true" />
+        class="nodeHandle"
+        :class="mergedOutputs
+          ? { mergedAnchor: i > 0, connected: i === 0 && anyOutputConnected }
+          : { connected: connectedHandles.has(`out-${i}`) }"
+        :style="{ top: mergedOutputs ? '50%' : `${((i + 1) / (renderedOutputs.length + 1)) * 100}%` }"
+        :aria-label="mergedOutputs ? (i === 0 ? mergedOutputAriaLabel : undefined) : `${slot.name || `out ${i}`} · ${slot.type}`">
+        <span v-if="!mergedOutputs" class="portLabel portOut">{{ slot.name || `out ${i}` }}</span>
+        <component
+          v-if="!mergedOutputs || i === 0"
+          :is="(mergedOutputs ? anyOutputConnected : connectedHandles.has(`out-${i}`)) ? IconCircleDot : IconCircleDashed"
+          class="handleIcon" :size="18" aria-hidden="true" />
       </Handle>
+      <!-- df14a N-way Switch: on node hover, reveal each wired fan-out edge's
+           sequence number beside the single merged source handle (a clean
+           number, never the dropped schema-jargon title). -->
+      <div v-if="mergedOutputs && wiredOutputBranches.length > 0" class="outSeqBadges" aria-hidden="true">
+        <span v-for="branch in wiredOutputBranches" :key="`seq-${branch}`" class="outSeqBadge">{{ branch }}</span>
+      </div>
     </div>
   </div>
 </template>
@@ -218,6 +277,7 @@ const mediaName = computed(() => {
   text-align: left;
 
   &:hover .nodeHandle .handleIcon { opacity: 1; }
+  &:hover .outSeqBadges { opacity: 1; }
 
   // Tool-mode hover highlight: any of cursor/connect/delete lights the card border.
   &.toolHoverable:hover .contentCard {
@@ -315,6 +375,37 @@ const mediaName = computed(() => {
 
   .portIn { right: calc(100% + 4px); }
   .portOut { left: calc(100% + 4px); }
+
+  // df14a N-way Switch: the sequence-number legend for a merged source handle.
+  // Hidden until the node is hovered, then a vertical stack of tiny badges sits
+  // just right of the single dot, one per wired fan-out edge, in sequence order.
+  .outSeqBadges {
+    position: absolute;
+    top: 50%;
+    right: -34px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transform: translateY(-50%);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease-out;
+  }
+
+  .outSeqBadge {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 3px;
+    border-radius: 8px;
+    background: var(--el-color-primary);
+    color: #fff;
+    font-size: 10px;
+    line-height: 16px;
+    font-weight: 600;
+  }
 }
 
 // D13: the whole status vocabulary on the card is this dot + the border color.

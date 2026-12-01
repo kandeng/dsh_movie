@@ -151,7 +151,7 @@ function offlineChecks(): void {
   const missingFunctional = FUNCTIONAL_NODES
     .map((node): string => node.classType)
     .filter((classType): boolean => !(classType in catalog))
-  check('registry advertises all twelve functional class types', missingFunctional.length === 0, missingFunctional.length === 0 ? '12 classes' : `missing: ${missingFunctional.join(', ')}`)
+  check('registry advertises all sixteen functional class types', missingFunctional.length === 0, missingFunctional.length === 0 ? '16 classes' : `missing: ${missingFunctional.join(', ')}`)
 
   // Phase-5 D1: handler registry resolves functional classes; legacy steps stay
   // on the fallback path (no registered handler).

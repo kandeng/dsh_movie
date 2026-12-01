@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "vue-tsc"
+    "typecheck": "vue-tsc",
+    "verify:run-selection": "node scripts/verify-run-selection.ts"
   },
   "dependencies": {
     "@dsh-movie/i18n": "workspace:*",
