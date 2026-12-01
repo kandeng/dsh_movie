@@ -48,6 +48,10 @@ import time
 import urllib.error
 import urllib.request
 
+# The non-realtime HTTP SpeechSynthesizer endpoint only accepts the batch
+# `-tts-` family.  `*-realtime-*` ids are streaming/WebSocket conversational
+# models and are rejected here (400 InvalidParameter) — use --model to try
+# other `-tts-` ids; a realtime id is refused up-front with a clear message.
 MODEL = "qwen-audio-3.0-tts-plus"
 # Default system voice for this model (from Alibaba's official voice sheet).
 # Voices are model-specific — a voice from another model returns
@@ -147,6 +151,16 @@ def parse_args(argv) -> argparse.Namespace:
 
 def main(argv=None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+
+    # Realtime ids are a different (streaming/WebSocket) product line; the
+    # batch endpoint used below cannot serve them, so refuse early with an
+    # actionable message instead of surfacing the cryptic upstream 400.
+    if "realtime" in args.model.lower():
+        print(f"ERROR: {args.model} is a REALTIME (streaming/WebSocket) conversational model.")
+        print("       This script uses the non-realtime HTTP SpeechSynthesizer endpoint,")
+        print("       which only accepts the batch `-tts-` family.")
+        print("       Re-run with e.g. --model qwen-audio-3.0-tts-plus.")
+        return 2
 
     # ── resolve the two text inputs ──────────────────────────────────────
     if args.story_file:

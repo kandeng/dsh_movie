@@ -104,11 +104,14 @@ export function ttsConfigFromEnv(env: NodeJS.ProcessEnv = process.env): TtsModel
 /**
  * Whether a pinned model id denotes a Bailian speech-synthesis model.
  * ComfyUI audio pins are checkpoint filenames (`*.safetensors`) and never
- * contain `tts`, so this cleanly separates the two backends.
+ * contain `tts`/`realtime`, so this cleanly separates the two backends.
+ * `*-realtime-*` ids are matched too so they route to the speech backend and
+ * fail HONESTLY (they are streaming-only) instead of silently falling through
+ * to the ComfyUI Stable Audio SFX graph and producing noise.
  * @param modelId - the editor-pinned `model` widget value.
  */
 export function isTtsModelId(modelId: string): boolean {
-  return /tts/i.test(modelId)
+  return /tts|realtime/i.test(modelId)
 }
 
 /** Coerce one resolved input value to a non-empty string, or `undefined`. */
@@ -167,6 +170,16 @@ export function createTtsProvider(config: TtsModelConfig, logger: TtsProviderLog
     async generate(classType: string, inputs: Record<string, unknown>, hooks?: MediaHooks): Promise<MediaGeneration> {
       // The editor's pinned model is authoritative; fall back to the env default.
       const model = text(inputs['model']) ?? config.defaultModel
+      // Realtime ids are a streaming/WebSocket conversational family; the batch
+      // HTTP endpoint below cannot serve them, so refuse with an actionable
+      // error rather than letting the node silently emit SFX noise.
+      if (/realtime/i.test(model)) {
+        throw new Error(
+          `${classType}: ${model} is a realtime (streaming) speech model; the non-realtime ` +
+          `HTTP backend only accepts '-tts-' models (e.g. qwen-audio-3.0-tts-plus). ` +
+          `Pick a '-tts-' model in the editor.`,
+        )
+      }
       const prompt = promptOf(inputs)
       if (prompt === '') throw new Error(`${classType}: no text input linked — nothing to synthesize`)
       const { text: spoken, instruction } = splitTextAndInstruction(prompt)
