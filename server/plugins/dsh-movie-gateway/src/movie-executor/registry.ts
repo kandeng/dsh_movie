@@ -250,6 +250,12 @@ export interface NodeHandlerOutput {
   pieces?: readonly TokenPiece[] | undefined
   /** The media kind/tag produced (`canned` for placeholder paths). */
   media?: string | undefined
+  /**
+   * The modality tag for the `executed` frame. Passthrough nodes (SaveOutput)
+   * INHERIT it from the upstream artifact so the Studio editor renders the
+   * matching player; absent = the runner stamps the node's schema modality.
+   */
+  modality?: string | undefined
   /** Phase 8 P8-M3: raw output bytes from a real GPU backend. */
   bytes?: Uint8Array | undefined
   /** Phase 8 P8-M3: suggested file name for the produced bytes. */

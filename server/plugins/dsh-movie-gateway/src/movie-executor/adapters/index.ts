@@ -323,6 +323,45 @@ async function runStoryboardLoop(schema: MovieNodeSchema, ctx: NodeHandlerContex
   }
 }
 
+/**
+ * Map a link source's DECLARED output-slot type to the modality the Studio
+ * editor renders. Legacy movie-pipeline slot types fold onto their media kind;
+ * `*` (Cache replay / Switch fan-out) and unknown types return `undefined` so
+ * the caller falls back to extension sniffing.
+ */
+function modalityOfSourceType(sourceType: string | undefined): string | undefined {
+  switch (sourceType) {
+    case 'IMAGE':
+    case 'STORYBOARD':
+      return 'image'
+    case 'VIDEO':
+    case 'CLIP':
+    case 'MOVIE':
+      return 'video'
+    case 'AUDIO':
+      return 'audio'
+    case 'TEXT':
+    case 'SCRIPT':
+    case 'SHOT_PLAN':
+    case 'ASSET':
+      return 'text'
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Fallback modality sniff from an artifact's file extension. The ComfyUI
+ * `/view?filename=…png&type=output` form keeps the extension INSIDE the query
+ * string, so the lookahead also accepts a `?`/`&`/`#` boundary.
+ */
+function modalityOfArtifact(artifact: string): string | undefined {
+  if (/\.(?:png|jpe?g|webp|gif|bmp|avif|svg)(?=$|[?&#])/i.test(artifact)) return 'image'
+  if (/\.(?:mp4|webm|mov|mkv|m4v|avi)(?=$|[?&#])/i.test(artifact)) return 'video'
+  if (/\.(?:mp3|wav|ogg|opus|flac|m4a|aac)(?=$|[?&#])/i.test(artifact)) return 'audio'
+  return undefined
+}
+
 /** Build the handler for one combiner class (pure function, no model call). */
 function combinerHandler(schema: MovieNodeSchema): NodeHandler {
   return {
@@ -341,8 +380,22 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
         return { outputs: [artifact], artifact, media: 'canned' }
       }
       // SaveOutput: terminal passthrough — the linked artifact is the run output.
+      // The executed frame INHERITS the upstream artifact's modality: stamping
+      // this node's own schema modality ('video') made the Studio editor render
+      // an image artifact inside a <video> player and buried text in the JSON
+      // dump. Prefer the inbound link's declared source-slot type; fall back to
+      // extension sniffing (a Cache/Switch replay carries the `*` slot type).
       const saved = parts[0]
-      return { outputs: [], artifact: display(saved), media: 'canned' }
+      const artifact = display(saved)
+      const firstLink = asLinkList(ctx.inputs['media'])?.[0] ?? asLink(ctx.inputs['media'])
+      const sourceType = firstLink === undefined ? undefined : ctx.linkSourceType?.(firstLink[0], firstLink[1])
+      const modality = modalityOfSourceType(sourceType) ?? modalityOfArtifact(artifact)
+      return {
+        outputs: [],
+        artifact,
+        media: 'canned',
+        ...(modality === undefined ? {} : { modality }),
+      }
     },
   }
 }

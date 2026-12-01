@@ -494,6 +494,17 @@ const outputMediaKind = computed<"image" | "video" | "audio" | "">(() => {
   return "";
 });
 
+/**
+ * Row-5 text view: a TEXT-modality artifact (e.g. the Save Output passthrough
+ * of a Text Generator) renders as clean prose; everything else falls back to
+ * the raw JSON summary of the executed frame.
+ */
+const outputText = computed(() => {
+  const output = selectedOutput.value;
+  if (output !== undefined && output.modality === "text" && output.artifact !== "") return output.artifact;
+  return outputSummary.value || translate("尚无输出，运行工作流后查看");
+});
+
 function statusTagType(status: NodeRunStatus): "success" | "danger" | "warning" | "info" {
   if (status === "success") return "success";
   if (status === "error") return "danger";
@@ -2179,7 +2190,7 @@ function goLogin() {
               class="outputAudio"
               :src="selectedOutput?.artifact"
               controls />
-            <pre v-else class="outputPre">{{ outputSummary || translate("尚无输出，运行工作流后查看") }}</pre>
+            <pre v-else class="outputPre">{{ outputText }}</pre>
           </div>
           <div v-if="selectedMovieStep?.artifact" class="outputBlock">
             <div class="outputLabel">

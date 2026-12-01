@@ -598,8 +598,12 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         }
 
         /* -- D8: artifact echo (skipped when real bytes were already posted) */
+        // SaveOutput passthrough: the executed frame INHERITS the upstream
+        // artifact's modality (the handler stamps it); every other node keeps
+        // its own schema modality.
+        const frameModality = result.modality ?? modality
         if (!mediaPosted && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
-          const kind: EchoKind = modality === 'text' || legacyText || result.media === 'llm' ? 'text' : 'media'
+          const kind: EchoKind = frameModality === 'text' || legacyText || result.media === 'llm' ? 'text' : 'media'
           await notifier.echoArtifact(roomId, classType, String(artifact), kind)
         }
 
@@ -630,7 +634,7 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           artifact,
           ...(legacyText ? { media: false as const } : result.media === undefined ? {} : { media: result.media }),
           outputs,
-          ...(modality === undefined ? {} : { modality }),
+          ...(frameModality === undefined ? {} : { modality: frameModality }),
           ...(contentRef === undefined ? {} : { contentRef }),
           ...(result.bytes === undefined ? {} : { bytes: result.bytes }),
           ...(result.filename === undefined ? {} : { filename: result.filename }),

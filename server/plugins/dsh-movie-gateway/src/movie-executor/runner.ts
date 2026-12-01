@@ -321,7 +321,9 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
               const result = await handler.run(ctx)
               outputsByNode.set(id, result.outputs)
               if (result.pieces !== undefined) piecesByNode.set(id, result.pieces)
-              const modality = modalityOf(currentType)
+              // Passthrough nodes (SaveOutput) inherit the upstream artifact's
+              // modality so both runners stamp the same executed frame.
+              const modality = result.modality ?? modalityOf(currentType)
               let artifact = result.artifact ?? ''
               let contentRef: Record<string, unknown> | undefined
               // P8-M3: real GPU output bytes → room media message + local artifact
