@@ -10,8 +10,8 @@
  * Asserts:
  *  - FUNCTIONAL_NODES: exactly 16 entries, each with a family and no step
  *    (modality on every non-control class), covering the role × modality grid
- *    (4 sources / 5 generators / 4 combiners / 3 control routers) plus the
- *    df16 Tool node;
+ *    (4 sources / 4 generators / 5 combiners / 3 control routers; the df16
+ *    Tool node lives in the combiner family, palette "Utilities");
  *  - MOVIE_NODES: the six legacy step nodes keep step 1..6, are all
  *    `deprecated: true`, and carry no family/modality;
  *  - slot system: SUBTYPE_OF is acyclic with base values in MEDIA_SLOT_TYPES,
@@ -69,7 +69,7 @@ check(
   new Set(ALL_NODES.map((node): string => node.classType)).size === ALL_NODES.length,
 )
 
-const GRID: Readonly<Record<string, number>> = { source: 4, generator: 5, combiner: 4, control: 3 }
+const GRID: Readonly<Record<string, number>> = { source: 4, generator: 4, combiner: 5, control: 3 }
 for (const [family, expected] of Object.entries(GRID)) {
   const members = FUNCTIONAL_NODES.filter((node): boolean => node.family === family)
   check(`family "${family}" has ${expected} classes`, members.length === expected, `got ${members.length}`)

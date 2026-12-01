@@ -561,11 +561,11 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
   // ── df16 tool: a static, env-scrubbed local command (bash / ffmpeg) ──
   {
     classType: 'ToolRunner',
-    displayName: 'Tool',
+    displayName: 'CLI Tool',
     description:
       'Run a LOCAL command (bash or ffmpeg) and emit its stdout (Phase 3 §7.7, df16). The command line comes ONLY from the static `command` widget — it is NEVER token-interpolated, so upstream data flow can never inject shell (no RCE from the graph). The optional variadic `in` is a trigger/ordering edge only: its tokens gate WHEN the command runs but are never read into the command. The child is spawned with an env-scrubbed environment (PATH/HOME/TEMP only — every DSH_* secret, API key and token is dropped). Accepted risks (no jail by design): there is NO Docker/nsjail isolation, NO rlimits/path allowlist and NO per-command timeout, so a command may touch the host filesystem and a hung command wedges the run until the wall-clock watchdog trips.',
-    category: 'movie/tool',
-    family: 'generator',
+    category: 'movie/combiner',
+    family: 'combiner',
     modality: 'text',
     // Single merged drop zone: the trigger input is modality-agnostic, so one
     // variadic wildcard slot accepts an edge from any upstream node. The tokens

@@ -3416,7 +3416,7 @@
   "Image Generator": "ตัวสร้างภาพ",
   "Video Generator": "ตัวสร้างวิดีโอ",
   "Audio Generator": "ตัวสร้างเสียง",
-  "Tool": "เครื่องมือ",
+  "CLI Tool": "เครื่องมือ CLI",
   "Text Reviewer": "ตัวตรวจทานข้อความ",
   "Image Reviewer": "ตัวตรวจทานภาพ",
   "Video Reviewer": "ตัวตรวจทานวิดีโอ",

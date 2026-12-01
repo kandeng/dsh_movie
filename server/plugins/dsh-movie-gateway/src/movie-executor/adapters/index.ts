@@ -628,8 +628,9 @@ function toolHandler(_schema: MovieNodeSchema): NodeHandler {
 
 /** Build the handler for one functional class by family dispatch (D4). */
 function handlerForSchema(schema: MovieNodeSchema): NodeHandler {
-  // df16: the Tool node is a generator-family class but runs a LOCAL command,
-  // not a model — give it a dedicated (batch passthrough) handler.
+  // df16: the CLI Tool node sits in the combiner family (Utilities palette)
+  // but runs a LOCAL command, not a model — give it a dedicated (batch
+  // passthrough) handler.
   if (schema.classType === 'ToolRunner') return toolHandler(schema)
   switch (schema.family) {
     case 'source': return sourceHandler(schema)
