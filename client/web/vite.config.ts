@@ -287,9 +287,25 @@ function providerInfoBridge(): Plugin {
   }
 
   /**
+   * ACT: 兼容模式 /models 只发布 id：按 id 家族后缀回退推断响应模态（图像/视频/
+   * 语音家族按模式识别；其余聊天·推理·多模态理解模型的响应模态为文本）。原生目录
+   * 可达时以 inference_metadata.response_modality 为准，本推断仅兜底——与 ComfyUI
+   * /model_catalog 缺 modality 字段时 catalogModality 的回退推断同一先例。
+   */
+  function compatibleModality(id: string): Modality {
+    const f = id.toLowerCase();
+    if (f.includes("image") || f.includes("-img") || f.includes("img-")) return "image";
+    if (f.includes("video") || f.includes("t2v") || f.includes("i2v") || f.includes("vace")) return "video";
+    if (f.includes("tts") || f.includes("asr") || f.includes("audio") || f.includes("paraformer") || f.includes("cosyvoice") || f.includes("sensevoice")) return "audio";
+    return "text";
+  }
+
+  /**
    * ACT: OpenAI 兼容模型列表 → 模型卡片（百炼/火山/Anthropic/OpenAI 共用）。
    * 上游 /models 仅发布 id（无模态/描述/价格字段），卡片只携带上游真源信息：
-   * id/名称 + 就绪状态 + 接入格式；不合成描述、价格与模态，宁缺毋假。
+   * id/名称 + 就绪状态；不合成描述与价格，宁缺毋假。模态按 id 家族回退推断
+   * （compatibleModality）：否则挑选页的模态过滤会把兼容模式目录整体滤空
+   * （文本生成节点挑不到任何百炼模型，只剩 ComfyUI 的 text_encoders）。
    */
   async function listModels(
     url: string,
@@ -307,6 +323,7 @@ function providerInfoBridge(): Plugin {
         kind: "models",
         name: id,
         description: "",
+        modality: compatibleModality(id),
         status: "ready",
         price: null,
         // ACT: 不再合成 meta.format（“Format HTTPS API” 标签信息量低，已按用户要求移除）；

@@ -60,6 +60,8 @@ export interface ProvidersHandle {
   cardState(row: CardFeedRow): "ready" | "not-installed" | "offline";
   byId(id: string): ProviderRecord | undefined;
   connect(id: string): Promise<void>;
+  /** Probe-only re-handshake of one provider (no engine lifecycle side effects). */
+  revalidate(id: string): Promise<void>;
   disconnect(id: string): Promise<void>;
   /** Create or update one provider access (optimistic + persisted). */
   save(record: ProviderRecord): void;
@@ -239,8 +241,17 @@ function loadFor(userId: string): void {
   if (key === storageKey) return;
   storageKey = key;
   providers.value = load(key);
-  // ACT: 载入后立即以 .env 真源回填 env 驱动接入的输入字段。
-  void applyEnvDefaults();
+  // ACT: 载入后立即以 .env 真源回填 env 驱动接入的输入字段；回填完成后再对存档里
+  // 仍标 connected 的接入做后台纯探针重验证（字段未回填时远程探针会误报 no-base-url）。
+  void applyEnvDefaults().then(() => {
+    // ACT: 存档的 connected 是上次会话的旧判定——引擎可能已下线（H20 宕机后其模型卡
+    // 仍挂 Ready 并被列出的缺陷）：逐家重验证，探针失败翻 error，cardsOf 随之不再
+    // 列出其卡片；演示目录源无真实握手，跳过。
+    for (const row of providers.value) {
+      if (row.demo === true || row.status !== "connected") continue;
+      void handshake(row, false);
+    }
+  });
 }
 
 /** Guarded read of one `/info` card entry (external payloads are untrusted). */
@@ -338,6 +349,65 @@ function describeError(error: unknown): string {
 }
 
 /**
+ * ACT: 连接握手本体（用户主动 connect 与载入后台重验证共用）。ensure=true 保留
+ * 本机 ComfyUI 的生命周期语义（未启动则经 /local-comfy/ensure 拉起）；ensure=false
+ * 为纯探针：只问引擎/平台当下是否可达，绝不副作用拉起或关停任何服务。
+ */
+async function handshake(provider: ProviderRecord, ensure: boolean): Promise<void> {
+  provider.status = "connecting";
+  provider.error = null;
+  try {
+    if (ensure && provider.providerType === "local-comfy") {
+      const ensured = await fetch("/local-comfy/ensure", {
+        method: "POST",
+        signal: AbortSignal.timeout(150_000),
+      });
+      if (!ensured.ok) {
+        const body = (await ensured.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(typeof body?.error === "string" && body.error !== "" ? body.error : `HTTP ${ensured.status}`);
+      }
+    }
+    let payload: InfoPayload;
+    if (provider.providerType !== undefined) {
+      // ACT: 类型化接入：把字段所填信息交给同源桥 /supply-probe，由桥按供应商类型
+      // 真实访问对应平台（百炼/火山/Anthropic/OpenAI 模型列表，ComfyUI 引擎状态）；
+      // 上游错误原样透传，绝不伪造卡片。
+      const res = await fetch("/supply-probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ type: provider.providerType, fields: provider.fields ?? {} }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(typeof body?.error === "string" && body.error !== "" ? body.error : `HTTP ${res.status}`);
+      }
+      payload = readPayload(await res.json());
+    } else {
+      const base = provider.baseUrl.trim().replace(/\/+$/, "");
+      const headers: Record<string, string> = {};
+      if (provider.apiKey.trim() !== "") headers["Authorization"] = `Bearer ${provider.apiKey.trim()}`;
+      const res = await fetch(`${base}/info`, { headers, signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      payload = readPayload(await res.json());
+    }
+    provider.cards = payload.cards;
+    // Keep recorded usage; seed counts for cards newly appeared in /info.
+    const usage: Record<string, number> = { ...provider.usage };
+    for (const card of payload.cards) {
+      if (usage[card.id] === undefined) usage[card.id] = payload.usage?.[card.id] ?? 0;
+    }
+    provider.usage = usage;
+    if (payload.engine !== undefined) provider.engine = payload.engine;
+    provider.status = "connected";
+    provider.connectedAt = Date.now();
+  } catch (caught) {
+    provider.status = "error";
+    provider.error = describeError(caught);
+  }
+}
+
+/**
  * Create (or reuse) the singleton provider registry handle.
  * @returns the {@link ProvidersHandle}.
  */
@@ -369,60 +439,14 @@ export function useProviders(): ProvidersHandle {
   async function connect(id: string): Promise<void> {
     const provider = byId(id);
     if (provider === undefined || provider.status === "connecting") return;
-    provider.status = "connecting";
-    provider.error = null;
-    try {
-      // ACT: 本机 ComfyUI 生命周期（Connect 语义）：引擎未启动则先经桥
-      // /local-comfy/ensure（server/comfy_start.sh → comfyui-local 用户单元）拉起
-      // 再连接；已在运行则原样复用，绝不重启。
-      if (provider.providerType === "local-comfy") {
-        const ensured = await fetch("/local-comfy/ensure", {
-          method: "POST",
-          signal: AbortSignal.timeout(150_000),
-        });
-        if (!ensured.ok) {
-          const body = (await ensured.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(typeof body?.error === "string" && body.error !== "" ? body.error : `HTTP ${ensured.status}`);
-        }
-      }
-      let payload: InfoPayload;
-      if (provider.providerType !== undefined) {
-        // ACT: 类型化接入：把字段所填信息交给同源桥 /supply-probe，由桥按供应商类型
-        // 真实访问对应平台（百炼/火山/Anthropic/OpenAI 模型列表，ComfyUI 引擎状态）；
-        // 上游错误原样透传，绝不伪造卡片。
-        const res = await fetch("/supply-probe", {
-          method: "POST",
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-          body: JSON.stringify({ type: provider.providerType, fields: provider.fields ?? {} }),
-          signal: AbortSignal.timeout(12000),
-        });
-        if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(typeof body?.error === "string" && body.error !== "" ? body.error : `HTTP ${res.status}`);
-        }
-        payload = readPayload(await res.json());
-      } else {
-        const base = provider.baseUrl.trim().replace(/\/+$/, "");
-        const headers: Record<string, string> = {};
-        if (provider.apiKey.trim() !== "") headers["Authorization"] = `Bearer ${provider.apiKey.trim()}`;
-        const res = await fetch(`${base}/info`, { headers, signal: AbortSignal.timeout(8000) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        payload = readPayload(await res.json());
-      }
-      provider.cards = payload.cards;
-      // Keep recorded usage; seed counts for cards newly appeared in /info.
-      const usage: Record<string, number> = { ...provider.usage };
-      for (const card of payload.cards) {
-        if (usage[card.id] === undefined) usage[card.id] = payload.usage?.[card.id] ?? 0;
-      }
-      provider.usage = usage;
-      if (payload.engine !== undefined) provider.engine = payload.engine;
-      provider.status = "connected";
-      provider.connectedAt = Date.now();
-    } catch (caught) {
-      provider.status = "error";
-      provider.error = describeError(caught);
-    }
+    await handshake(provider, true);
+  }
+
+  /** Probe-only re-handshake (load-time revalidation / honest offline flip). */
+  async function revalidate(id: string): Promise<void> {
+    const provider = byId(id);
+    if (provider === undefined || provider.status === "connecting") return;
+    await handshake(provider, false);
   }
 
   async function disconnect(id: string): Promise<void> {
@@ -499,6 +523,7 @@ export function useProviders(): ProvidersHandle {
     cardState,
     byId,
     connect,
+    revalidate,
     disconnect,
     save,
     remove,
