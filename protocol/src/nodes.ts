@@ -407,11 +407,12 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // meaning) but hidden from the editor: the sound/music flavor follows the
       // pinned model and the prompt, so a selector would only compete with them.
       { name: 'kind', type: 'COMBO', options: ['sound', 'music'], default: 'sound' },
-      // Model selector (parity with the other generators): the pinned
-      // Plugins-catalog weight filename picked via the Studio editor's Select
-      // button; the executor maps it onto the bundled Stable Audio template
-      // whose primary weight it is. APPENDED last so saved graphs' positional
-      // `widgets_values` keep their meaning.
+      // Model selector (parity with the other generators): the id pinned via
+      // the Studio editor's Select button is the AUTHORITATIVE backend choice.
+      // A Bailian speech id (contains `tts`, e.g. `qwen-audio-3.0-tts-plus`)
+      // routes the node to the Bailian TTS provider; a ComfyUI checkpoint
+      // filename (or no pin) keeps the bundled Stable Audio SFX template.
+      // APPENDED last so saved graphs' positional `widgets_values` keep meaning.
       { name: 'model', type: 'STRING', default: '' },
     ],
   },

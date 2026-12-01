@@ -31,6 +31,7 @@ import { cannedMediaProvider, createRoutingMediaProvider } from './movie-executo
 import { LlmTextAgent } from './movie-executor/llm-text.ts'
 import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-provider.ts'
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
+import { createAudioRoutingProvider, createTtsProvider, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
@@ -246,22 +247,30 @@ export function apply(ctx: Context, config: Config): void {
     const comfyProvider = comfyConfig === undefined
       ? undefined
       : createComfyProvider(comfyConfig, ctx.logger, loadComfyTemplates())
+    // Bailian TTS backend for the Audio Generator: the Studio editor's pinned
+    // model (e.g. `qwen-audio-3.0-tts-plus`) is authoritative — a `tts` pin
+    // routes here, anything else keeps the ComfyUI Stable Audio SFX backend.
+    const ttsConfig = ttsConfigFromEnv({ ...process.env, BAILIAN_API_KEY: bailianKey })
+    const ttsProvider = ttsConfig === undefined ? undefined : createTtsProvider(ttsConfig, ctx.logger)
+    const audioProvider = createAudioRoutingProvider({ tts: ttsProvider, comfy: comfyProvider })
     // Route functional generators (D15 + P8 D2): ImageGenerator → ComfyUI when
     // configured; VideoGenerator → ComfyUI when configured else Happyhorse;
-    // AudioGenerator → ComfyUI (Stable Audio Open) when configured; everything
-    // else stays on the canned offline fallback so the legacy six-step
-    // pipeline + verify bridges are unchanged.
+    // AudioGenerator → the audio router (a Bailian `tts` pin → TTS provider,
+    // otherwise ComfyUI Stable Audio Open) when either backend is configured;
+    // everything else stays on the canned offline fallback so the legacy
+    // six-step pipeline + verify bridges are unchanged.
     const routingMediaProvider = createRoutingMediaProvider({
       ...(comfyProvider === undefined ? {} : { image: comfyProvider }),
       ...((comfyProvider ?? videoProvider) === undefined ? {} : { video: comfyProvider ?? videoProvider }),
-      ...(comfyProvider === undefined ? {} : { audio: comfyProvider }),
+      ...(audioProvider === undefined ? {} : { audio: audioProvider }),
       fallback: cannedMediaProvider,
     })
     // The D15 availability gate, now dynamic for the GPU modalities (P8-M5):
     // text needs a live LLM; image needs a configured ComfyUI whose last health
     // probe passed (fail-closed before the first probe); video needs a ready
     // ComfyUI OR a configured Happyhorse endpoint; audio needs a ready ComfyUI
-    // whose inventory covers the Stable Audio template.
+    // whose inventory covers the Stable Audio template OR a configured Bailian
+    // TTS key (the editor-pinned model then selects the speech backend).
     const availability: ModelAvailability = {
       for(modality) {
         if (modality === undefined) return 'available'
@@ -271,7 +280,10 @@ export function apply(ctx: Context, config: Config): void {
           const comfyReady = comfyProvider !== undefined && comfyProvider.readiness().video
           return comfyReady || videoProvider !== undefined ? 'available' : 'unavailable'
         }
-        if (modality === 'audio') return comfyProvider !== undefined && comfyProvider.readiness().audio ? 'available' : 'unavailable'
+        if (modality === 'audio') {
+          const comfyReady = comfyProvider !== undefined && comfyProvider.readiness().audio
+          return comfyReady || ttsProvider !== undefined ? 'available' : 'unavailable'
+        }
         return 'unavailable'
       },
     }
