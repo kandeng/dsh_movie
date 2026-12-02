@@ -19,6 +19,25 @@ import type { PostFile, PostOptions, VideoRefPost } from './types.ts'
 /** The chatroom "gadget" msgtype: a workspace-ref video our client renders rich. */
 const VIDEO_REF_MSGTYPE = 'dsh.video'
 
+/** Bound on one best-effort media upload so a hung homeserver/proxy can never block the event. */
+const UPLOAD_TIMEOUT_MS = 60_000
+
+/**
+ * Race one upload against a wall clock. The losing promise is deliberately
+ * left to settle on its own: poster/clip mxc are courtesy payloads for foreign
+ * clients, and the rich `dsh.video` event (workspace path) must post even when
+ * an upload hangs or the homeserver rejects a large body.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`upload timed out after ${ms}ms`)), ms)
+      timer.unref?.()
+    }),
+  ])
+}
+
 /** The imperative poster bound to one bot client. */
 export interface RoomPoster {
   /** Send an `m.text` message. */
@@ -93,15 +112,26 @@ export function createRoomPoster(client: sdk.MatrixClient): RoomPoster {
       return uploaded.content_uri
     },
     async sendVideoRef(roomId, ref, options) {
+      // Both uploads are best-effort: playback rides the gateway workspace Range
+      // route, so a failed/hung poster or clip upload must degrade the event
+      // (no thumbnail / no mxc url) instead of aborting it entirely.
       let thumbnailUrl: string | undefined
       if (ref.posterBytes !== undefined) {
-        const poster = await client.uploadContent(ref.posterBytes, { name: `${ref.filename}.jpg`, type: 'image/jpeg' })
-        thumbnailUrl = poster.content_uri
+        try {
+          const poster = await withTimeout(client.uploadContent(ref.posterBytes, { name: `${ref.filename}.jpg`, type: 'image/jpeg' }), UPLOAD_TIMEOUT_MS)
+          thumbnailUrl = poster.content_uri
+        } catch {
+          thumbnailUrl = undefined
+        }
       }
       let clipUrl: string | undefined
       if (ref.clipBytes !== undefined) {
-        const clip = await client.uploadContent(ref.clipBytes, { name: ref.filename, type: ref.mime })
-        clipUrl = clip.content_uri
+        try {
+          const clip = await withTimeout(client.uploadContent(ref.clipBytes, { name: ref.filename, type: ref.mime }), UPLOAD_TIMEOUT_MS)
+          clipUrl = clip.content_uri
+        } catch {
+          clipUrl = undefined
+        }
       }
       const info: Record<string, unknown> = {
         mimetype: ref.mime,

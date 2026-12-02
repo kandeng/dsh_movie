@@ -245,6 +245,31 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
   }
 
   /**
+   * Remux an mp4 so the `moov` index atom precedes `mdat` (`+faststart`).
+   * Bailian/Wan clips ship moov-at-end, which forces the browser to fetch the
+   * file tail before the first frame and turns every seek into a
+   * non-sequential jump — the intermittent stall spinner even when the file
+   * streams from localhost over the gateway Range route. Stream-copy (no
+   * re-encode, ~100ms for a 14MB clip); any failure keeps the original bytes.
+   */
+  async function faststart(bytes: Uint8Array, mime: string): Promise<Uint8Array> {
+    if (!mime.startsWith('video/')) return bytes
+    const stem = join(tmpdir(), `dsh-faststart-${randomUUID()}`)
+    const input = `${stem}.in`
+    const output = `${stem}.mp4`
+    try {
+      writeFileSync(input, bytes)
+      await execFileAsync(FFMPEG, ['-y', '-v', 'error', '-i', input, '-c', 'copy', '-movflags', '+faststart', output])
+      return existsSync(output) ? readFileSync(output) : bytes
+    } catch {
+      return bytes
+    } finally {
+      rmSync(input, { force: true })
+      rmSync(output, { force: true })
+    }
+  }
+
+  /**
    * ffprobe the duration and extract a 640-wide JPEG poster frame from the
    * in-memory clip (spilled to a temp file for ffmpeg). Both are best-effort:
    * a missing ffmpeg or an undecodable clip yields an event without them.
@@ -294,6 +319,9 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined> {
       if (roomId === '') return undefined
       const result: { uri?: string | undefined; path?: string | undefined } = {}
+      // Faststart the clip BEFORE persistence so every consumer (gateway Range
+      // route, optional clip mxc) serves a browser-friendly container.
+      const stored = await faststart(bytes, mime)
       // Local copy under <roomDir>/artifacts/ (P8-M3): the file name is
       // sanitized and the store guards the room-relative path (zip-slip).
       let relPath: string | undefined
@@ -301,7 +329,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
         const safeName = filename.replace(/[^A-Za-z0-9._-]/g, '_')
         relPath = `artifacts/${nodeId.replace(/[^A-Za-z0-9._-]/g, '_')}-${safeName}`
         try {
-          if (artifactWriter.writeArtifact(roomId, relPath, bytes)) result.path = relPath
+          if (artifactWriter.writeArtifact(roomId, relPath, stored)) result.path = relPath
         } catch (error) {
           logger.warn('[movie-executor] artifact write failed for room %s: %s', roomId, error instanceof Error ? error.message : String(error))
           relPath = undefined
@@ -313,7 +341,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
         // so the Matrix leg (poster upload + rich event + optional clip mxc)
         // becomes a warn-only background echo — a slow or dead homeserver can
         // no longer delay or fail the generating node.
-        enqueueVideoEcho(roomId, classType, relPath, bytes, filename, mime)
+        enqueueVideoEcho(roomId, classType, relPath, stored, filename, mime)
       } else if (poster?.postMedia !== undefined) {
         // Non-video media (chat-inline images/audio) and video WITHOUT a
         // workspace sink keep the legacy synchronous Matrix media message.
