@@ -33,6 +33,7 @@ import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
 import { createAudioRoutingProvider, createTtsProvider, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
+import { backendForModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
 import type { PromptGraph } from '@dsh-movie/protocol'
@@ -46,16 +47,41 @@ import type {} from 'dsh-movie-market/types'
 export type { MovieGateway, MovieGatewayInfo } from './types.ts'
 
 /**
- * ACT: class types the routing media provider actually sends to the ComfyUI
- * backend (image / video / audio generators). A submit carrying NONE of them —
- * a pure LLM / text / control workflow — is backed solely by the Bailian seam
- * and must NOT 503 just because the GPU engine is offline.
+ * ACT: the generator classes the routing media provider can send to the ComfyUI
+ * backend, mapped to their modality. Whether a generator node actually rides
+ * ComfyUI now depends on its configured model pin (Supply-driven routing), not
+ * on its class alone — a `wan3.0-video`-pinned VideoGenerator resolves to
+ * Bailian and must NOT trip the ComfyUI health gate / 503.
  */
-const COMFY_BACKED_CLASSES: ReadonlySet<string> = new Set(['ImageGenerator', 'VideoGenerator', 'AudioGenerator'])
+const MODALITY_OF_GENERATOR: Readonly<Record<string, RoutableModality>> = {
+  ImageGenerator: 'image',
+  VideoGenerator: 'video',
+  AudioGenerator: 'audio',
+}
 
-/** True when any node of the submitted graph routes through the ComfyUI backend. */
-function graphNeedsComfyBackend(graph: PromptGraph): boolean {
-  return Object.values(graph).some((node) => COMFY_BACKED_CLASSES.has(node.class_type))
+/** A generator node's configured `model` pin (a literal widget value), if any. */
+function modelPinOf(inputs: Record<string, unknown>): string | undefined {
+  const pin = inputs['model']
+  return typeof pin === 'string' && pin.trim() !== '' ? pin : undefined
+}
+
+/**
+ * True when any generator node of the submitted graph resolves to the ComfyUI
+ * backend for its configured model pin. A graph whose generators all route to
+ * Bailian — or a pure text/control workflow — is backed solely by the Bailian
+ * seam and must NOT 503 just because the GPU engine is offline.
+ * @param graph - the submitted prompt graph.
+ * @param resolve - the Supply-driven model-pin → backend-family resolver.
+ */
+function graphNeedsComfyBackend(
+  graph: PromptGraph,
+  resolve: (pin: string | undefined, modality: RoutableModality) => BackendFamily | undefined,
+): boolean {
+  return Object.values(graph).some((node) => {
+    const modality = MODALITY_OF_GENERATOR[node.class_type]
+    if (modality === undefined) return false
+    return resolve(modelPinOf(node.inputs), modality) === 'comfy'
+  })
 }
 
 /**
@@ -244,26 +270,44 @@ export function apply(ctx: Context, config: Config): void {
     // a code change. Templates are server-held (D10); the DSH process stays
     // model-code-free.
     const comfyConfig = comfyConfigFromEnv()
+    const comfyTemplates = loadComfyTemplates()
     const comfyProvider = comfyConfig === undefined
       ? undefined
-      : createComfyProvider(comfyConfig, ctx.logger, loadComfyTemplates())
+      : createComfyProvider(comfyConfig, ctx.logger, comfyTemplates)
     // Bailian TTS backend for the Audio Generator: the Studio editor's pinned
     // model (e.g. `qwen-audio-3.0-tts-plus`) is authoritative — a `tts` pin
     // routes here, anything else keeps the ComfyUI Stable Audio SFX backend.
     const ttsConfig = ttsConfigFromEnv({ ...process.env, BAILIAN_API_KEY: bailianKey })
     const ttsProvider = ttsConfig === undefined ? undefined : createTtsProvider(ttsConfig, ctx.logger)
     const audioProvider = createAudioRoutingProvider({ tts: ttsProvider, comfy: comfyProvider })
-    // Route functional generators (D15 + P8 D2): ImageGenerator → ComfyUI when
-    // configured; VideoGenerator → ComfyUI when configured else Happyhorse;
-    // AudioGenerator → the audio router (a Bailian `tts` pin → TTS provider,
-    // otherwise ComfyUI Stable Audio Open) when either backend is configured;
-    // everything else stays on the canned offline fallback so the legacy
-    // six-step pipeline + verify bridges are unchanged.
+    // Supply-driven model-pin → backend-family resolver. The primary source of
+    // truth is the client-published Supply inventory (the connected providers'
+    // model cards); the fallback keeps a DashScope-style pin on Bailian and a
+    // bundled ComfyUI weight on ComfyUI. Nothing here hardcodes a model id, so
+    // the node editor's configured model alone decides the backend.
+    const resolveOpts: ResolveOptions = {
+      templates: comfyTemplates,
+      bailianVideo: videoProvider !== undefined,
+      bailianTts: ttsProvider !== undefined,
+      comfyConfigured: comfyProvider !== undefined,
+    }
+    const resolveModel = (pin: string | undefined, modality: RoutableModality): BackendFamily | undefined =>
+      backendForModel(pin, modality, resolveOpts)
+    // Route functional generators (D15 + P8 D2) by class AND by the node's
+    // configured model pin: `image`/`video`/`audio` are the ComfyUI legs,
+    // `bailianVideo`/`bailianTts` the Bailian legs a pin can select. `resolve`
+    // decides per-node, so a `wan3.0-video` VideoGenerator rides Bailian even
+    // while ComfyUI is configured. Without a resolver (verifiers) the historical
+    // class-type precedence applies; everything else stays on the canned offline
+    // fallback so the legacy six-step pipeline + verify bridges are unchanged.
     const routingMediaProvider = createRoutingMediaProvider({
       ...(comfyProvider === undefined ? {} : { image: comfyProvider }),
-      ...((comfyProvider ?? videoProvider) === undefined ? {} : { video: comfyProvider ?? videoProvider }),
+      ...(comfyProvider === undefined ? {} : { video: comfyProvider }),
       ...(audioProvider === undefined ? {} : { audio: audioProvider }),
+      ...(videoProvider === undefined ? {} : { bailianVideo: videoProvider }),
+      ...(ttsProvider === undefined ? {} : { bailianTts: ttsProvider }),
       fallback: cannedMediaProvider,
+      resolve: resolveModel,
     })
     // The D15 availability gate, now dynamic for the GPU modalities (P8-M5):
     // text needs a live LLM; image needs a configured ComfyUI whose last health
@@ -333,7 +377,7 @@ export function apply(ctx: Context, config: Config): void {
         // (TextInput/TextGenerator/…) runs with the GPU engine offline.
         ...(comfyProvider === undefined ? {} : {
           beforeRun: async (graph: PromptGraph): Promise<void> => {
-            if (!graphNeedsComfyBackend(graph)) return
+            if (!graphNeedsComfyBackend(graph, resolveModel)) return
             const readiness = await comfyProvider.probe(false)
             if (!readiness.image && !readiness.video) {
               throw new Error('ComfyUI backend is not ready (health probe failed closed)')

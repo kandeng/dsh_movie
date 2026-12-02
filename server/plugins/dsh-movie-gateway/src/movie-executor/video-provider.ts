@@ -127,8 +127,14 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
     async generate(classType: string, inputs: Record<string, unknown>): Promise<MediaGeneration> {
       const prompt = promptOf(inputs)
       const imgUrl = text(inputs['image'])
+      // Supply-driven routing: the node editor's configured model pin is
+      // authoritative for WHICH DashScope video model renders this clip
+      // (e.g. `wan3.0-video`); the env `DSH_VIDEO_MODEL` is only the default
+      // when the node carries no pin. Mirrors `server/test/bailian_video_check.py`.
+      const pinned = text(inputs['model'])
+      const model = pinned ?? config.model
       const body = {
-        model: config.model,
+        model,
         input: { prompt, ...(imgUrl === undefined ? {} : { img_url: imgUrl }) },
         parameters: { audio: config.audio },
       }

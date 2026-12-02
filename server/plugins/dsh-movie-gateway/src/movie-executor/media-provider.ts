@@ -18,6 +18,8 @@
  * @module dsh-movie-gateway/movie-executor/media-provider
  */
 
+import type { BackendFamily, RoutableModality } from './model-routing.ts'
+
 /** The result of one media generation. */
 export interface MediaGeneration {
   /** A short, honest description of the produced (placeholder) artifact. */
@@ -57,6 +59,13 @@ export interface MediaProvider {
 }
 
 /**
+ * Resolve a generator node's configured model pin to the backend family that
+ * serves it (Supply-driven routing). Injected by the gateway so the routing
+ * provider stays free of the template/inventory knowledge.
+ */
+export type RoutingResolve = (pin: string | undefined, modality: RoutableModality) => BackendFamily | undefined
+
+/**
  * The shipped placeholder provider: no GPU/model inference runs on the DSH host,
  * so media steps emit an honest canned artifact and paint `success` truthfully
  * as a placeholder rather than pretending to render real media.
@@ -71,21 +80,41 @@ export const cannedMediaProvider: MediaProvider = {
 }
 
 /**
- * Route media generation by class type (D15 + Phase 8 D2): the functional
- * `ImageGenerator` goes to the local ComfyUI provider when configured, the
- * functional `VideoGenerator` goes to ComfyUI when configured else the Bailian
- * "Happyhorse" provider; every other class type (the legacy six-step media,
- * and any modality the availability gate would already have rejected) falls
- * back to the canned provider so the legacy pipeline stays green.
- * @param routes - the real image/video providers (when configured) + the canned fallback.
+ * Route media generation by class type AND by the node's configured model pin
+ * (Supply-driven routing). The `image`/`video`/`audio` routes are the ComfyUI /
+ * combined-audio defaults; `bailianVideo`/`bailianTts` are the Bailian legs a
+ * model pin can select. When a {@link RoutingResolve} is supplied it decides the
+ * backend family from the pin; without one (verifiers, legacy callers) the
+ * historical class-type precedence applies unchanged.
+ * @param routes - the real per-backend providers (when configured) + the canned fallback.
  * @returns the routing provider injected as the executor's media seam.
  */
-export function createRoutingMediaProvider(routes: { image?: MediaProvider | undefined; video?: MediaProvider | undefined; audio?: MediaProvider | undefined; fallback: MediaProvider }): MediaProvider {
+export function createRoutingMediaProvider(routes: {
+  image?: MediaProvider | undefined
+  video?: MediaProvider | undefined
+  audio?: MediaProvider | undefined
+  bailianVideo?: MediaProvider | undefined
+  bailianTts?: MediaProvider | undefined
+  fallback: MediaProvider
+  resolve?: RoutingResolve | undefined
+}): MediaProvider {
   return {
     async generate(step: string, inputs: Record<string, unknown>, hooks?: MediaHooks): Promise<MediaGeneration> {
-      if (step === 'ImageGenerator' && routes.image !== undefined) return routes.image.generate(step, inputs, hooks)
-      if (step === 'VideoGenerator' && routes.video !== undefined) return routes.video.generate(step, inputs, hooks)
-      if (step === 'AudioGenerator' && routes.audio !== undefined) return routes.audio.generate(step, inputs, hooks)
+      const pin = typeof inputs['model'] === 'string' ? inputs['model'] : undefined
+      if (step === 'ImageGenerator') {
+        return (routes.image ?? routes.fallback).generate(step, inputs, hooks)
+      }
+      if (step === 'VideoGenerator') {
+        const family = routes.resolve === undefined ? undefined : routes.resolve(pin, 'video')
+        if (family === 'bailian-video' && routes.bailianVideo !== undefined) return routes.bailianVideo.generate(step, inputs, hooks)
+        if (family === 'comfy' && routes.video !== undefined) return routes.video.generate(step, inputs, hooks)
+        return (routes.video ?? routes.bailianVideo ?? routes.fallback).generate(step, inputs, hooks)
+      }
+      if (step === 'AudioGenerator') {
+        const family = routes.resolve === undefined ? undefined : routes.resolve(pin, 'audio')
+        if (family === 'bailian-tts' && routes.bailianTts !== undefined) return routes.bailianTts.generate(step, inputs, hooks)
+        return (routes.audio ?? routes.fallback).generate(step, inputs, hooks)
+      }
       return routes.fallback.generate(step, inputs, hooks)
     },
   }

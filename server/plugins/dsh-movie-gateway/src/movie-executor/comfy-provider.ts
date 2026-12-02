@@ -611,6 +611,25 @@ export function createComfyProvider(
       logger.warn('[movie-executor] comfy liveness hiccup; holding last-good readiness within %dms grace', READINESS_GRACE_MS)
       return lastProbe.result
     }
+    // P8-M7 fail-open (extended): endpoints ANSWERED liveness but the expensive
+    // /object_info capability read could not be completed on ANY of them — a cold
+    // or expired cache over the flaky overlay, where the 8-way parallel ~2.4 MB
+    // fetch is the first thing to hiccup. A live backend whose inventory we merely
+    // could not READ is not a proven-missing template, so fail OPEN (admit the
+    // run; the job's own submit + variant gate surfaces a genuine capability gap
+    // honestly as an execution_error) instead of 503-ing every submit with the
+    // misleading "workflow submission failed" toast. Bounded: unverified coverage
+    // is never cached, so the very next probe retries the read and self-corrects.
+    const anyVerified = caps.some((entry): boolean => entry.at > 0)
+    if (anyLive && !ready && !anyVerified) {
+      logger.warn('[movie-executor] comfy live but capability unverified on all endpoints; failing open (admitting run)')
+      liveEndpoints = endpoints.filter((_, index): boolean => live[index] === true)
+      recomputeCap()
+      pumpWaiters()
+      const open: ComfyReadiness = { image: true, video: true, audio: true }
+      lastProbe = { at: Date.now(), result: open }
+      return open
+    }
     // P8-M8: record the live subset so round-robin skips dead cards and the
     // effective concurrency cap self-tunes to the usable-GPU count (8/4/1...).
     // The grace branch above returns early, so a transient TOTAL hiccup keeps the

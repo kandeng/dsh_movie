@@ -73,6 +73,7 @@ import { objectInfoFromMovieNodes } from './movie-executor/registry.ts'
 // Activation: registers the built-in functional-node handlers (Phase-5 D1/D4).
 import './movie-executor/adapters/index.ts'
 import { validatePromptGraph } from './movie-executor/validate.ts'
+import { setSupplyInventory, type SupplyInventoryEntry } from './movie-executor/model-routing.ts'
 import { topoSort, topoSortGuarded } from './movie-executor/topo.ts'
 import { startPromptJob, type StepTextGenerator } from './movie-executor/runner.ts'
 import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dataflow/runner.ts'
@@ -1700,6 +1701,37 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * Store the client-published Supply model inventory (Supply-driven routing).
+   * The browser posts its connected providers' model card ids so the executor
+   * can resolve a generator's configured model pin to the backend that serves
+   * it. Fire-and-forget on the client; a bad payload is a plain 400.
+   */
+  async function submitSupplyInventory(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const raw = await readBody(req)
+      const parsed = JSON.parse(raw === '' ? '{}' : raw) as { providers?: unknown }
+      const entries: SupplyInventoryEntry[] = []
+      if (Array.isArray(parsed.providers)) {
+        for (const entry of parsed.providers) {
+          if (typeof entry !== 'object' || entry === null) continue
+          const record = entry as { providerType?: unknown; modelIds?: unknown }
+          if (typeof record.providerType !== 'string') continue
+          entries.push({
+            providerType: record.providerType,
+            modelIds: Array.isArray(record.modelIds)
+              ? record.modelIds.filter((id): id is string => typeof id === 'string')
+              : [],
+          })
+        }
+      }
+      setSupplyInventory(entries)
+      sendRaw(res, 200, { ok: true, providers: entries.length })
+    } catch {
+      sendRaw(res, 400, { error: 'bad-request' })
+    }
+  }
+
+  /**
    * Shared `POST /prompt` handler for both the Leg B surface (`/prompt`) and the
    * ComfyUI frontend (`/comfy/api/prompt`): parse -> validate (400 with
    * `node_errors`) -> topo-sort (400 on a cycle) -> schedule. When the executor
@@ -1881,6 +1913,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const method = req.method ?? 'GET'
     if (endpoint === '/prompt') {
       if (method === 'POST') await submitPrompt(req, res)
+      else sendRaw(res, 405, { error: 'method-not-allowed' })
+      return
+    }
+    if (endpoint === '/supply-inventory') {
+      if (method === 'POST') await submitSupplyInventory(req, res)
       else sendRaw(res, 405, { error: 'method-not-allowed' })
       return
     }

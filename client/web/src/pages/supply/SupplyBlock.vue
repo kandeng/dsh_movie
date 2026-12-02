@@ -11,7 +11,6 @@ import { useRouter } from "vue-router";
 import { translate } from "@dsh-movie/i18n/vue";
 import {
   IconPlug,
-  IconRefresh,
   IconTrash,
   IconPencil,
   IconLoader2,
@@ -42,8 +41,15 @@ function badgeKind(): ProviderKind {
 
 // ACT: 解构为本地函数绑定：模板只调用本地包装函数，
 // 避免 vue-tsc 对插槽/事件作用域内对象绑定的 ref 解包歧义。
-const { costOf, connect, disconnect } = useProviders();
+const { costOf, connect, disconnect, revalidate } = useProviders();
 const router = useRouter();
+
+// ACT: 远程 ComfyUI（H20 over ZeroTier）是 env 驱动的自动接入——启动即自动探针，
+// 用户无需手动“连接”。离线时（如 ZeroTier 断链，探针翻 error）“连接”按钮改牌为
+// “重试”并承担纯探针重探（原独立“重试”按钮已并入本按钮），不做副作用连接；
+// 本机 ComfyUI 与其他接入不受此约束。
+const isRemoteComfy = computed(() => props.provider.providerType === "remote-comfy");
+const connectLocked = computed(() => isRemoteComfy.value && props.provider.status === "error");
 
 // ACT: 账单明细深链：Account → Billing 段落，并预选本供应为筛选对象。
 function goBilling(): void {
@@ -80,15 +86,23 @@ function kindIcon(kind: ProviderKind) {
   if (kind === "skills") return IconBook;
   return IconBox;
 }
+// ACT: 引擎离线/不可达的桥错误码（engine-offline 与透传的 503）由本机与远程 ComfyUI
+// 共用——按供应商类型给出可理解、可区分的措辞（远程：可能离线/网络不可达；本机：
+// 可能尚未启动，引导用户点“连接”拉起），不再用技术化的“未暴露 /info”表述。
+function engineOfflineText(provider: ProviderRecord): string {
+  if (provider.providerType === "remote-comfy") return translate("无法连接远程 ComfyUI 服务（可能离线或网络不可达）");
+  if (provider.providerType === "local-comfy") return translate("无法连接本机 ComfyUI 服务（可能尚未启动）");
+  return translate("无法连接生成引擎（ComfyUI），可能离线或不可达");
+}
 function errorText(provider: ProviderRecord): string {
   const raw = provider.error ?? "";
   // ACT: 类型化握手的桥错误码：缺密钥 / 缺地址 / 引擎离线 / 上游状态码透传。
   if (raw === "no-api-key") return translate("缺少 API 密钥");
   if (raw === "no-base-url") return translate("缺少端点地址");
-  if (raw === "engine-offline") return translate("生成引擎离线或未暴露 /info 接口");
+  if (raw === "engine-offline") return engineOfflineText(provider);
   const upstream = /upstream-(\d{3})/.exec(raw);
   if (upstream !== null) return `HTTP ${upstream[1]}`;
-  if (raw.includes("503")) return translate("生成引擎离线或未暴露 /info 接口");
+  if (raw.includes("503")) return engineOfflineText(provider);
   if (raw.includes("Failed to fetch") || raw.includes("NetworkError")) {
     return translate("无法访问该地址（网络或跨域限制）");
   }
@@ -106,11 +120,18 @@ function costText(provider: ProviderRecord): string {
   return money(costOf(provider), providerCurrency(provider));
 }
 async function toggleConnect(): Promise<void> {
+  // ACT: 锁定态（远程 ComfyUI 离线）下本按钮即原“重试”：纯探针重探，不副作用拉起服务。
+  if (connectLocked.value) {
+    refresh();
+    return;
+  }
   if (props.provider.status === "connected") await disconnect(props.provider.id);
   else await connect(props.provider.id);
 }
+// ACT: 重试为纯探针（revalidate，ensure=false）：只问引擎当下是否可达，
+// 绝不副作用拉起或关停任何服务——锁定态下由“连接”按钮承担（原独立“重试/刷新”按钮已删除）。
 function refresh(): void {
-  void connect(props.provider.id);
+  void revalidate(props.provider.id);
 }
 function memLabel(provider: ProviderRecord): string {
   const gpu = provider.engine?.gpu ?? "";
@@ -208,14 +229,7 @@ function memLabel(provider: ProviderRecord): string {
         :loading="provider.status === 'connecting'"
         @click="toggleConnect">
         <icon-plug :size="14" aria-hidden="true" />
-        {{ provider.status === 'connected' ? translate("断开") : translate("连接") }}
-      </el-button>
-      <el-button
-        v-if="provider.status === 'connected'"
-        size="small" text
-        @click="refresh">
-        <icon-refresh :size="14" aria-hidden="true" />
-        {{ translate("刷新") }}
+        {{ provider.status === 'connected' ? translate("断开") : connectLocked ? translate("重试") : translate("连接") }}
       </el-button>
       <!-- ACT: 状态标签与连接按钮并排（因果就近）；连接中就地显示转圈。 -->
       <el-tag class="statusChip" size="small" :type="statusType(provider.status)" effect="dark">

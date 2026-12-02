@@ -54,6 +54,8 @@ export interface ProvidersHandle {
   loadFor(userId: string): void;
   /** True while any connect handshake is in flight. */
   busy: ComputedRef<boolean>;
+  /** True while the startup verification pass (one-by-one probe of configured providers) is in flight. */
+  verifying: Ref<boolean>;
   /** Cards of one kind across every provider, in provider order. */
   cardsOf(kind: CardKind): CardFeedRow[];
   /** Live connection state of a card: ready / not-installed / offline. */
@@ -227,6 +229,27 @@ watch(
 );
 
 /**
+ * ACT: 启动验证进行中标记。loadFor 载入某用户的供应后置 true，逐个纯探针握手全部
+ * 落定（无论成败）后置 false。Studio 画布“运行”按钮据此在验证完成前锁定。
+ */
+const verifying = ref(false);
+
+/**
+ * ACT: 判断一个接入是否“已配置”（值得在启动时探针）：有类型 schema 时要求全部
+ * 必填字段非空（.env 回填后）；无类型旧行退化为 baseUrl 非空。未配置的种子接入
+ * 不探针、不报红，也不拖延验证趟。
+ */
+function isConfigured(p: ProviderRecord): boolean {
+  const spec = providerTypeSpec(p.providerType);
+  const fields = p.fields ?? {};
+  if (spec !== undefined) {
+    const required = spec.fields.filter((f) => f.required === true);
+    return required.length > 0 && required.every((f) => (fields[f.key] ?? "").trim() !== "");
+  }
+  return (p.baseUrl ?? "").trim() !== "";
+}
+
+/**
  * Swap the registry to one user's supplies (called by the shell whenever the
  * signed-in user changes). Signed out → empty registry; each user gets his
  * own persisted copy, seeded on first visit.
@@ -235,23 +258,32 @@ function loadFor(userId: string): void {
   if (userId === "") {
     storageKey = null;
     providers.value = [];
+    verifying.value = false;
     return;
   }
   const key = STORAGE_PREFIX + userId;
   if (key === storageKey) return;
   storageKey = key;
   providers.value = load(key);
-  // ACT: 载入后立即以 .env 真源回填 env 驱动接入的输入字段；回填完成后再对存档里
-  // 仍标 connected 的接入做后台纯探针重验证（字段未回填时远程探针会误报 no-base-url）。
-  void applyEnvDefaults().then(() => {
-    // ACT: 存档的 connected 是上次会话的旧判定——引擎可能已下线（H20 宕机后其模型卡
-    // 仍挂 Ready 并被列出的缺陷）：逐家重验证，探针失败翻 error，cardsOf 随之不再
-    // 列出其卡片；演示目录源无真实握手，跳过。
-    for (const row of providers.value) {
-      if (row.demo === true || row.status !== "connected") continue;
-      void handshake(row, false);
+  // ACT: 启动即逐个验证用户在 Supply 页配置的 AI 供应（百炼 / 远程 / 本机 ComfyUI 等）：
+  // 先以 .env 真源回填 env 驱动接入的字段，再对“已配置”（必填字段非空）的非演示接入
+  // 逐个做纯探针握手（ensure=false——绝不拉起或关停任何服务；本机 ComfyUI 仍须手动
+  // Connect 才启动）。验证期间 verifying=true，Studio 画布“运行”按钮据此锁定；整趟完成
+  // （无论各家成败）即解锁——单个供应掉线不应永久阻塞纯文本/百炼工作流（运行期后端按
+  // 模型 pin 的就绪门已各自把关）。演示目录源无真实握手、未配置的种子接入均跳过（不报红、
+  // 不拖延验证）。
+  verifying.value = true;
+  void (async () => {
+    try {
+      await applyEnvDefaults();
+      for (const row of providers.value) {
+        if (row.demo === true || !isConfigured(row)) continue;
+        await handshake(row, false);
+      }
+    } finally {
+      verifying.value = false;
     }
-  });
+  })();
 }
 
 /** Guarded read of one `/info` card entry (external payloads are untrusted). */
@@ -349,6 +381,30 @@ function describeError(error: unknown): string {
 }
 
 /**
+ * ACT: Supply 驱动路由的清单发布。把当前“已连接”接入的模型卡 id 按供应商类型
+ * 汇报给网关 `POST /comfy/api/supply-inventory`，执行器据此把生成器节点配置的
+ * model pin 解析到真正提供该模型的后端（comfy / bailian）。fire-and-forget：
+ * 失败绝不阻塞 UI——网关在收不到清单时回退到“打包权重命中→comfy，否则 Bailian”
+ * 的兜底规则。每次握手/断开后重发，快照始终反映当前连接集（掉线的退出、新连的加入）。
+ */
+function publishInventory(): void {
+  const entries = providers.value
+    .filter((row) => row.status === "connected" && row.providerType !== undefined)
+    .map((row) => ({
+      providerType: row.providerType as string,
+      modelIds: row.cards.filter((card) => card.kind === "models").map((card) => card.id),
+    }));
+  void fetch("/comfy/api/supply-inventory", {
+    method: "POST",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify({ providers: entries }),
+    signal: AbortSignal.timeout(6000),
+  }).catch(() => {
+    /* 网关不可达：执行器保留其兜底路由 */
+  });
+}
+
+/**
  * ACT: 连接握手本体（用户主动 connect 与载入后台重验证共用）。ensure=true 保留
  * 本机 ComfyUI 的生命周期语义（未启动则经 /local-comfy/ensure 拉起）；ensure=false
  * 为纯探针：只问引擎/平台当下是否可达，绝不副作用拉起或关停任何服务。
@@ -405,6 +461,9 @@ async function handshake(provider: ProviderRecord, ensure: boolean): Promise<voi
     provider.status = "error";
     provider.error = describeError(caught);
   }
+  // ACT: 无论握手成功与否都重发清单——成功则该接入的模型加入路由快照，失败（翻 error）
+  // 则其模型退出快照，执行器不会再把 pin 误路由到刚掉线的后端。
+  publishInventory();
 }
 
 /**
@@ -470,6 +529,8 @@ export function useProviders(): ProvidersHandle {
         provider.error = describeError(caught);
       }
     }
+    // ACT: 断开后重发清单，掉线接入的模型即从路由快照中移除。
+    publishInventory();
   }
 
   function save(record: ProviderRecord): void {
@@ -519,6 +580,7 @@ export function useProviders(): ProvidersHandle {
     providers,
     loadFor,
     busy,
+    verifying,
     cardsOf,
     cardState,
     byId,

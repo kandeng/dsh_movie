@@ -24,6 +24,7 @@ import { useWorkspaceGraph } from "@/composables/useWorkspaceGraph";
 import { useExecStatus } from "@/composables/useExecStatus";
 import { useCanvasScript, type CanvasScriptStage } from "@/composables/useCanvasScript";
 import { useMovieRun } from "@/composables/useMovieRun";
+import { useProviders } from "@/composables/useProviders";
 import { buildDemoWorkflow, buildDemoPrompt, findMovieNode } from "@/utils/demoWorkflow";
 import { mergesInputs, routeInputSlotByType, schemaFor, workflowToPrompt, extractRunSelection, type MovieNodeData, type NodeWidgetView, type ContentRef } from "@/canvas/graphMapper";
 import { fetchMediaBlobUrl } from "@/lib/matrixMedia";
@@ -67,6 +68,11 @@ const canvasReady = ref(false);
 const editingNodeId = ref<number | null>(null);
 const editArmed = ref(false);
 const runningDemo = ref(false);
+// ACT: 启动供应验证门（useProviders 单例）：验证用户在 Supply 页配置的 AI 供应期间
+// （逐个纯探针，尚未全部落定）锁定画布“运行/运行所选”按钮；验证趟完成即解锁。
+const { verifying: providersVerifying } = useProviders();
+/** Merged Run: scope-chooser visibility (only opens when a selection exists). */
+const runScopeDialogVisible = ref(false);
 const previewReadonly = ref(false);
 const paintedCount = ref(0);
 const bridge = useVueFlowBridge();
@@ -1073,6 +1079,40 @@ async function runSelection() {
   } finally {
     runningDemo.value = false;
   }
+}
+
+/**
+ * Merged Run entry point. With NO selection — or with EVERY node selected, where
+ * "selected + upstream" collapses to the whole graph — the entire workflow runs
+ * immediately (no dialog). With a partial selection the scope dialog
+ * disambiguates "selected nodes + upstream" vs "entire workflow".
+ */
+function onRunClick(): void {
+  if (editingNodeId.value !== null) return;
+  if (runningDemo.value) return;
+  const graph = currentGraph.value;
+  if (graph === null || graph.nodes.length === 0) {
+    ElMessage.warning(translate("画布为空，请先添加节点"));
+    return;
+  }
+  const selectedCount = selectedIds.value.length;
+  if (selectedCount === 0 || selectedCount >= graph.nodes.length) {
+    void runCurrentGraph();
+    return;
+  }
+  runScopeDialogVisible.value = true;
+}
+
+/** Scope dialog action A: selected nodes plus their transitive upstream. */
+function runScopeSelection(): void {
+  runScopeDialogVisible.value = false;
+  void runSelection();
+}
+
+/** Scope dialog action B: the entire workflow. */
+function runScopeAll(): void {
+  runScopeDialogVisible.value = false;
+  void runCurrentGraph();
 }
 
 async function runDemoLifecycle() {
@@ -2253,26 +2293,15 @@ function goLogin() {
       <div class="studioBar">
         <el-card class="toolMenu" shadow="never" :body-style="{ padding: '4px' }">
           <div class="barRow" role="toolbar" aria-label="画布工具">
-            <el-tooltip :content="translate('运行（执行当前工作流）')" placement="top" :show-arrow="false" :hide-after="0" :enterable="false">
+            <el-tooltip :content="providersVerifying ? translate('正在验证 AI 供应连接…') : translate('运行（执行当前工作流）')" placement="top" :show-arrow="false" :hide-after="0" :enterable="false">
               <button
                 type="button"
                 class="barButton runButton"
-                :disabled="!canvasReady || !roomRole.isHost.value || runningDemo || (currentGraph?.nodes.length ?? 0) === 0"
+                :disabled="!canvasReady || !roomRole.isHost.value || runningDemo || providersVerifying || (currentGraph?.nodes.length ?? 0) === 0"
                 aria-label="运行工作流"
-                @click="runCurrentGraph">
+                @click="onRunClick">
                 <span class="toolIcon" :style="{ '--tool-icon': `url(&quot;${iconCanvasRun}&quot;)` }" aria-hidden="true" />
                 <span class="barLabel">{{ runningDemo ? translate("运行中…") : translate("运行") }}</span>
-              </button>
-            </el-tooltip>
-            <el-tooltip :content="translate('运行所选（仅执行选中节点及其上游）')" placement="top" :show-arrow="false" :hide-after="0" :enterable="false">
-              <button
-                type="button"
-                class="barButton runButton"
-                :disabled="!canvasReady || !roomRole.isHost.value || runningDemo || selectedIds.length === 0"
-                aria-label="运行所选节点"
-                @click="runSelection">
-                <span class="toolIcon" :style="{ '--tool-icon': `url(&quot;${iconCanvasRun}&quot;)` }" aria-hidden="true" />
-                <span class="barLabel">{{ translate("运行所选") }}</span>
               </button>
             </el-tooltip>
             <!-- 三倍间隔：把「运行」动词与指针工具组分开。 -->
@@ -2626,6 +2655,24 @@ function goLogin() {
           {{ translate("应用") }}
         </el-button>
       </template>
+    </el-dialog>
+
+    <!-- Merged Run: scope chooser, raised only when a canvas selection exists. -->
+    <el-dialog
+      v-model="runScopeDialogVisible"
+      :title="translate('选择运行范围')"
+      width="420px"
+      align-center
+      append-to-body
+      destroy-on-close>
+      <div class="runScopeActions">
+        <el-button @click="runScopeSelection">
+          {{ translate("运行所选节点及其上游") }}
+        </el-button>
+        <el-button type="primary" @click="runScopeAll">
+          {{ translate("运行整个工作流") }}
+        </el-button>
+      </div>
     </el-dialog>
 
     <!-- Phase-5 D13: group rename/recolor popover, anchored at the title-chip click. -->
@@ -3013,6 +3060,16 @@ function goLogin() {
   margin: 0;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.runScopeActions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.runScopeActions .el-button {
+  margin-left: 0;
+  width: 100%;
 }
 
 .transferList {
