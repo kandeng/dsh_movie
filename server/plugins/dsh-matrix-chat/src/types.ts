@@ -59,6 +59,31 @@ export interface PostFile {
   mimetype: string
 }
 
+/**
+ * Payload of the rich workspace-ref video event (the chatroom "gadget").
+ * Playback rides the gateway Range route over `workspace`; Matrix carries only
+ * the poster thumbnail (and, under the size threshold, the clip itself) so
+ * foreign clients still see a normal-looking video bubble.
+ */
+export interface VideoRefPost {
+  /** Room-relative workspace path (`artifacts/<file>`); the playback source. */
+  workspace: string
+  /** Human-readable fallback body (foreign clients render it as plain text). */
+  body: string
+  /** Clip file name. */
+  filename: string
+  /** Clip MIME type. */
+  mime: string
+  /** Clip size in bytes. */
+  size: number
+  /** Clip duration in seconds (ffprobe); omitted when unknown. */
+  durationSec?: number
+  /** JPEG poster-frame bytes, uploaded into `info.thumbnail_url`. */
+  posterBytes?: Uint8Array
+  /** Full clip bytes; uploaded (real `m.video`) when the caller's size cap allows. */
+  clipBytes?: Uint8Array
+}
+
 /** Live transport status, for a settings/status surface. */
 export interface MatrixChatStatus {
   /** Whether the bot client is started and syncing. */
@@ -94,6 +119,15 @@ export interface MatrixChat {
    * transport is absent or the post failed.
    */
   postMedia(roomId: MatrixRoomId, bytes: Uint8Array, filename: string, mime: string, options?: PostOptions): Promise<string | undefined>
+  /**
+   * Post the rich workspace-ref video event (chatroom "gadget"): one
+   * `m.room.message` carrying `dsh.workspace`, an `info.thumbnail_url` poster
+   * and — when `ref.clipBytes` is present — a real `mxc` url (`m.video`);
+   * without clip bytes the msgtype is `dsh.video` and our own client renders
+   * the gadget while foreign clients show the fallback body.
+   * @returns true when the event was posted.
+   */
+  postVideoRef(roomId: MatrixRoomId, ref: VideoRefPost, options?: PostOptions): Promise<boolean>
 }
 
 declare module '@deepseek-ai/cordis' {

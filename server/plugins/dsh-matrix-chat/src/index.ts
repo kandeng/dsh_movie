@@ -24,11 +24,11 @@ import { AgentInbox } from './agent-inbox.ts'
 import { createRoomPoster, type RoomPoster } from './room-post.ts'
 import { createSdkLogger } from './sdk-logger.ts'
 import type {
-  MatrixChat, MatrixChatStatus, MatrixRoomId, MatrixUserId, PostFile, PostOptions, RoomMessage, RoomReply,
+  MatrixChat, MatrixChatStatus, MatrixRoomId, MatrixUserId, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
 } from './types.ts'
 
 export type {
-  MatrixChat, MatrixChatStatus, PostFile, PostOptions, RoomMessage, RoomReply,
+  MatrixChat, MatrixChatStatus, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
 } from './types.ts'
 
 /** Stable Loader identity. */
@@ -162,6 +162,16 @@ export function apply(ctx: Context, config: Config): void {
       } catch (error) {
         ctx.logger.warn('[matrix-chat] postMedia %s failed: %s', roomId, String(error))
         return undefined
+      }
+    },
+    async postVideoRef(roomId: MatrixRoomId, ref: VideoRefPost, options?: PostOptions): Promise<boolean> {
+      if (poster === null) return false
+      try {
+        await poster.sendVideoRef(roomId, ref, options)
+        return true
+      } catch (error) {
+        ctx.logger.warn('[matrix-chat] postVideoRef %s failed: %s', roomId, String(error))
+        return false
       }
     },
   }

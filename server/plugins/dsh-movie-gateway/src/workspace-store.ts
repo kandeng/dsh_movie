@@ -26,7 +26,7 @@
  * @module dsh-movie-gateway/workspace-store
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import type { MatrixUserId, WorkflowGraph, WorkflowRecord } from '@dsh-movie/protocol'
 import type { CacheCard, CachePiece, CommitMeta, DraftState } from '@dsh-movie/protocol'
@@ -121,6 +121,14 @@ export interface WorkspaceStore {
    * guard, same as {@link writeSkill}). Crash-tolerant temp-then-rename write.
    */
   writeArtifact(roomId: string, relPath: string, bytes: Uint8Array): boolean
+  /**
+   * Resolve an existing generated-media artifact to its absolute path for
+   * streaming (`GET /comfy/api/workspace/media`). Refuses (returns `null`)
+   * any path that escapes the room dir (zip-slip guard, same as
+   * {@link writeArtifact}) or whose shape is not `artifacts/<safe file>`,
+   * and any path with no file on disk.
+   */
+  artifactPath(roomId: string, relPath: string): string | null
 
   /* --- Cache-node card lists (`cache.json` sidecar, one list per node) --- */
 
@@ -451,6 +459,19 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
       writeFileSync(tmp, bytes)
       renameSync(tmp, target)
       return true
+    },
+
+    artifactPath(roomId: string, relPath: string): string | null {
+      // Shape gate FIRST: only flat `artifacts/<safe name>` paths may resolve,
+      // so a forged query can never reach dotfiles or sibling directories.
+      if (!/^artifacts\/[A-Za-z0-9._-]+$/.test(relPath)) return null
+      const target = safeSkillPath(roomId, relPath)
+      if (target === null) return null
+      try {
+        return statSync(target).isFile() ? target : null
+      } catch {
+        return null
+      }
     },
 
     /* --- Cache-node card lists --- */

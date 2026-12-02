@@ -14,7 +14,10 @@
  */
 
 import * as sdk from 'matrix-js-sdk'
-import type { PostFile, PostOptions } from './types.ts'
+import type { PostFile, PostOptions, VideoRefPost } from './types.ts'
+
+/** The chatroom "gadget" msgtype: a workspace-ref video our client renders rich. */
+const VIDEO_REF_MSGTYPE = 'dsh.video'
 
 /** The imperative poster bound to one bot client. */
 export interface RoomPoster {
@@ -28,6 +31,12 @@ export interface RoomPoster {
    * @returns the uploaded `mxc://` content URI.
    */
   sendMedia(roomId: string, bytes: Uint8Array, file: PostFile, options?: PostOptions): Promise<string>
+  /**
+   * Send the rich workspace-ref video event: poster into
+   * `info.thumbnail_url`, optional clip into `url` (`m.video`), and always
+   * `dsh.workspace` so our client streams from the gateway Range route.
+   */
+  sendVideoRef(roomId: string, ref: VideoRefPost, options?: PostOptions): Promise<void>
 }
 
 /** Build the optional relation/mention fields shared by text and file posts. */
@@ -82,6 +91,33 @@ export function createRoomPoster(client: sdk.MatrixClient): RoomPoster {
         ...relate(options),
       })
       return uploaded.content_uri
+    },
+    async sendVideoRef(roomId, ref, options) {
+      let thumbnailUrl: string | undefined
+      if (ref.posterBytes !== undefined) {
+        const poster = await client.uploadContent(ref.posterBytes, { name: `${ref.filename}.jpg`, type: 'image/jpeg' })
+        thumbnailUrl = poster.content_uri
+      }
+      let clipUrl: string | undefined
+      if (ref.clipBytes !== undefined) {
+        const clip = await client.uploadContent(ref.clipBytes, { name: ref.filename, type: ref.mime })
+        clipUrl = clip.content_uri
+      }
+      const info: Record<string, unknown> = {
+        mimetype: ref.mime,
+        size: ref.size,
+        ...(ref.durationSec === undefined ? {} : { duration: Math.round(ref.durationSec * 1000) }),
+        ...(thumbnailUrl === undefined ? {} : { thumbnail_url: thumbnailUrl }),
+      }
+      await sendRoomMessage(roomId, sdk.EventType.RoomMessage, {
+        msgtype: clipUrl === undefined ? VIDEO_REF_MSGTYPE : sdk.MsgType.Video,
+        body: ref.body,
+        filename: ref.filename,
+        ...(clipUrl === undefined ? {} : { url: clipUrl }),
+        info,
+        'dsh.workspace': ref.workspace,
+        ...relate(options),
+      })
     },
   }
 }

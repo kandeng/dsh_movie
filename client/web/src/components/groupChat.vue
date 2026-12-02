@@ -71,11 +71,19 @@
             <div class="meta">
               <span class="time">{{ formatTime(msg.ts) }}</span>
             </div>
-            <button v-if="msg.msgtype === 'm.video' && msg.url" type="button" class="videoCard" :class="{ active: msg.id === selectedVideoId }" @click="selectVideo(msg.id)">
-              <!-- ACT: 封面图：优先消息自带缩略图（info.thumbnail_url）；没有时用 <video #t=0.1> 取首帧当默认封面。 -->
+            <button v-if="isVideoCard(msg) && !videoUnavailable(msg)" type="button" class="videoCard" :class="{ active: msg.id === selectedVideoId }" @click="selectVideo(msg.id)">
+              <!-- ACT: 封面图：优先消息自带缩略图（info.thumbnail_url 或工作区贴牌的 ffmpeg 首帧 mxc）；没有时用 <video #t=0.1> 取首帧当默认封面。 -->
               <img v-if="msg.thumb" class="videoCardThumb" :src="msg.thumb" :alt="msg.body || translate('视频')" />
-              <video v-else class="videoCardThumb" :src="`${msg.url}#t=0.1`" preload="metadata" muted playsinline tabindex="-1" aria-hidden="true" />
+              <video v-else-if="msg.url" class="videoCardThumb" :src="`${msg.url}#t=0.1`" preload="metadata" muted playsinline tabindex="-1" aria-hidden="true" />
+              <!-- ACT: 工作区贴牌卡片右下角播放角标，暗示这是可点播的构件（与普通 mxc 视频外观一致）。 -->
+              <span v-if="msg.workspaceVideo" class="videoCardPlay" aria-hidden="true">▶</span>
             </button>
+            <!-- ACT: 工作区构件探活失败（网关 404/403，如构件已被清理或超出保留期）：渲染明确的「不可用/已过期」状态，
+                 而不是一个坏掉的播放器；点击无动作。用户手贴的普通链接不满足出处闸门，永远走普通气泡，绝不会误判成卡片。 -->
+            <div v-else-if="isVideoCard(msg) && videoUnavailable(msg)" class="videoUnavailable" role="status">
+              <span class="videoUnavailableIcon" aria-hidden="true">⚠</span>
+              <span class="videoUnavailableText">{{ translate("视频文件不可用或已过期") }}</span>
+            </div>
             <!-- ACT: 点击图片交主面板（与视频播放器同位）展示；工作室无主面板，保留 el-image 全屏预览。 -->
             <el-image
               v-else-if="msg.msgtype === 'm.image' && msg.url"
@@ -117,7 +125,7 @@
     <!-- ACT: 微信式右键菜单：首项按消息类型变化（视频→播放 / 图片→查看 / 文本→复制 / 附件→查看），
          其后恒为「引用」；视频/图片/附件再加「下载」；自己的消息最后可「删除」。 -->
     <div v-if="quoteMenu" class="quoteMenu" :style="{ left: `${quoteMenu.x}px`, top: `${quoteMenu.y}px` }" role="menu">
-      <button v-if="!embedded && quoteMenu.msg.msgtype === 'm.video' && quoteMenu.msg.url" type="button" role="menuitem" @click="playFromMenu">{{ translate("播放") }}</button>
+      <button v-if="!embedded && isVideoMsg(quoteMenu.msg) && quoteMenu.msg.url" type="button" role="menuitem" @click="playFromMenu">{{ translate("播放") }}</button>
       <button v-else-if="!embedded && quoteMenu.msg.msgtype === 'm.image' && quoteMenu.msg.url" type="button" role="menuitem" @click="viewFromMenu">{{ translate("查看") }}</button>
       <button v-else-if="quoteMenu.msg.msgtype === 'm.text'" type="button" role="menuitem" @click="copyFromMenu">{{ translate("复制") }}</button>
       <!-- ACT: 附件「查看」：可文本预览的进主面板阅读，其余直接落盘；工作室（embedded）无主面板不展示。 -->
@@ -255,6 +263,7 @@ import iconFileUpload from "@/icons/file_upload.svg";
 import { previewKind } from "@/utils/textPreview";
 import { useAuthStore } from "@/stores/auth";
 import { useMatrixChat, type ChatMessage, type TeamMember } from "@/composables/useMatrixChat";
+import { artifactStat } from "@/composables/useArtifactStat";
 
 // ACT: 可复用的「房间时间线聊天框」（计划 Task 3）。它是 Chat 页与 Studio 页共用的同一个组件，
 // 只渲染 Matrix 房间时间线 + 输入区，不含模型选择器/提及/工具气泡——customer_service（服务器侧
@@ -302,6 +311,20 @@ const selectedVideoId = ref("");
 function selectVideo(id: string) {
   selectedVideoId.value = id;
   emit("select-video", id);
+}
+
+// ACT: 视频卡片判定：普通 m.video（mxc）与工作区贴牌视频（dsh.video / 携带合法 dsh.workspace 的 m.video）
+// 都渲染成可点卡片；用户手贴的普通链接不属于这两类，永远是普通气泡。
+function isVideoMsg(msg: ChatMessage) {
+  return msg.msgtype === "m.video" || msg.msgtype === "dsh.video";
+}
+function isVideoCard(msg: ChatMessage) {
+  return isVideoMsg(msg) && (!!msg.url || !!msg.thumb);
+}
+// ACT: 仅对工作区贴牌视频做 HEAD 探活：网关 404/403 时返回 true，卡片渲染「不可用/已过期」而非坏播放器；
+// 普通 mxc 视频（workspaceVideo 为 undefined）不探活，永不可用。
+function videoUnavailable(msg: ChatMessage) {
+  return !!msg.workspaceVideo && artifactStat(msg.url) === "unavailable";
 }
 
 // ── 广场深链：切到指定房间并滚动到指定消息 ──
@@ -402,7 +425,7 @@ function onFileCard(msg: ChatMessage) {
 
 // ACT: 右键菜单「下载」：视频/图片/附件都能按原文件名落盘。
 function isDownloadable(msg: ChatMessage) {
-  return (msg.msgtype === "m.video" || msg.msgtype === "m.image" || msg.msgtype === "m.file") && !!msg.url;
+  return (isVideoMsg(msg) || msg.msgtype === "m.image" || msg.msgtype === "m.file") && !!msg.url;
 }
 
 // ACT: 右键菜单「查看」（附件）：复用卡片点击链路，可预览的进主面板阅读，其余直接下载。
@@ -1029,6 +1052,7 @@ void props;
     // 文件名只保留卡片下方文本行；舞台上选中时用主色外轮廓提示。
     .videoCard {
       display: block;
+      position: relative;
       width: fit-content;
       max-width: 100%;
       padding: 0;
@@ -1047,6 +1071,24 @@ void props;
       }
     }
 
+    // ACT: 工作区贴牌卡片右下角播放角标（半透明圆底白三角），暗示可点播。
+    .videoCardPlay {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: rgb(0 0 0 / 55%);
+      color: #fff;
+      font-size: 12px;
+      line-height: 1;
+      pointer-events: none;
+    }
+
     .videoCardThumb {
       display: block;
       max-width: 100%;
@@ -1055,6 +1097,25 @@ void props;
       background: var(--el-fill-color);
       object-fit: cover;
       pointer-events: none;
+    }
+
+    // ACT: 工作区构件探活失败（不可用/已过期）：与视频卡片同形的灰底警示行，点击无动作。
+    .videoUnavailable {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: fit-content;
+      max-width: 100%;
+      padding: 10px 12px;
+      margin-bottom: 4px;
+      border: 1px dashed var(--el-border-color);
+      border-radius: calc(var(--ui-radius) * 0.75);
+      background: var(--el-fill-color-light);
+      color: var(--el-text-color-secondary);
+      font-size: 13px;
+
+      .videoUnavailableIcon { font-size: 15px; line-height: 1; color: var(--el-color-warning); }
+      .videoUnavailableText { line-height: 1.5; }
     }
 
     // ACT: 附件卡片：与视频卡片同形的通栏边框行；点击按原文件名下载。

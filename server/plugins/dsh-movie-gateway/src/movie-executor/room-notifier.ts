@@ -21,8 +21,47 @@
  * @module dsh-movie-gateway/movie-executor/room-notifier
  */
 
+import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { MODEL_UNAVAILABLE_NOTICE } from './model-catalog.ts'
 import { txnNarrationBody } from '@dsh-movie/protocol'
+
+const execFileAsync = promisify(execFile)
+
+/** ffmpeg/ffprobe binaries used for the chatroom poster frame + duration. */
+const FFMPEG = 'ffmpeg'
+const FFPROBE = 'ffprobe'
+
+/** Matrix echo retry policy: warn-only, never fails the generating node. */
+const MATRIX_ECHO_ATTEMPTS = 3
+const MATRIX_ECHO_BACKOFF_MS = [5_000, 30_000]
+
+/** Full-clip mxc upload cap (foreign-client courtesy); default 40 MB. */
+function matrixMediaCapBytes(): number {
+  const raw = Number.parseInt(process.env['DSH_MATRIX_MEDIA_MAX_BYTES'] ?? '', 10)
+  return Number.isFinite(raw) && raw > 0 ? raw : 40 * 1024 * 1024
+}
+
+/**
+ * Structural payload of the rich workspace-ref video event (mirrors
+ * `dsh-matrix-chat`'s VideoRefPost without a cross-plugin type import).
+ */
+export interface VideoRefEcho {
+  /** Room-relative workspace path (`artifacts/<file>`); the playback source. */
+  workspace: string
+  /** Human-readable fallback body for foreign Matrix clients. */
+  body: string
+  filename: string
+  mime: string
+  size: number
+  durationSec?: number
+  posterBytes?: Uint8Array
+  clipBytes?: Uint8Array
+}
 
 /** The minimal room-posting seam (`ctx.matrixChat` is structurally compatible). */
 export interface RoomPoster {
@@ -43,6 +82,13 @@ export interface RoomPoster {
    * @returns the uploaded `mxc://` content URI, or `undefined` on failure.
    */
   postMedia?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined>
+  /**
+   * Rich workspace-ref video event (chatroom "gadget"): poster thumbnail +
+   * `dsh.workspace` path, plus a real `mxc` url only when `clipBytes` rides
+   * along. Optional — posters without it keep the legacy `postMedia` echo.
+   * @returns true when the event was posted.
+   */
+  postVideoRef?(roomId: string, ref: VideoRefEcho): Promise<boolean>
 }
 
 /**
@@ -97,9 +143,16 @@ export interface RoomNotifier {
    * @param filename - the backend's file name.
    * @param mime - the media MIME type.
    * @returns the posted `mxc://` uri and/or room-relative path, or `undefined`
-   * when neither sink was available (the run still succeeds).
+   * when neither sink was available (the run still succeeds). Video media with
+   * a workspace sink returns the path SYNCHRONOUSLY (fail-closed) while the
+   * Matrix echo (poster + rich event) proceeds on a background queue.
    */
   echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>
+  /**
+   * Resolve once every queued background Matrix echo has settled (test and
+   * graceful-shutdown seam; playback never waits on this).
+   */
+  flushMediaEcho(): Promise<void>
   /**
    * Narrate one committed op-script transaction into the room (D9).
    *
@@ -137,6 +190,98 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     }
   }
 
+  /* --- Background Matrix echo for workspace-backed video (the "gadget") --- */
+
+  /** Sequential queue so echoes post in generation order and never overlap. */
+  let mediaEchoQueue: Promise<void> = Promise.resolve()
+
+  /** Queue one warn-only Matrix echo with bounded retries. */
+  function enqueueVideoEcho(roomId: string, classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): void {
+    mediaEchoQueue = mediaEchoQueue
+      .then(async () => {
+        for (let attempt = 1; attempt <= MATRIX_ECHO_ATTEMPTS; attempt += 1) {
+          try {
+            await postVideoEcho(roomId, classType, relPath, bytes, filename, mime)
+            return
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            if (attempt === MATRIX_ECHO_ATTEMPTS) {
+              logger.warn('[movie-executor] matrix video echo gave up after %d attempts for %s in room %s: %s', MATRIX_ECHO_ATTEMPTS, relPath, roomId, detail)
+              return
+            }
+            logger.warn('[movie-executor] matrix video echo attempt %d failed for %s in room %s: %s; retrying', attempt, relPath, roomId, detail)
+            await new Promise<void>((resolve) => setTimeout(resolve, MATRIX_ECHO_BACKOFF_MS[attempt - 1] ?? 30_000))
+          }
+        }
+      })
+      .catch(() => {
+        /* the loop above never throws; belt-and-braces for queue integrity */
+      })
+  }
+
+  /** One Matrix echo: ffmpeg poster + duration, then the rich room event. */
+  async function postVideoEcho(roomId: string, classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): Promise<void> {
+    if (poster?.postVideoRef === undefined) {
+      // Poster without rich-event support: keep the legacy media message.
+      if (poster?.postMedia !== undefined) {
+        const uri = await poster.postMedia(roomId, bytes, filename, mime)
+        if (uri === undefined) throw new Error('legacy media post returned no uri')
+      }
+      return
+    }
+    const { posterBytes, durationSec } = await probePoster(bytes)
+    const megabytes = (bytes.byteLength / (1024 * 1024)).toFixed(1)
+    const posted = await poster.postVideoRef(roomId, {
+      workspace: relPath,
+      body: `[${classType}] ${filename} (${megabytes} MB) — clip stored in the room workspace`,
+      filename,
+      mime,
+      size: bytes.byteLength,
+      ...(durationSec === undefined ? {} : { durationSec }),
+      ...(posterBytes === undefined ? {} : { posterBytes }),
+      ...(bytes.byteLength <= matrixMediaCapBytes() ? { clipBytes: bytes } : {}),
+    })
+    if (!posted) throw new Error('postVideoRef reported failure')
+  }
+
+  /**
+   * ffprobe the duration and extract a 640-wide JPEG poster frame from the
+   * in-memory clip (spilled to a temp file for ffmpeg). Both are best-effort:
+   * a missing ffmpeg or an undecodable clip yields an event without them.
+   */
+  async function probePoster(bytes: Uint8Array): Promise<{ posterBytes?: Uint8Array | undefined; durationSec?: number | undefined }> {
+    const stem = join(tmpdir(), `dsh-echo-${randomUUID()}`)
+    const input = `${stem}.in`
+    const posterPath = `${stem}.jpg`
+    try {
+      writeFileSync(input, bytes)
+      let durationSec: number | undefined
+      try {
+        const probed = await execFileAsync(FFPROBE, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=nw=1:nk=1', input])
+        const value = Number.parseFloat(probed.stdout.trim())
+        if (Number.isFinite(value) && value > 0) durationSec = value
+      } catch {
+        durationSec = undefined
+      }
+      let posterBytes: Uint8Array | undefined
+      for (const seek of ['0.5', '0']) {
+        try {
+          await execFileAsync(FFMPEG, ['-y', '-v', 'error', '-ss', seek, '-i', input, '-frames:v', '1', '-vf', 'scale=640:-2', '-q:v', '5', posterPath])
+          if (existsSync(posterPath)) {
+            posterBytes = readFileSync(posterPath)
+            break
+          }
+        } catch {
+          /* try the next seek position */
+        }
+      }
+      return { posterBytes, durationSec }
+    } finally {
+      rmSync(input, { force: true })
+      rmSync(posterPath, { force: true })
+    }
+  }
+
   return {
     async notifyModelUnavailable(roomId: string, classType: string, modality: string): Promise<void> {
       await post(roomId, `${MODEL_UNAVAILABLE_NOTICE} (node "${classType}", ${modality})`, 'model-unavailable notice (D15)')
@@ -151,17 +296,27 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
       const result: { uri?: string | undefined; path?: string | undefined } = {}
       // Local copy under <roomDir>/artifacts/ (P8-M3): the file name is
       // sanitized and the store guards the room-relative path (zip-slip).
+      let relPath: string | undefined
       if (artifactWriter !== undefined) {
         const safeName = filename.replace(/[^A-Za-z0-9._-]/g, '_')
-        const relPath = `artifacts/${nodeId.replace(/[^A-Za-z0-9._-]/g, '_')}-${safeName}`
+        relPath = `artifacts/${nodeId.replace(/[^A-Za-z0-9._-]/g, '_')}-${safeName}`
         try {
           if (artifactWriter.writeArtifact(roomId, relPath, bytes)) result.path = relPath
         } catch (error) {
           logger.warn('[movie-executor] artifact write failed for room %s: %s', roomId, error instanceof Error ? error.message : String(error))
+          relPath = undefined
         }
       }
-      // Matrix media message (m.image/m.video/m.file) when the poster supports it.
-      if (poster?.postMedia !== undefined) {
+      const isVideo = mime.startsWith('video/')
+      if (isVideo && result.path !== undefined && relPath !== undefined) {
+        // Video with a workspace sink: playback rides the gateway Range route,
+        // so the Matrix leg (poster upload + rich event + optional clip mxc)
+        // becomes a warn-only background echo — a slow or dead homeserver can
+        // no longer delay or fail the generating node.
+        enqueueVideoEcho(roomId, classType, relPath, bytes, filename, mime)
+      } else if (poster?.postMedia !== undefined) {
+        // Non-video media (chat-inline images/audio) and video WITHOUT a
+        // workspace sink keep the legacy synchronous Matrix media message.
         try {
           const uri = await poster.postMedia(roomId, bytes, filename, mime)
           if (uri !== undefined && uri !== '') result.uri = uri
@@ -175,6 +330,9 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
       }
       logger.info('[movie-executor] media echo (P8-M3) %s in room %s: uri=%s path=%s', classType, roomId, result.uri ?? '-', result.path ?? '-')
       return result
+    },
+    async flushMediaEcho(): Promise<void> {
+      await mediaEchoQueue
     },
     async narrateTxn(roomId: string, summary: string): Promise<void> {
       if (summary === '') return

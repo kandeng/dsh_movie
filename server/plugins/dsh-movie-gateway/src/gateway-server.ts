@@ -345,6 +345,21 @@ const MIME_TYPES: Record<string, string> = {
  */
 const BRIDGE_EXTENSION_URL = '/extensions/dsh-movie-bridge.js'
 
+/** Content-Type for streamed workspace artifacts, by lowercase extension. */
+const WORKSPACE_MEDIA_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+}
+
 /** HTTP status each Leg C error code maps to. */
 const STATUS_BY_CODE: Record<ApiErrorCode, number> = {
   'bad-request': 400,
@@ -1903,6 +1918,93 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * Stream a persisted room artifact (`<roomDir>/artifacts/<file>`) with HTTP
+   * Range support so `<video>`/`<audio>` elements start instantly and seek
+   * freely (206 partial content from local disk). Auth: Bearer header OR a
+   * `token` query param (this route only — a media element cannot send
+   * headers), gated on room membership. The `file` param must match the flat
+   * `artifacts/<safe name>` shape; anything else (zip-slip, dotfiles) is a
+   * 404/400 before any filesystem touch. 404 doubles as the client-side
+   * "artifact unavailable" probe signal.
+   */
+  async function handleWorkspaceMedia(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = req.method ?? 'GET'
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendRaw(res, 405, { error: 'method-not-allowed' })
+      return
+    }
+    const query = new URLSearchParams((req.url ?? '').split('?')[1] ?? '')
+    const roomId = query.get('roomId') ?? ''
+    const file = query.get('file') ?? ''
+    if (roomId === '' || file === '') {
+      sendRaw(res, 400, { error: 'bad-request', message: 'roomId and file are required' })
+      return
+    }
+    const token = bearerToken(req) ?? query.get('token') ?? ''
+    if (token === '') {
+      sendRaw(res, 401, { error: 'invalid-token', message: 'a Matrix access token is required' })
+      return
+    }
+    const principal = await identity.whoami(token)
+    if (principal === null) {
+      sendRaw(res, 401, { error: 'invalid-token', message: 'the Matrix access token was rejected' })
+      return
+    }
+    const role = await identity.roomRole(roomId, principal.userId)
+    if (role === 'none') {
+      sendRaw(res, 403, { error: 'forbidden', message: 'room membership required to stream this artifact' })
+      return
+    }
+    const target = workflowStore.artifactPath(roomId, file)
+    if (target === null) {
+      sendRaw(res, 404, { error: 'not-found', message: 'no such artifact in this room workspace' })
+      return
+    }
+    const total = statSync(target).size
+    const mime = WORKSPACE_MEDIA_MIME[extname(target).toLowerCase()] ?? 'application/octet-stream'
+    let start = 0
+    let end = total - 1
+    let status = 200
+    const rangeHeader = req.headers['range']
+    if (typeof rangeHeader === 'string' && rangeHeader !== '') {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim())
+      if (match === null || (match[1] === '' && match[2] === '')) {
+        applyCors(res)
+        res.writeHead(416, { 'content-range': `bytes */${total}` })
+        res.end()
+        return
+      }
+      if (match[1] !== '') {
+        start = Number(match[1])
+        end = match[2] !== '' ? Math.min(Number(match[2]), total - 1) : total - 1
+      } else {
+        // Suffix form (`bytes=-N`): the last N bytes.
+        start = Math.max(0, total - Number(match[2]))
+      }
+      if (start > end || start >= total) {
+        applyCors(res)
+        res.writeHead(416, { 'content-range': `bytes */${total}` })
+        res.end()
+        return
+      }
+      status = 206
+    }
+    applyCors(res)
+    res.writeHead(status, {
+      'content-type': mime,
+      'content-length': String(end - start + 1),
+      'accept-ranges': 'bytes',
+      'cache-control': 'private, no-cache',
+      ...(status === 206 ? { 'content-range': `bytes ${start}-${end}/${total}` } : {}),
+    })
+    if (method === 'HEAD' || total === 0) {
+      res.end()
+      return
+    }
+    createReadStream(target, { start, end }).pipe(res)
+  }
+
+  /**
    * The minimal ComfyUI backend-protocol subset the pinned frontend demands on
    * boot, served under `/comfy/api/*` (the frontend prefixes every REST call with
    * `{api_base}/api`, where `api_base` is `/comfy`). Optional cloud/agent/hub
@@ -1911,6 +2013,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    */
   async function handleComfyApi(req: IncomingMessage, res: ServerResponse, endpoint: string): Promise<void> {
     const method = req.method ?? 'GET'
+    if (endpoint === '/workspace/media') {
+      await handleWorkspaceMedia(req, res)
+      return
+    }
     if (endpoint === '/prompt') {
       if (method === 'POST') await submitPrompt(req, res)
       else sendRaw(res, 405, { error: 'method-not-allowed' })

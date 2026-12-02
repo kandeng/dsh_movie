@@ -24,7 +24,7 @@ const { timeline, activeRoomId } = useMatrixChat();
 // ── Stage selection state ──
 const selectedVideoId = ref("");
 const videoItems = computed(() =>
-  timeline.value.filter(m => m.msgtype === "m.video" && m.url).map(m => ({ id: m.id, url: m.url!, name: m.body })),
+  timeline.value.filter(m => (m.msgtype === "m.video" || m.msgtype === "dsh.video") && m.url).map(m => ({ id: m.id, url: m.url!, name: m.body })),
 );
 // Bumping the play token (right-click "play") auto-starts playback; plain card select does not.
 const playToken = ref(0);

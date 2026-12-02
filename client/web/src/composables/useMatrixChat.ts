@@ -34,6 +34,10 @@ export type ChatMessage = {
   // ACT: 引用回复（m.relates_to.m.in_reply_to）：被回复消息的发送者与正文摘要，
   // 供气泡下方渲染微信式引用条；原消息不在本地时间线时为 undefined（不臆造）。
   quote?: { id: string; senderName: string; body: string };
+  // ACT: 工作区视频「贴牌」消息（msgtype dsh.video 或携带合法 dsh.workspace 的 m.video）：
+  // 记录 roomId + 工作区相对路径，url 已改写成网关 Range 流地址（内存态、含当前会话令牌），
+  // 卡片据此做 HEAD 探活并渲染可播/不可用状态。普通 mxc 视频消息为 undefined。
+  workspaceVideo?: { roomId: string; path: string };
 };
 
 // 房间列表项：邀请排在最前，其余按最后一条消息时间倒序。
@@ -105,6 +109,29 @@ function cachedMediaUrl(mxc: unknown): string {
 function mediaUrl(mxc: unknown): string {
   void mediaTick.value;
   return cachedMediaUrl(mxc);
+}
+
+/* ─── 工作区视频「贴牌」消息 ───
+ * ACT: 服务端生成的视频存于房间工作区 <roomDir>/artifacts/<file>，由网关 Range 路由流式播放；
+ * Matrix 只投递一条富事件（msgtype dsh.video，或携带 dsh.workspace 的 m.video），事件里只有相对路径，
+ * 绝不含令牌。客户端在映射时按「roomId + 相对路径 + 当前会话令牌」重建播放地址（内存态、不落地）。
+ * 校验闸门：msgtype 必须是 dsh.video / m.video（出处），路径必须匹配 schema（防注入/防伪造），
+ * 事件正文里的任何绝对 URL 一律忽略。用户手贴的普通链接不满足出处闸门，永远走普通气泡而非卡片。
+ */
+const WORKSPACE_ARTIFACT_RE = /^artifacts\/[A-Za-z0-9._-]+$/;
+
+// 事件内容 -> 合法的工作区相对路径；不满足 schema 返回空串（渲染为普通消息）。
+function workspaceRelPath(content: Record<string, unknown>): string {
+  const raw = content["dsh.workspace"];
+  return typeof raw === "string" && WORKSPACE_ARTIFACT_RE.test(raw) ? raw : "";
+}
+
+// 用当前会话令牌重建网关 Range 播放地址；无令牌返回空串（不会渲染卡片）。
+function workspaceMediaUrl(roomId: string, relPath: string): string {
+  const token = client?.getAccessToken() ?? "";
+  if (!roomId || !relPath || !token) return "";
+  const query = new URLSearchParams({ roomId, file: relPath, token });
+  return `${window.location.origin}/comfy/api/workspace/media?${query.toString()}`;
 }
 
 // 异步解析单个 mxc 媒体；完成后刷新时间线（此时缓存已命中，不会重复触发）。
@@ -228,6 +255,12 @@ function refreshTimeline() {
     // ACT: 头像同属鉴权媒体：mxc -> blob；解析完成的回调会再刷一次时间线把头像填上。
     const avatarMxc = member?.getMxcAvatarUrl() ?? "";
     if (avatarMxc && !mediaCache.has(avatarMxc)) resolveMedia(avatarMxc);
+    // ACT: 工作区视频「贴牌」：出处闸门（dsh.video 或 m.video）+ schema 闸门（合法相对路径）都满足时，
+    // url 改写成网关 Range 流地址（含当前会话令牌，内存态），并记录 workspaceVideo 供卡片探活；
+    // 否则回落到 mxc -> blob 的旧路径（普通视频/图片消息）。
+    const relPath = (msgtype === "dsh.video" || msgtype === "m.video") ? workspaceRelPath(content) : "";
+    const isWorkspaceVideo = relPath !== "";
+    const playUrl = isWorkspaceVideo ? workspaceMediaUrl(room.roomId, relPath) : cachedMediaUrl(mxc);
     msgs.push({
       id: ev.getId() ?? `${ev.getTs()}-${senderId}`,
       senderId,
@@ -236,13 +269,14 @@ function refreshTimeline() {
       senderAvatar: senderId === botUserId.value ? botAvatarUrl : cachedMediaUrl(avatarMxc),
       msgtype,
       body: typeof content.body === "string" ? content.body : "",
-      url: cachedMediaUrl(mxc),
+      url: playUrl,
       thumb: cachedMediaUrl(thumbMxc),
       mimetype: typeof info.mimetype === "string" ? info.mimetype : "",
       size: typeof info.size === "number" ? info.size : 0,
       ts: ev.getTs(),
       mine: senderId === me,
       quote: resolveQuote(room, content),
+      workspaceVideo: isWorkspaceVideo ? { roomId: room.roomId, path: relPath } : undefined,
     });
   }
   timeline.value = msgs;
@@ -263,16 +297,21 @@ function refreshVideos() {
     for (const ev of room.getLiveTimeline().getEvents()) {
       if (ev.getType() !== "m.room.message") continue;
       const content = ev.getContent() ?? {};
-      if (content.msgtype !== "m.video") continue;
+      const msgtype = typeof content.msgtype === "string" ? content.msgtype : "";
+      // ACT: 普通 m.video（mxc）与工作区贴牌视频（dsh.video / 携带 dsh.workspace 的 m.video）都入广场。
+      if (msgtype !== "m.video" && msgtype !== "dsh.video") continue;
       const mxc = typeof content.url === "string" && content.url.startsWith("mxc://") ? content.url : "";
       if (mxc && !mediaCache.has(mxc)) resolveMedia(mxc);
+      // ACT: 工作区贴牌优先用网关 Range 地址（非 mxc，原样交给 <video>）；否则回落到 mxc blob。
+      const relPath = workspaceRelPath(content);
+      const videoUrl = relPath !== "" ? workspaceMediaUrl(room.roomId, relPath) : cachedMediaUrl(mxc);
       const rawDescription = typeof content.description === "string" && content.description.trim() ? content.description.trim() : "";
       cards.push({
         id: ev.getId() ?? `${ev.getTs()}-${ev.getSender()}`,
         roomId: room.roomId,
         roomName: room.name || room.roomId,
         description: rawDescription || (typeof content.body === "string" ? content.body : ""),
-        videoUrl: cachedMediaUrl(mxc),
+        videoUrl,
         ts: ev.getTs(),
       });
     }

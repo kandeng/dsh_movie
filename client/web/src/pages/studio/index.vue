@@ -469,6 +469,17 @@ const outputSummary = computed(() => {
   }
 });
 
+// ACT: 工作区构件相对路径的 schema 闸门（与服务端 workspace-store.artifactPath 一致）；
+// 命中后用当前房间 + 会话令牌重建网关 Range 流地址，供 Save Output 的 <video> 本地流式播放。
+const WORKSPACE_ARTIFACT_RE = /^artifacts\/[A-Za-z0-9._-]+$/;
+function workspaceMediaUrl(relPath: string): string {
+  const roomId = activeRoomId.value;
+  const token = auth.accessToken;
+  if (!roomId || !token) return "";
+  const query = new URLSearchParams({ roomId, file: relPath, token });
+  return `${window.location.origin}/comfy/api/workspace/media?${query.toString()}`;
+}
+
 /**
  * The selected node's last executed output, parsed for the modality renderers
  * (Phase-5 M4: text / image / video / audio player). A real media artifact is a
@@ -484,7 +495,14 @@ const selectedOutput = computed<{ modality: string; artifact: string; media: str
   const rawArtifact = typeof record.artifact === "string" ? record.artifact : "";
   // P8-M3: a generated `mxc://` artifact renders via its resolved blob URL.
   const resolved = generatedMediaById.value.get(id);
-  const artifact = rawArtifact.startsWith("mxc://") && resolved !== undefined ? resolved : rawArtifact;
+  let artifact = rawArtifact.startsWith("mxc://") && resolved !== undefined ? resolved : rawArtifact;
+  // ACT: Save Output 的产物现在落地为工作区相对路径 artifacts/<file>（Matrix 投递改为异步后，
+  // runner 只拿到 posted.path 而非 mxc uri）。用当前房间 + 会话令牌重建网关 Range 流地址，
+  // 令 isUrl 闸门通过、<video> 直接从本机工作区流式播放（修复今天 Save Output 变绿后的等待/卡顿/转圈）。
+  if (WORKSPACE_ARTIFACT_RE.test(artifact)) {
+    const streamed = workspaceMediaUrl(artifact);
+    if (streamed !== "") artifact = streamed;
+  }
   const modality = typeof record.modality === "string"
     ? record.modality
     : (selectedSchema.value?.modality ?? "");
