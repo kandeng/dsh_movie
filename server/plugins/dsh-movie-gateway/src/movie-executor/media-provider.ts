@@ -85,7 +85,10 @@ export const cannedMediaProvider: MediaProvider = {
  * combined-audio defaults; `bailianVideo`/`bailianTts` are the Bailian legs a
  * model pin can select. When a {@link RoutingResolve} is supplied it decides the
  * backend family from the pin; without one (verifiers, legacy callers) the
- * historical class-type precedence applies unchanged.
+ * historical class-type precedence applies unchanged. A pin-resolved Bailian
+ * family whose leg is absent FAILS LOUDLY instead of silently riding ComfyUI —
+ * a config gap must never masquerade as a wrong-backend success (soundless
+ * ComfyUI clips for Bailian video pins).
  * @param routes - the real per-backend providers (when configured) + the canned fallback.
  * @returns the routing provider injected as the executor's media seam.
  */
@@ -106,7 +109,12 @@ export function createRoutingMediaProvider(routes: {
       }
       if (step === 'VideoGenerator') {
         const family = routes.resolve === undefined ? undefined : routes.resolve(pin, 'video')
-        if (family === 'bailian-video' && routes.bailianVideo !== undefined) return routes.bailianVideo.generate(step, inputs, hooks)
+        if (family === 'bailian-video') {
+          if (routes.bailianVideo === undefined) {
+            throw new Error('video model pin routes to Bailian but no Bailian video endpoint is configured (BAILIAN_API_KEY missing); refusing to silently substitute the ComfyUI backend')
+          }
+          return routes.bailianVideo.generate(step, inputs, hooks)
+        }
         if (family === 'comfy' && routes.video !== undefined) return routes.video.generate(step, inputs, hooks)
         return (routes.video ?? routes.bailianVideo ?? routes.fallback).generate(step, inputs, hooks)
       }

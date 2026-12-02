@@ -16,11 +16,21 @@
  * model to render synchronized diegetic sound into the mp4 by default; it stays
  * editable per-deployment via env without a code change.
  *
- * The provider is **config-gated**: {@link videoConfigFromEnv} returns
- * `undefined` unless a video model + key are present, so today (no Happyhorse
- * endpoint configured) the D15 availability gate marks video `unavailable` and
- * this provider is never constructed. Wiring Happyhorse is therefore a
- * settings/env change, not a code change.
+ * Persistence (fail-closed): the DashScope `video_url` is a TEMPORARY OSS link,
+ * so once the task succeeds the provider downloads the mp4 server-side (with
+ * retries — local transparent proxies sometimes cut large OSS streams) and
+ * returns the raw bytes; the runner's `echoMediaFile` then persists them into
+ * the room workspace (`<roomDir>/artifacts/`) exactly like the ComfyUI leg, and
+ * the canvas plays the local copy. A download that never succeeds FAILS the
+ * node instead of exposing an unpersisted remote URL.
+ *
+ * The provider is **key-gated**: {@link videoConfigFromEnv} returns `undefined`
+ * unless a Bailian key is present; the model id is NOT required because the
+ * Studio node's `model` pin (e.g. `wan3.0-video`) is authoritative for WHICH
+ * DashScope video model renders a clip — `DSH_VIDEO_MODEL` is only the default
+ * for pin-less nodes. Gating on the model id instead silently dropped this leg
+ * and let the router substitute the (soundless) ComfyUI backend for Bailian
+ * pins, so a missing model must never disable the leg.
  *
  * @module dsh-movie-gateway/movie-executor/video-provider
  */
@@ -41,7 +51,7 @@ export interface VideoModelConfig {
   baseUrl: string
   /** The bearer API key (resolved from env; never logged). */
   apiKey: string
-  /** The video model id (e.g. `happyhorse`). */
+  /** The default video model id for pin-less nodes (may be empty). */
   model: string
   /** Whether to request synchronized native audio in the mp4 (D15). */
   audio: boolean
@@ -51,20 +61,26 @@ export interface VideoModelConfig {
   timeoutMs: number
 }
 
-/** The default DashScope video-synthesis base URL. */
-const DEFAULT_VIDEO_BASE_URL = 'https://dashscope.aliyuncs.com/api/v1'
+/** The default DashScope video-synthesis host (the `/api/v1` prefix is appended below). */
+const DEFAULT_VIDEO_BASE_URL = 'https://dashscope.aliyuncs.com'
 
 /**
  * Resolve the video-model config from the environment (D15 settings gate).
- * Video is `available` only when a model id AND a key are present.
+ * Video is `available` when a Bailian key is present; the model id is optional
+ * because the generator node's `model` pin selects the DashScope video model
+ * per-run and `DSH_VIDEO_MODEL` merely defaults pin-less nodes.
  * @param env - the process environment (injectable for tests).
- * @returns the config, or `undefined` when no video model is configured.
+ * @returns the config, or `undefined` when no Bailian key is configured.
  */
 export function videoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VideoModelConfig | undefined {
   const model = (env['DSH_VIDEO_MODEL'] ?? '').trim()
   const apiKey = (env['DSH_VIDEO_API_KEY'] ?? env['BAILIAN_API_KEY'] ?? '').trim()
-  if (model === '' || apiKey === '') return undefined
-  const baseUrl = (env['DSH_VIDEO_BASE_URL'] ?? DEFAULT_VIDEO_BASE_URL).trim().replace(/\/+$/, '')
+  if (apiKey === '') return undefined
+  // Mirror the TTS leg + `server/test/bailian_video_check.py`: a deployment-wide
+  // BAILIAN_BASE_URL (e.g. a token-plan endpoint whose keys are invalid on the
+  // public dashscope host) wins over the default; DSH_VIDEO_BASE_URL overrides.
+  const rawBase = (env['DSH_VIDEO_BASE_URL'] ?? env['BAILIAN_BASE_URL'] ?? DEFAULT_VIDEO_BASE_URL).trim().replace(/\/+$/, '')
+  const baseUrl = rawBase.endsWith('/api/v1') ? rawBase : `${rawBase}/api/v1`
   const audio = (env['DSH_VIDEO_AUDIO'] ?? 'true').trim().toLowerCase() !== 'false'
   const pollIntervalMs = Number(env['DSH_VIDEO_POLL_MS'] ?? '3000')
   const timeoutMs = Number(env['DSH_VIDEO_TIMEOUT_MS'] ?? '300000')
@@ -104,6 +120,39 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve): void => { setTimeout(resolve, ms) })
 }
 
+/** Download attempts for the finished mp4 (proxy-cut streams retry). */
+const DOWNLOAD_ATTEMPTS = 4
+/** Per-attempt download timeout, in milliseconds. */
+const DOWNLOAD_TIMEOUT_MS = 300_000
+
+/**
+ * Download the finished mp4 from the (temporary) OSS url, retrying streams the
+ * local transparent proxy cuts mid-transfer.
+ * @param url - the DashScope `video_url` of a SUCCEEDED task.
+ * @param logger - diagnostics sink.
+ * @param classType - the generating node class (log context).
+ * @returns the mp4 bytes.
+ * @throws when every attempt fails — the node must fail, never expose an
+ *   unpersisted remote URL.
+ */
+async function downloadClip(url: string, logger: VideoProviderLogger, classType: string): Promise<Uint8Array> {
+  let lastError = 'unknown error'
+  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      if (bytes.byteLength === 0) throw new Error('empty body')
+      if (attempt > 1) logger.info('[movie-executor] %s clip download succeeded on attempt %d', classType, attempt)
+      return bytes
+    } catch (error) {
+      lastError = error instanceof Error ? (error.cause instanceof Error ? error.cause.message : error.message) : String(error)
+      logger.warn('[movie-executor] %s clip download attempt %d/%d failed: %s', classType, attempt, DOWNLOAD_ATTEMPTS, lastError)
+    }
+  }
+  throw new Error(`video clip download failed after ${DOWNLOAD_ATTEMPTS} attempts: ${lastError}`)
+}
+
 /** The DashScope async-task envelope shapes this provider reads. */
 interface TaskEnvelope {
   output?: { task_id?: string; task_status?: string; video_url?: string; message?: string }
@@ -133,6 +182,9 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
       // when the node carries no pin. Mirrors `server/test/bailian_video_check.py`.
       const pinned = text(inputs['model'])
       const model = pinned ?? config.model
+      if (model === '') {
+        throw new Error('video generation failed: no video model — the node carries no model pin and DSH_VIDEO_MODEL is unset')
+      }
       const body = {
         model,
         input: { prompt, ...(imgUrl === undefined ? {} : { img_url: imgUrl }) },
@@ -170,8 +222,20 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
         const status = envelope.output?.task_status ?? ''
         if (status === 'SUCCEEDED') {
           const videoUrl = envelope.output?.video_url ?? ''
+          if (videoUrl === '') {
+            throw new Error(`video generation failed: task ${taskId} succeeded without a video_url`)
+          }
           logger.info('[movie-executor] %s video ready (task %s)', classType, taskId)
-          return { artifact: videoUrl, media: 'video' }
+          // Fail-closed persistence: hand the runner real bytes so echoMediaFile
+          // writes <roomDir>/artifacts/; an undownloadable clip fails the node.
+          const bytes = await downloadClip(videoUrl, logger, classType)
+          return {
+            artifact: videoUrl,
+            media: 'video',
+            bytes,
+            filename: `dsh-movie_${taskId}.mp4`,
+            mime: 'video/mp4',
+          }
         }
         if (status === 'FAILED' || status === 'UNKNOWN') {
           throw new Error(`video generation failed: ${envelope.output?.message ?? status}`)

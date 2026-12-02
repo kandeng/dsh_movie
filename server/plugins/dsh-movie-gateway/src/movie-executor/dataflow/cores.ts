@@ -581,20 +581,24 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         let contentRef: Record<string, unknown> | undefined
         if (result.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
           const posted = await notifier.echoMediaFile(roomId, classType, nodeId, result.bytes, result.filename ?? 'artifact.bin', result.mime ?? 'application/octet-stream')
-          if (posted !== undefined) {
-            mediaPosted = true
-            const uri = posted.uri ?? posted.path ?? artifact
-            contentRef = {
-              origin: 'generated',
-              uri,
-              ...(result.mime === undefined ? {} : { mime: result.mime }),
-              ...(result.filename === undefined ? {} : { name: result.filename }),
-            }
-            artifact = uri
-            const produced = outputs[0]
-            const fetchable = typeof produced === 'string' && /^(https?:|data:)/i.test(produced)
-            outputs = fetchable ? outputs : [uri, ...outputs.slice(1)]
+          // Fail-closed: generated media MUST land in the room workspace;
+          // without a local artifacts/ copy the node fails instead of
+          // exposing an unpersisted (expiring) backend URL.
+          if (posted === undefined || posted.path === undefined) {
+            throw new Error(`${classType}: generated media was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
           }
+          mediaPosted = true
+          const uri = posted.uri ?? posted.path
+          contentRef = {
+            origin: 'generated',
+            uri,
+            ...(result.mime === undefined ? {} : { mime: result.mime }),
+            ...(result.filename === undefined ? {} : { name: result.filename }),
+          }
+          artifact = uri
+          const produced = outputs[0]
+          const fetchable = typeof produced === 'string' && /^(https?:|data:)/i.test(produced)
+          outputs = fetchable ? outputs : [uri, ...outputs.slice(1)]
         }
 
         /* -- D8: artifact echo (skipped when real bytes were already posted) */

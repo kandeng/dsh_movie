@@ -97,15 +97,34 @@ function graphNeedsComfyBackend(
  * @returns the trimmed key, or `''` when none is configured (key-free degrade).
  */
 function resolveBailianKey(serverRoot: string): string {
-  const fromEnv = (process.env['BAILIAN_API_KEY'] ?? '').trim()
+  return readBailianEnvVar(serverRoot, 'BAILIAN_API_KEY')
+}
+
+/**
+ * Resolve the deployment-wide Bailian base URL with the same live-env-then-
+ * `server/.env` precedence as the key. Token-plan endpoints issue keys that are
+ * INVALID on the public dashscope host, so a `.env`-only BAILIAN_BASE_URL must
+ * reach the video/TTS legs or they dial the wrong host and get 401s.
+ *
+ * @param serverRoot - absolute path of the `server/` directory.
+ * @returns the trimmed base URL, or `''` when none is configured.
+ */
+function resolveBailianBaseUrl(serverRoot: string): string {
+  return readBailianEnvVar(serverRoot, 'BAILIAN_BASE_URL')
+}
+
+/** Read one Bailian credential var: live environment wins, then `server/.env`. */
+function readBailianEnvVar(serverRoot: string, name: 'BAILIAN_API_KEY' | 'BAILIAN_BASE_URL'): string {
+  const fromEnv = (process.env[name] ?? '').trim()
   if (fromEnv !== '') return fromEnv
+  const pattern = new RegExp(`^${name}=(.*)$`)
   try {
     for (const line of readFileSync(resolve(serverRoot, '.env'), 'utf8').split('\n')) {
-      const match = /^BAILIAN_API_KEY=(.*)$/.exec(line.trim())
+      const match = pattern.exec(line.trim())
       if (match !== null) return (match[1] ?? '').trim().replace(/^(['"])(.*)\1$/, '$2')
     }
   } catch {
-    // No readable server/.env: stay key-free (canned seams, D7 off).
+    // No readable server/.env: stay unconfigured (canned seams, default host).
   }
   return ''
 }
@@ -234,6 +253,15 @@ export function apply(ctx: Context, config: Config): void {
     //    fails the node and `customer_service` posts the "no such model" notice.
     const subagents = ctx.get('subagents')
     const bailianKey = resolveBailianKey(serverRoot)
+    const bailianBase = resolveBailianBaseUrl(serverRoot)
+    // One credentials envelope for every Bailian leg (video/TTS/LLM): the live
+    // environment plus the `.env`-only key AND base url (token-plan keys are
+    // host-specific, so the base url is as credential-critical as the key).
+    const bailianEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      BAILIAN_API_KEY: bailianKey,
+      ...(bailianBase === '' ? {} : { BAILIAN_BASE_URL: bailianBase }),
+    }
     // D7 is otherwise invisible when degraded (the listener simply never
     // registers and ctx.logger.info is filtered at the default level), so state
     // the arm decision once at boot on stdout for operability.
@@ -262,7 +290,7 @@ export function apply(ctx: Context, config: Config): void {
         cwd: process.cwd(),
         logger: ctx.logger,
       })
-    const videoConfig = videoConfigFromEnv({ ...process.env, BAILIAN_API_KEY: bailianKey })
+    const videoConfig = videoConfigFromEnv(bailianEnv)
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
     // Phase 8 (D2/D13): the local-first ComfyUI backend, config-gated on
     // DSH_COMFY_BASE_URL (loopback by default). Without it, image stays unbacked
@@ -277,7 +305,7 @@ export function apply(ctx: Context, config: Config): void {
     // Bailian TTS backend for the Audio Generator: the Studio editor's pinned
     // model (e.g. `qwen-audio-3.0-tts-plus`) is authoritative — a `tts` pin
     // routes here, anything else keeps the ComfyUI Stable Audio SFX backend.
-    const ttsConfig = ttsConfigFromEnv({ ...process.env, BAILIAN_API_KEY: bailianKey })
+    const ttsConfig = ttsConfigFromEnv(bailianEnv)
     const ttsProvider = ttsConfig === undefined ? undefined : createTtsProvider(ttsConfig, ctx.logger)
     const audioProvider = createAudioRoutingProvider({ tts: ttsProvider, comfy: comfyProvider })
     // Supply-driven model-pin → backend-family resolver. The primary source of

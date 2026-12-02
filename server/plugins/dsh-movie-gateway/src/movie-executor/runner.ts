@@ -331,26 +331,30 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
               // downstream nodes and the Studio canvas resolve the real file.
               if (result.bytes !== undefined && deps.notifier !== undefined && deps.roomId !== undefined && deps.roomId !== '') {
                 const posted = await deps.notifier.echoMediaFile(deps.roomId, currentType, id, result.bytes, result.filename ?? 'artifact.bin', result.mime ?? 'application/octet-stream')
-                if (posted !== undefined) {
-                  mediaPosted = true
-                  const uri = posted.uri ?? posted.path ?? artifact
-                  contentRef = {
-                    origin: 'generated',
-                    uri,
-                    ...(result.mime === undefined ? {} : { mime: result.mime }),
-                    ...(result.filename === undefined ? {} : { name: result.filename }),
-                  }
-                  artifact = uri
-                  // Downstream media providers re-fetch a backend URL directly
-                  // (the ComfyUI provider downloads it, then re-uploads it as
-                  // the i2v / face-lock reference). Keep the provider's own
-                  // fetchable http(s)/data artifact resolvable downstream; only
-                  // fall back to the posted room/workspace uri when the
-                  // produced reference isn't something a provider can fetch.
-                  const produced = result.outputs[0]
-                  const fetchable = typeof produced === 'string' && /^(https?:|data:)/i.test(produced)
-                  outputsByNode.set(id, fetchable ? result.outputs : [uri, ...result.outputs.slice(1)])
+                // Fail-closed: generated media MUST land in the room workspace;
+                // without a local artifacts/ copy the node fails instead of
+                // exposing an unpersisted (expiring) backend URL.
+                if (posted === undefined || posted.path === undefined) {
+                  throw new Error(`${currentType}: generated media was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
                 }
+                mediaPosted = true
+                const uri = posted.uri ?? posted.path
+                contentRef = {
+                  origin: 'generated',
+                  uri,
+                  ...(result.mime === undefined ? {} : { mime: result.mime }),
+                  ...(result.filename === undefined ? {} : { name: result.filename }),
+                }
+                artifact = uri
+                // Downstream media providers re-fetch a backend URL directly
+                // (the ComfyUI provider downloads it, then re-uploads it as
+                // the i2v / face-lock reference). Keep the provider's own
+                // fetchable http(s)/data artifact resolvable downstream; only
+                // fall back to the posted room/workspace uri when the
+                // produced reference isn't something a provider can fetch.
+                const produced = result.outputs[0]
+                const fetchable = typeof produced === 'string' && /^(https?:|data:)/i.test(produced)
+                outputsByNode.set(id, fetchable ? result.outputs : [uri, ...result.outputs.slice(1)])
               }
               output = {
                 artifact,
