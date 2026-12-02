@@ -25,6 +25,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startGatewayServer, type GatewayHandle } from './gateway-server.ts'
+import type { RoomPoster } from './movie-executor/room-notifier.ts'
 import { CanvasScriptAgent } from './canvas-agent.ts'
 import { MovieDirector } from './movie-team/director.ts'
 import { cannedMediaProvider, createRoutingMediaProvider } from './movie-executor/media-provider.ts'
@@ -359,10 +360,20 @@ export function apply(ctx: Context, config: Config): void {
         return 'unavailable'
       },
     }
-    // Optional `customer_service` room poster (D15 notice + D8 echo). Absent in
-    // the isolated verifier (matrix-chat disabled) -> the notifier degrades to
-    // log-only.
-    const matrixChat = ctx.get('matrixChat')
+    // Optional `customer_service` room poster (D15 notice + D8 echo + the
+    // workspace video gadget). Cordis can activate movie-gateway BEFORE
+    // matrix-chat provides ctx.matrixChat (the chat key is not in our inject
+    // list), so a capture-at-apply `ctx.get` observed `undefined` once and
+    // every room post silently degraded for the whole process life — the bot
+    // posted exactly one message ever. Resolve the service PER CALL instead:
+    // late-binding keeps the optional seam (no matrix-chat plugin -> every
+    // method resolves false/undefined and the notifier degrades) while
+    // surviving any activation order.
+    const matrixChat: RoomPoster = {
+      postText: (roomId, body) => ctx.get('matrixChat')?.postText(roomId, body) ?? Promise.resolve(false),
+      postMedia: (roomId, bytes, filename, mime) => ctx.get('matrixChat')?.postMedia(roomId, bytes, filename, mime) ?? Promise.resolve(undefined),
+      postVideoRef: (roomId, ref) => ctx.get('matrixChat')?.postVideoRef(roomId, ref) ?? Promise.resolve(false),
+    }
     // Optional plugins marketplace (Phase-7 D5/D7). Absent without the
     // dsh-movie-market plugin -> the `plugins/*` namespace answers
     // `unimplemented` and runs proceed skill-less.
@@ -392,7 +403,7 @@ export function apply(ctx: Context, config: Config): void {
         mediaProvider: routingMediaProvider,
         availability,
         ...(llmText === undefined ? {} : { stepText: (classType: string, inputs: Record<string, unknown>): Promise<string> => llmText.text(classType, inputs) }),
-        ...(matrixChat === undefined ? {} : { matrixChat }),
+        matrixChat,
         ...(movieMarket === undefined ? {} : { movieMarket }),
         // P8-M5/P8-M7: pre-run health gate. Uses the cheap cached probe (a
         // /system_stats liveness ping + long-lived /object_info coverage) rather

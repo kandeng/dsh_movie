@@ -1995,6 +1995,15 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       'content-length': String(end - start + 1),
       'accept-ranges': 'bytes',
       'cache-control': 'private, no-cache',
+      // Media elements abort an open-ended `bytes=0-` stream as soon as they
+      // have enough (and again on every seek). A keep-alive socket that just
+      // carried an aborted body can be handed out again by an intermediate
+      // proxy's connection pool with leftover bytes in flight — the browser
+      // then waits on a half-stale response and shows the buffering spinner
+      // even though the file is local and faststart. Closing the connection
+      // per media response removes that whole stall class for one cheap
+      // localhost handshake per range.
+      connection: 'close',
       ...(status === 206 ? { 'content-range': `bytes ${start}-${end}/${total}` } : {}),
     })
     if (method === 'HEAD' || total === 0) {
