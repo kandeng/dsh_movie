@@ -279,6 +279,12 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                   const sourceType = graph[sourceId]?.class_type
                   return sourceType === undefined ? undefined : outputSlotSchema(sourceType, slotIndex)?.type
                 },
+                // Phase-9 style lexicon: the source node's raw widget value
+                // (its `axis` tag) so axis-bound prose keeps its provenance.
+                linkSourceWidget: (sourceId: string, widget: string): string | undefined => {
+                  const value = (graph[sourceId]?.inputs ?? {})[widget]
+                  return typeof value === 'string' ? value : undefined
+                },
                 // df18: tagged output pieces for the Cache `assemble` policy.
                 resolvePieces: (sourceId: string): readonly TokenPiece[] | undefined => piecesByNode.get(sourceId),
                 availability: deps.availability,
@@ -362,6 +368,11 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                 outputs: outputsByNode.get(id) ?? result.outputs,
                 ...(modality === undefined ? {} : { modality }),
                 ...(contentRef === undefined ? {} : { contentRef }),
+                // Phase-9 style lexicon: Layer-0/1 arbitration results ride the
+                // executed record so the Studio editor can surface superseded
+                // preset chips and warn-only lexical collisions.
+                ...(result.styleSuperseded === undefined ? {} : { styleSuperseded: result.styleSuperseded }),
+                ...(result.styleWarnings === undefined ? {} : { styleWarnings: result.styleWarnings }),
               }
             } else if (isTextStep(currentType, deps.stepText)) {
               const text = await deps.stepText?.(currentType, currentInputs)

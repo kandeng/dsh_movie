@@ -33,7 +33,7 @@
  * @module dsh-movie-gateway/movie-executor/adapters
  */
 
-import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, PIECE_ROLE, REF_SLOT_TYPE, slotCompatible, validateI2vBundle, type CacheCard, type CachePiece, type MovieNodeSchema, type TokenPiece } from '@dsh-movie/protocol'
+import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, PIECE_ROLE, REF_SLOT_TYPE, expandStylePick, isStyleAxis, parseStylePick, slotCompatible, validateI2vBundle, type AxisText, type CacheCard, type CachePiece, type MovieNodeSchema, type StyleAxis, type TokenPiece } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { ModelUnavailableError } from '../errors.ts'
 import {
@@ -176,6 +176,12 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // i2v `image` input) rather than the raw link. Widget literals pass
       // through unchanged (resolveValue is identity for non-links).
       const linked: Record<string, unknown> = {}
+      // Phase-9 style lexicon: custom prose arrives through the unified REF
+      // slot WITH its axis provenance (the source Text Input's `axis` widget),
+      // collected per axis here so the Video Generator's Layer-0 supersedence
+      // and Layer-1 warning rules see exactly which direction each linked text
+      // speaks for. Untagged sources keep landing in `texts` (today's path).
+      const axisTexts = new Map<StyleAxis, string[]>()
       for (const [key, value] of Object.entries(ctx.inputs)) {
         const slotType = schema.inputs.find((slot): boolean => slot.name === key)?.type
         // The unified REF slot (the Video Generator's single mixed-modality
@@ -194,12 +200,18 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
           for (const link of list) {
             const sourceType = ctx.linkSourceType?.(link[0], link[1])
             const resolved = ctx.resolve(link[0], link[1])
+            const rawAxis = ctx.linkSourceWidget?.(link[0], 'axis')
+            const sourceAxis = rawAxis !== undefined && isStyleAxis(rawAxis) ? rawAxis : undefined
             // A variadic-output source (Cache) delivers an ordered ARRAY through
             // one link; route each element exactly like the whole value would be.
             const elements = Array.isArray(resolved) ? resolved : [resolved]
             for (const element of elements) {
               if (sourceType !== undefined && slotCompatible(sourceType, 'IMAGE')) refs.push(element)
-              else texts.push(display(element))
+              else if (sourceAxis !== undefined) {
+                const bucket = axisTexts.get(sourceAxis)
+                if (bucket === undefined) axisTexts.set(sourceAxis, [display(element)])
+                else bucket.push(display(element))
+              } else texts.push(display(element))
             }
           }
           if (list.length === 0 && value !== undefined && value !== null) {
@@ -233,6 +245,23 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // the Image Generator never reached the image prompt. Omit the key instead
       // of blanking it.
       const inputs: Record<string, unknown> = { ...linked, resolved: sections, ...(prompt === '' ? {} : { prompt }) }
+      // Phase-9 style lexicon (Video Generator): expand the node's `stylePick`
+      // presets against this run's axis-bound custom prose. Layer-0: prose on
+      // axis X supersedes the preset on axis X (reported, not destructive).
+      // Layer-1: antonym collisions yield warn-only `axis:optionId` entries.
+      // The direction block rides `styleLexicon`, appended AFTER the user's
+      // prose by the media provider's prompt assembly.
+      let styleSuperseded: readonly string[] | undefined
+      let styleWarnings: readonly string[] | undefined
+      if (schema.classType === 'VideoGenerator') {
+        const custom: AxisText[] = [...axisTexts.entries()]
+          .filter(([, list]): boolean => list.some((entry): boolean => entry !== ''))
+          .map(([axis, list]): AxisText => ({ axis, text: list.join('\n\n') }))
+        const expansion = expandStylePick(parseStylePick(ctx.inputs['stylePick']), custom)
+        if (expansion.fragment !== '') inputs['styleLexicon'] = expansion.fragment
+        if (expansion.superseded.length > 0) styleSuperseded = expansion.superseded
+        if (expansion.warnings.length > 0) styleWarnings = expansion.warnings
+      }
       if (schema.modality === 'text') {
         const artifact = ctx.text === undefined
           ? cannedText(schema.classType, `generated text from ${sections.length} linked section(s)`)
@@ -261,6 +290,8 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
         ...(generation.bytes === undefined ? {} : { bytes: generation.bytes }),
         ...(generation.filename === undefined ? {} : { filename: generation.filename }),
         ...(generation.mime === undefined ? {} : { mime: generation.mime }),
+        ...(styleSuperseded === undefined ? {} : { styleSuperseded }),
+        ...(styleWarnings === undefined ? {} : { styleWarnings }),
       }
     },
   }

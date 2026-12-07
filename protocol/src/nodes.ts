@@ -234,7 +234,16 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     // into a source redundant.)
     inputs: [],
     outputs: [{ name: 'text', type: 'TEXT' }],
-    widgets: [{ name: 'text', type: 'STRING', multiline: true, default: '' }],
+    // `axis` tags WHICH direction axis this prose speaks for (the style
+    // lexicon's Layer-0 provenance): a Text Input pinned to `style` supersedes
+    // the downstream Video Generator's selected `style` preset for that run.
+    // Empty = plain story/context prose (the default, today's behavior).
+    // APPENDED after `text` so saved graphs' positional widgets_values keep
+    // their meaning.
+    widgets: [
+      { name: 'text', type: 'STRING', multiline: true, default: '' },
+      { name: 'axis', type: 'COMBO', options: ['', 'style', 'palette', 'composition', 'rhythm', 'camera'], default: '' },
+    ],
   },
   {
     classType: 'ImageInput',
@@ -387,6 +396,21 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // (the editor hides `mode`: a linked storyboard frame means i2v).
       // APPENDED last so saved graphs' positional `widgets_values` keep meaning.
       { name: 'model', type: 'STRING', default: '' },
+      // Phase-9 style lexicon: JSON object `{axis: optionId}` of pre-built
+      // direction presets (protocol `style-lexicon.ts`), picked in the Studio
+      // editor's per-axis selector. The executor expands it into a terse
+      // direction block appended AFTER the linked prose; a custom Text Input
+      // bound to the same axis supersedes the preset for that run. Empty =
+      // no presets. APPENDED after `model` so positional values keep meaning.
+      { name: 'stylePick', type: 'STRING', default: '' },
+      // Phase-9 format trio (Studio "Model & Format" section). The Bailian
+      // wan3 / wan2.7+ seam maps them onto `parameters.ratio` /
+      // `parameters.resolution` / `parameters.audio`; older wan models (and
+      // the ComfyUI template path) ignore them exactly like `duration`.
+      // APPENDED after `stylePick` so positional `widgets_values` keep meaning.
+      { name: 'ratio', type: 'COMBO', options: ['16:9', '21:9', '4:3', '1:1', '3:4', '9:16'], default: '16:9' },
+      { name: 'resolution', type: 'COMBO', options: ['480p', '720p'], default: '720p' },
+      { name: 'audio', type: 'COMBO', options: ['yes', 'no'], default: 'yes' },
     ],
   },
   {

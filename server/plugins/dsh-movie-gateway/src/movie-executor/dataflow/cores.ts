@@ -485,6 +485,12 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             const sourceType = deps.graph[sourceId]?.class_type
             return sourceType === undefined ? undefined : outputSlotSchema(sourceType, slotIndex)?.type
           },
+          // Phase-9 style lexicon: the source node's raw widget value (its
+          // `axis` tag) so axis-bound prose keeps its provenance downstream.
+          linkSourceWidget: (sourceId: string, widget: string): string | undefined => {
+            const value = (deps.graph[sourceId]?.inputs ?? {})[widget]
+            return typeof value === 'string' ? value : undefined
+          },
           availability: seams.availability,
           ...(seams.text === undefined ? {} : { text: seams.text }),
           ...(seams.media === undefined ? {} : { media: seams.media }),
@@ -643,6 +649,10 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           ...(result.bytes === undefined ? {} : { bytes: result.bytes }),
           ...(result.filename === undefined ? {} : { filename: result.filename }),
           ...(result.mime === undefined ? {} : { mime: result.mime }),
+          // Phase-9 style lexicon: carry Layer-0/1 arbitration results to the
+          // engine so the executed frame can surface superseded presets.
+          ...(result.styleSuperseded === undefined ? {} : { styleSuperseded: result.styleSuperseded }),
+          ...(result.styleWarnings === undefined ? {} : { styleWarnings: result.styleWarnings }),
         }
       },
     }

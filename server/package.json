@@ -28,6 +28,7 @@
     "verify:comfy": "node scripts/verify-comfy.ts",
     "verify:dataflow": "node scripts/verify-dataflow-engine.ts",
     "verify:groups": "node scripts/verify-groups.ts",
+    "verify:style-lexicon": "node scripts/verify-style-lexicon.ts",
     "verify:dataflow-stress": "node scripts/verify-dataflow-stress.ts"
   },
   "dependencies": {

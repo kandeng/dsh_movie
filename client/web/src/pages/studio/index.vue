@@ -4,7 +4,7 @@ import { useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { translate } from "@dsh-movie/i18n/vue";
 import type { NodeRunStatus, WorkflowGraph, WorkflowGroup, MovieStepResult, MovieStepStatus, MovieStepId, ImportedSkillRef, SkillTarget } from "@dsh-movie/protocol";
-import { FUNCTIONAL_NODES, MOVIE_NODES, slotCompatible, templateById } from "@dsh-movie/protocol";
+import { FUNCTIONAL_NODES, MOVIE_NODES, slotCompatible, templateById, STYLE_AXES, STYLE_AXIS_LABEL_KEYS, STYLE_OPTIONS, isStyleAxis, parseStylePick, styleOption, type StyleAxis, type StylePick } from "@dsh-movie/protocol";
 import groupChat from "@/components/groupChat.vue";
 import modeSwitcher from "@/components/modeSwitcher.vue";
 import { useAuthStore } from "@/stores/auth";
@@ -649,6 +649,8 @@ function openEditor(id: number): void {
   editorDraft.value = cloneDraft(base);
   nameError.value = false;
   editingNodeId.value = id;
+  // Phase-9 layout: re-roll the default-open section for the node just opened.
+  openSections.value = defaultOpenSections();
 }
 
 function resetEditor(): void {
@@ -894,7 +896,9 @@ const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
   TextGenerator: ["prompt"],
   // The clip mode follows the linked storyboard frame (the provider derives
   // i2v/t2v from it), so an editor COMBO would be a second, competing source.
-  VideoGenerator: ["mode"],
+  // `stylePick` is the raw Phase-9 lexicon JSON — the dedicated per-axis style
+  // picker below is its only editor surface.
+  VideoGenerator: ["mode", "stylePick"],
   // The sound/music flavor follows the pinned model + the prompt, so the COMBO
   // would only compete with them (the widget stays in the schema, so saved
   // graphs keep their positional value and it still applies at run time).
@@ -914,16 +918,75 @@ const editorParamWidgets = computed<Array<{ widget: NodeWidgetView; index: numbe
     .filter((entry) => entry.widget.name !== "model" && !hidden.includes(entry.widget.name));
 });
 
-/** Row-4b group title: the Video Generator's only visible parameter is the
- *  clip length, so the generic "Content" title is noise there — the group is
- *  named after its single widget instead ("Duration"). */
+/** Row-4b group title: generators fold the model pin + format widgets into one
+ *  "Model & Format" section (Phase-9 layout); everyone else keeps "Content". */
 const editorParamGroupLabel = computed<string>(() =>
-  editorClassType.value === "VideoGenerator" ? translate("时长") : translate("内容"),
+  selectedSchema.value?.family === "generator" ? translate("模型与格式") : translate("内容"),
 );
 
-/** True when a widget's raw name would only repeat the group title above it. */
-function widgetLabelRedundant(name: string): boolean {
-  return editorClassType.value === "VideoGenerator" && name === "duration";
+/** Phase-9 layout: sections hidden visually while their implementation stays
+ *  (the canvas already shows the edges; craft skills read as direction presets).
+ *  Flip a flag to bring the block back unchanged — computeds/data paths intact. */
+const SHOW_REFERENCES_SECTION = false;
+const SHOW_SKILLS_SECTION = false;
+
+/** Phase-9 layout: collapsible sections. The default-open rule (decided with
+    the user) expands the FIRST unmet prerequisite: unnamed node → Identity,
+    model-less node → Model & Format (the content section for sources),
+    otherwise Visual Style. Toggling afterwards is free. */
+interface EditorSections {
+  identity: boolean;
+  format: boolean;
+  style: boolean;
+}
+const openSections = ref<EditorSections>({ identity: true, format: false, style: false });
+function toggleSection(section: keyof EditorSections): void {
+  openSections.value[section] = !openSections.value[section];
+}
+function defaultOpenSections(): EditorSections {
+  const formatRendered = editorParamWidgets.value.length > 0 || editorHasModel.value;
+  const styleRendered = editorStyleAxisViews.value.length > 0;
+  if ((editorDraft.value?.title.trim() ?? "") === "") return { identity: true, format: false, style: false };
+  if (!editorHasModel.value && formatRendered) return { identity: false, format: true, style: false };
+  if (styleRendered) return { identity: false, format: false, style: true };
+  if (formatRendered) return { identity: false, format: true, style: false };
+  return { identity: true, format: false, style: false };
+}
+
+/** One-line value summary shown on each folded section head. */
+const identitySummary = computed<string>(() => {
+  const title = editorDraft.value?.title.trim() ?? "";
+  return title !== "" ? title : translate("未命名");
+});
+const formatSummary = computed<string>(() => {
+  const parts: string[] = [];
+  if (editorHasModel.value) parts.push(editorModelLabel.value);
+  for (const { widget } of editorParamWidgets.value) {
+    const value = asString(widget.value);
+    if (widget.name === "duration") parts.push(`${value} s`);
+    else if (widget.name === "ratio" || widget.name === "resolution") parts.push(value);
+    else if (widget.name === "audio") parts.push(translate(value === "no" ? "无声" : "有声"));
+  }
+  return parts.join(" · ");
+});
+const styleSummary = computed<string>(() => {
+  const total = editorStyleAxisViews.value.length;
+  if (total === 0) return "";
+  const picked = Object.keys(editorStylePick.value).length;
+  return picked === 0 ? translate("（不使用预设）") : `${picked}/${total}`;
+});
+
+/** Human labels for the raw widget names shown as row labels. */
+const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
+  duration: "时长",
+  axis: "风格轴",
+  text: "文本",
+  ratio: "画幅比例",
+  resolution: "分辨率",
+  audio: "音频",
+};
+function widgetLabelOf(widget: NodeWidgetView): string {
+  return translate(WIDGET_LABEL_KEYS[widget.name] ?? widget.name);
 }
 
 /** Model selector: stash the pick context and route to /plugins Models pick-mode. */
@@ -946,6 +1009,141 @@ function clearModelPick(): void {
   const index = editorModelIndex.value;
   if (editorReadonly.value || index < 0) return;
   setDraftWidget(index, "");
+}
+
+// ── Phase-9 style lexicon picker: five per-axis single-selects backed by the
+//    node's `stylePick` JSON widget ({axis: optionId}). The dictionary lives in
+//    @dsh-movie/protocol (style-lexicon.ts) — the SAME module the executor
+//    expands at run time, so picker and injection can never drift. Superseded
+//    presets (Layer-0) and warn-only lexical collisions (Layer-1) surface from
+//    the executed record; both are per-run notes, never persisted on the node. ──
+
+/** The draft index of the `stylePick` widget, or -1 when the node has none. */
+const editorStylePickIndex = computed<number>(() =>
+  (editorDraft.value?.widgets ?? []).findIndex((widget) => widget.name === "stylePick"),
+);
+
+/** The parsed pick of the edited node ({} when unset/malformed — tolerant parse). */
+const editorStylePick = computed<StylePick>(() => {
+  const index = editorStylePickIndex.value;
+  if (index < 0) return {};
+  return parseStylePick(editorDraft.value?.widgets[index]?.value ?? "");
+});
+
+/** Per-axis picker rows: translated axis label + the axis's option list. */
+const editorStyleAxisViews = computed<Array<{ axis: StyleAxis; label: string; options: readonly { id: string; label: string; desc: string }[] }>>(() => {
+  if (editorStylePickIndex.value < 0) return [];
+  return STYLE_AXES.map((axis) => ({
+    axis,
+    label: translate(STYLE_AXIS_LABEL_KEYS[axis]),
+    options: STYLE_OPTIONS[axis].map((option) => ({
+      id: option.id,
+      label: translate(option.labelKey),
+      desc: translate(option.descKey),
+    })),
+  }));
+});
+
+/** Write one axis selection into the `stylePick` widget ("" clears the axis). */
+function setStyleAxis(axis: StyleAxis, id: string): void {
+  const index = editorStylePickIndex.value;
+  if (editorReadonly.value || index < 0) return;
+  const pick: StylePick = { ...editorStylePick.value };
+  if (id === "") delete pick[axis];
+  else pick[axis] = id;
+  // Deterministic axis order keeps the stored JSON stable across edits.
+  const ordered: StylePick = {};
+  for (const key of STYLE_AXES) {
+    const value = pick[key];
+    if (value !== undefined) ordered[key] = value;
+  }
+  setDraftWidget(index, Object.keys(ordered).length === 0 ? "" : JSON.stringify(ordered));
+}
+
+/** Translated label of one axis id ("" for the untagged/story choice). */
+function axisLabelOf(axis: string): string {
+  if (axis === "") return translate("（不标注 — 默认叙事文本）");
+  return isStyleAxis(axis) ? translate(STYLE_AXIS_LABEL_KEYS[axis]) : axis;
+}
+
+/** Translated option label for a COMBO widget value (axis widget, audio mode). */
+function widgetOptionLabel(widget: NodeWidgetView, option: string): string {
+  if (widget.name === "axis") return axisLabelOf(option);
+  if (widget.name === "audio") return translate(option === "no" ? "无声" : "与画面同步的音轨");
+  return option;
+}
+
+/** Sentinel option id that ends every Visual Style axis list (jump to Skills). */
+const STYLE_MORE_SENTINEL = "__more__";
+
+/** Axis pick handler: the trailing "more…" option routes to Plugins → Skills
+    instead of writing the widget; everything else behaves as before. */
+function onStyleAxisPick(axis: StyleAxis, id: string): void {
+  if (id === STYLE_MORE_SENTINEL) {
+    void router.push({ path: "/plugins", query: { category: "skills" } });
+    return;
+  }
+  setStyleAxis(axis, id);
+}
+
+/** Stand-in thumbnail tint per preset (real art + thumbnails land later). */
+function thumbHueOf(id: string): string {
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) hash = (hash * 31 + id.charCodeAt(i)) % 360;
+  return `linear-gradient(135deg, hsl(${hash} 45% 62%), hsl(${(hash + 40) % 360} 45% 48%))`;
+}
+
+/** Background of the selected preset's stand-in thumbnail ("" when unset). */
+function axisThumbOf(axis: StyleAxis): string {
+  const id = editorStylePick.value[axis];
+  return id === undefined || id === "" ? "" : thumbHueOf(id);
+}
+
+/** A `axis:optionId` warning entry as readable text (falls back to the raw pair). */
+function styleWarningLabel(entry: string): string {
+  const separator = entry.indexOf(":");
+  const axis = separator < 0 ? "" : entry.slice(0, separator);
+  const id = separator < 0 ? entry : entry.slice(separator + 1);
+  if (!isStyleAxis(axis)) return entry;
+  const option = styleOption(axis, id);
+  return option === undefined ? entry : `${translate(STYLE_AXIS_LABEL_KEYS[axis])} · ${translate(option.labelKey)}`;
+}
+
+/** Layer-0 report of the last run: preset option ids superseded by custom axis prose. */
+const styleSupersededViews = computed<string[]>(() => {
+  const id = editingNodeId.value;
+  if (id === null) return [];
+  const raw = execStatus.outputOf(id);
+  if (typeof raw !== "object" || raw === null) return [];
+  const value = (raw as Record<string, unknown>).styleSuperseded;
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((entry): string => (typeof entry === "string" ? entry : ""))
+    .filter((entry): boolean => entry !== "")
+    .map((entry): string => translate(styleOptionLabel(entry)));
+});
+
+/** Layer-1 warn-only report of the last run: antonym collisions with custom prose. */
+const styleWarningViews = computed<string[]>(() => {
+  const id = editingNodeId.value;
+  if (id === null) return [];
+  const raw = execStatus.outputOf(id);
+  if (typeof raw !== "object" || raw === null) return [];
+  const value = (raw as Record<string, unknown>).styleWarnings;
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((entry): string => (typeof entry === "string" ? entry : ""))
+    .filter((entry): boolean => entry !== "")
+    .map((entry): string => styleWarningLabel(entry));
+});
+
+/** Best-effort human label for a superseded option id (searched across axes). */
+function styleOptionLabel(id: string): string {
+  for (const axis of STYLE_AXES) {
+    const option = STYLE_OPTIONS[axis].find((entry) => entry.id === id);
+    if (option !== undefined) return option.labelKey;
+  }
+  return id;
 }
 
 /**
@@ -1948,81 +2146,65 @@ function goLogin() {
         <div v-if="editingNodeId !== null" class="editScrim" @contextmenu.prevent @wheel.prevent />
 
         <!-- Phase-6 D2/D11: the docked editor card (the converted inspector).
-             Rows: identity (read-only) → name → description → content/parameters
-             → produced output → footer (publish). Status is the D13 residue:
-             a header chip only when non-idle. -->
+             Phase-9 layout: the header carries the editable name + type chip →
+             configuration sections (Model & Format / Visual Style) → Preview →
+             footer (publish). Status is the D13 residue: a header chip only
+             when non-idle. -->
         <aside v-if="editingNodeId !== null" class="editor" :style="{ '--node-accent': editorSkin.accent }">
+          <!-- Phase-9 layout: identity first — the header SHOWS the name (read
+               only) beside the demoted class-type chip; editing lives in the
+               Identity section below. -->
           <div class="editorHead">
             <component :is="editorSkin.icon" class="editorIcon" :size="16" aria-hidden="true" />
-            <span class="editorType" :title="editorTypeLabel">{{ editorTypeLabel }}</span>
+            <div class="editorTitle" :title="editorNodeName">{{ editorNodeName }}</div>
+            <el-tag class="typeChip" size="small" disable-transitions :title="editorTypeLabel">{{ editorTypeLabel }}</el-tag>
             <el-tag v-if="editorStatusChip !== ''" :type="statusTagType(selectedStatus)" size="small" disable-transitions>
               {{ editorStatusChip }}
             </el-tag>
             <span v-if="editorDirty" class="dirtyDot" :title="translate('未保存更改')" />
             <el-button text size="small" aria-label="关闭编辑器" @click="closeEditor">{{ translate("关闭") }}</el-button>
           </div>
-
           <!-- D7: guests read canonical content but cannot publish. -->
           <p v-if="editorReadonly" class="readonlyBanner">
             {{ translate("只读：只有主持人可以编辑，请在聊天中提出修改建议") }}
           </p>
 
-          <!-- Phase-1 model selector (at TOP, decision a): laid out EXACTLY like the
-               Skills group — the gray text "选择" button sits to the RIGHT of the
-               "模型" title (same as Skills/Import), and the current choice renders
-               as a success chip identical to an imported-skill chip. Clicking the
-               button jumps to Plugins → Models pick-mode; empty = default model. -->
-          <div v-if="editorHasModel" class="fieldGroup">
-            <div class="outputLabel">
-              {{ translate("模型") }}
-              <el-button
-                class="openButton"
-                text
-                size="small"
-                :disabled="editorReadonly"
-                @click="startModelPick">
-                {{ translate("选择") }}
-              </el-button>
+          <!-- Phase-9 layout: Identity — the editable name + description live
+               in their own collapsible section. The description is editor-only
+               by design (the canvas never renders it), so on any modality it
+               doubles as private notes about the node. -->
+          <div class="fieldGroup section">
+            <div class="sectionHead" @click="toggleSection('identity')">
+              <span class="sectionCaret" :class="{ open: openSections.identity }" aria-hidden="true"></span>
+              <span class="sectionLabel">{{ translate("身份") }}</span>
+              <span class="sectionSummary">{{ identitySummary }}</span>
             </div>
-            <div class="skillChips">
-              <el-tag
-                class="skillChip"
-                size="small"
-                type="success"
-                effect="plain"
-                :closable="!editorReadonly && editorModelValue !== ''"
-                @close="clearModelPick">
-                {{ editorModelLabel }}
-              </el-tag>
+            <div v-show="openSections.identity" class="sectionBody">
+              <div class="fieldRow">
+                <label class="fieldLabel" for="editorNodeName">{{ translate("节点名称") }}</label>
+                <el-input
+                  id="editorNodeName"
+                  :model-value="editorDraft?.title ?? ''"
+                  :placeholder="editorTypeLabel"
+                  :disabled="editorReadonly"
+                  maxlength="80"
+                  @update:model-value="setDraftTitle" />
+              </div>
+              <p v-if="nameError" class="fieldHint">{{ translate("名称不能为空") }}</p>
+              <div class="fieldRow">
+                <label class="fieldLabel" for="editorNodeDesc">{{ translate("节点描述") }}</label>
+                <el-input
+                  id="editorNodeDesc"
+                  type="textarea"
+                  :rows="2"
+                  resize="none"
+                  :model-value="editorDraft?.description ?? ''"
+                  :disabled="editorReadonly"
+                  maxlength="280"
+                  show-word-limit
+                  @update:model-value="setDraftDescription" />
+              </div>
             </div>
-          </div>
-
-          <!-- Row 2: the node name (D11: it cannot be empty). -->
-          <div class="fieldRow">
-            <label class="fieldLabel" for="editorNodeName">{{ translate("节点名称") }}</label>
-            <el-input
-              id="editorNodeName"
-              :model-value="editorDraft?.title ?? ''"
-              :placeholder="editorTypeLabel"
-              :disabled="editorReadonly"
-              maxlength="80"
-              @update:model-value="setDraftTitle" />
-            <span v-if="nameError" class="fieldHint">{{ translate("名称不能为空") }}</span>
-          </div>
-
-          <!-- Row 3: the description (optional; it is the card's text stub). -->
-          <div class="fieldRow">
-            <label class="fieldLabel" for="editorNodeDesc">{{ translate("节点描述") }}</label>
-            <el-input
-              id="editorNodeDesc"
-              type="textarea"
-              :rows="2"
-              resize="none"
-              :model-value="editorDraft?.description ?? ''"
-              :disabled="editorReadonly"
-              maxlength="280"
-              show-word-limit
-              @update:model-value="setDraftDescription" />
           </div>
 
           <!-- Cache node (Utilities → Cache): the body is the persistent card list.
@@ -2093,17 +2275,21 @@ function goLogin() {
 
           <!-- Row 4b: every OTHER node's widgets (text source + generator/
                combiner parameters) are edited HERE — the card has no input DOM (D1).
-               A text source additionally offers the full-height focus editor (D2). -->
-          <div v-else-if="editorParamWidgets.length > 0" class="fieldGroup">
-            <div class="outputLabel">
-              {{ editorParamGroupLabel }}
+               A text source additionally offers the full-height focus editor (D2).
+               Phase-9 layout: for generators this IS the "Model & Format" section
+               (model pin chip + format widgets), collapsible like the rest. -->
+          <div v-else-if="editorParamWidgets.length > 0 || editorHasModel" class="fieldGroup section">
+            <div class="sectionHead" @click="toggleSection('format')">
+              <span class="sectionCaret" :class="{ open: openSections.format }" aria-hidden="true"></span>
+              <span class="sectionLabel">{{ editorParamGroupLabel }}</span>
+              <span class="sectionSummary">{{ formatSummary }}</span>
               <el-button
                 v-if="editorIsSource"
                 class="openButton"
                 text
                 size="small"
                 :disabled="editorReadonly"
-                @click="openTextFocus">
+                @click.stop="openTextFocus">
                 {{ translate("展开编辑") }}
               </el-button>
               <el-button
@@ -2111,9 +2297,36 @@ function goLogin() {
                 text
                 size="small"
                 :disabled="editorReadonly"
-                @click="pickTextFile">
+                @click.stop="pickTextFile">
                 Upload
               </el-button>
+            </div>
+            <div v-show="openSections.format" class="sectionBody">
+            <!-- The Model row (Phase-9 layout): the label carries the Select
+                 action at its right; the pinned weight shows as the chip below. -->
+            <div v-if="editorHasModel" class="fieldRow">
+              <label class="fieldLabel modelLabel">
+                {{ translate("模型") }}
+                <el-button
+                  class="openButton"
+                  text
+                  size="small"
+                  :disabled="editorReadonly"
+                  @click="startModelPick">
+                  {{ translate("选择") }}
+                </el-button>
+              </label>
+              <div class="skillChips">
+                <el-tag
+                  class="skillChip"
+                  size="small"
+                  type="success"
+                  effect="plain"
+                  :closable="!editorReadonly && editorModelValue !== ''"
+                  @close="clearModelPick">
+                  {{ editorModelLabel }}
+                </el-tag>
+              </div>
             </div>
             <input
               ref="textFileInput"
@@ -2122,7 +2335,7 @@ function goLogin() {
               accept=".md,.markdown,.txt,text/plain,text/markdown"
               @change="onTextFile" />
             <div v-for="{ widget, index } in editorParamWidgets" :key="widget.name" class="fieldRow">
-              <label v-if="!widgetLabelRedundant(widget.name)" class="fieldLabel">{{ widget.name }}</label>
+              <label class="fieldLabel">{{ widgetLabelOf(widget) }}</label>
               <el-input
                 v-if="widget.type === 'STRING' && widget.multiline === true"
                 class="nowheel"
@@ -2142,7 +2355,7 @@ function goLogin() {
                 :model-value="asString(widget.value)"
                 :disabled="editorReadonly"
                 @update:model-value="(value) => setDraftWidget(index, value)">
-                <el-option v-for="option in widget.options ?? []" :key="option" :label="option" :value="option" />
+                <el-option v-for="option in widget.options ?? []" :key="option" :label="widgetOptionLabel(widget, option)" :value="option" />
               </el-select>
               <el-input-number
                 v-else-if="widget.type === 'INT' || widget.type === 'FLOAT'"
@@ -2162,13 +2375,75 @@ function goLogin() {
                 @update:model-value="(value) => setDraftWidget(index, value)" />
               <span v-else class="fieldRaw">{{ asString(widget.value) }}</span>
             </div>
+            </div>
+          </div>
+
+          <!-- Phase-9 "Visual Style" section: one single-select per direction axis
+               (风格/配色/构图/节奏/相机). The choice is stored as the node's
+               `stylePick` JSON widget and expanded into the model prompt at run
+               time (AFTER the user's prose). Empty = no preset on that axis. -->
+          <div v-if="editorStyleAxisViews.length > 0" class="fieldGroup section">
+            <div class="sectionHead" @click="toggleSection('style')">
+              <span class="sectionCaret" :class="{ open: openSections.style }" aria-hidden="true"></span>
+              <span class="sectionLabel">{{ translate("视觉风格") }}</span>
+              <span class="sectionSummary">{{ styleSummary }}</span>
+            </div>
+            <div v-show="openSections.style" class="sectionBody">
+            <div v-for="row in editorStyleAxisViews" :key="row.axis" class="fieldRow">
+              <label class="fieldLabel">{{ row.label }}</label>
+              <div class="styleSelectWrap">
+              <el-select
+                class="nowheel"
+                popper-class="stylePickPopper"
+                :model-value="editorStylePick[row.axis] ?? ''"
+                :disabled="editorReadonly"
+                clearable
+                :placeholder="translate('（不使用预设）')"
+                @update:model-value="(value) => onStyleAxisPick(row.axis, asString(value ?? ''))">
+                <el-option value="" :label="translate('（不使用预设）')" />
+                <el-option
+                  v-for="option in row.options"
+                  :key="option.id"
+                  :value="option.id"
+                  :label="option.label">
+                  <!-- Phase-9 layout: the description prose is gone; a fake
+                       square thumbnail stands in until real preset art lands. -->
+                  <span class="styleOptionRow">
+                    <span>{{ option.label }}</span>
+                    <span class="styleOptionThumb" :style="{ background: thumbHueOf(option.id) }" aria-hidden="true"></span>
+                  </span>
+                </el-option>
+                <!-- Every axis list ends with a jump to Plugins → Skills. -->
+                <el-option value="__more__" :label="translate('更多预设…')">
+                  <span class="styleOptionRow styleOptionMore">{{ translate("更多预设…") }}</span>
+                </el-option>
+              </el-select>
+              <span
+                v-if="axisThumbOf(row.axis) !== ''"
+                class="styleValueThumb"
+                :style="{ background: axisThumbOf(row.axis) }"
+                aria-hidden="true"></span>
+              </div>
+            </div>
+            <!-- Last-run arbitration notes: Layer-0 superseded presets (custom
+                 axis prose won) + Layer-1 warn-only lexical collisions. -->
+            <p v-if="styleSupersededViews.length > 0" class="fieldHint styleNote">
+              {{ translate("本次运行中，自定义文本已覆盖预设：") }}{{ styleSupersededViews.join("、") }}
+            </p>
+            <p v-if="styleWarningViews.length > 0" class="fieldHint styleNote">
+              {{ translate("预设可能与自定义描述冲突（仅提示）：") }}{{ styleWarningViews.join("、") }}
+            </p>
+            </div>
           </div>
 
           <!-- EXP(textinput-toonflow): reference chips for nodes with input slots.
                One chip per incoming edge, stacked top-to-bottom in link-creation
                order and labeled with the SOURCE NODE's name; removal happens on
-               the canvas by deleting the edge (don't duplicate the control). -->
-          <div v-if="editorRefChips !== null && !editorIsCache" class="fieldGroup">
+               the canvas by deleting the edge (don't duplicate the control).
+               Phase-9 layout: hidden visually (the canvas already shows the edges)
+               but the implementation stays — flip SHOW_REFERENCES_SECTION to bring
+               the block back unchanged. -->
+          <div v-if="SHOW_REFERENCES_SECTION && editorRefChips !== null && !editorIsCache" class="fieldGroup">
             <div class="outputLabel">References</div>
             <div v-if="editorRefChips.length > 0" class="refList">
               <el-tag
@@ -2189,7 +2464,9 @@ function goLogin() {
                (Task 6), while “Import” stashes the pick context and routes to the
                Plugins page; downloaded skills appear as removable chips (the pasted
                body snapshot lives in the text widget). -->
-          <div v-if="editorCanImport" class="fieldGroup">
+          <!-- Phase-9 layout: hidden visually (craft direction reads as presets
+               now); implementation kept — flip SHOW_SKILLS_SECTION to restore. -->
+          <div v-if="SHOW_SKILLS_SECTION && editorCanImport" class="fieldGroup">
             <div class="outputLabel">
               {{ translate("技能") }}
               <el-button
@@ -2217,10 +2494,11 @@ function goLogin() {
             <p v-else class="contentHint">{{ translate("尚未导入技能") }}</p>
           </div>
 
-          <!-- Row 5: the produced output — read-only; re-run to change it. -->
+          <!-- Row 5: the produced output — read-only; re-run to change it.
+               Phase-9 layout: this block is the Preview. -->
           <div v-if="!editorIsCache" class="outputBlock">
             <div class="outputLabel">
-              {{ translate("最近产物输出") }}
+              {{ translate("预览") }}
               <el-button
                 v-if="selectedOutput?.artifact"
                 class="openButton"
@@ -3279,6 +3557,77 @@ function goLogin() {
   font-size: 14px;
 }
 
+/* Phase-9 layout: the header SHOWS the name read-only (editing lives in the
+   Identity section); long names ellipsize. */
+.editorTitle {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.typeChip {
+  flex: 0 0 auto;
+}
+
+/* Phase-9 layout: collapsible sections — a clickable head row (caret + label
+   + one-line value summary) over a v-show body. */
+.sectionHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -4px -4px 0;
+  padding: 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sectionHead:hover {
+  background: var(--el-fill-color-light);
+}
+
+.sectionCaret {
+  flex: 0 0 auto;
+  width: 0;
+  height: 0;
+  border-left: 5px solid var(--el-text-color-secondary);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform 0.15s ease;
+}
+
+.sectionCaret.open {
+  transform: rotate(90deg);
+}
+
+.sectionLabel {
+  flex: 0 0 auto;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.sectionSummary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.sectionBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+}
+
 .dirtyDot {
   flex: 0 0 auto;
   width: 8px;
@@ -3311,6 +3660,63 @@ function goLogin() {
 .fieldHint {
   font-size: 12px;
   color: var(--el-color-danger);
+}
+
+// Phase-9 style lexicon: arbitration notes are informational, not errors.
+.styleNote {
+  color: var(--el-color-warning);
+}
+
+// Phase-9 layout: the Model row's label carries the Select button at its right.
+.modelLabel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+// Phase-9 layout: style option row = label left, fake square thumbnail right
+// (placeholder tint until real preset art lands); "more…" ends every list.
+.styleOptionRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.styleOptionThumb {
+  margin-left: auto;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid var(--el-border-color);
+}
+
+.styleOptionMore {
+  color: var(--el-color-primary);
+}
+
+// Phase-9 layout: the closed axis select shows the chosen preset's thumbnail
+// inside the box, immediately LEFT of the suffix icon (caret / clear); the
+// label text pads against it instead of the whole wrapper shifting.
+.styleSelectWrap {
+  position: relative;
+}
+
+.styleSelectWrap :deep(.el-select__selection) {
+  padding-right: 30px;
+}
+
+.styleValueThumb {
+  position: absolute;
+  right: 32px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid var(--el-border-color);
+  pointer-events: none;
 }
 
 .fieldGroup {
@@ -3543,8 +3949,9 @@ function goLogin() {
 }
 
 .outputLabel {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
 }
 
 .outputPre {
@@ -3721,5 +4128,20 @@ function goLogin() {
     &:hover:not(:disabled) { background: var(--el-fill-color); }
     &:disabled { opacity: 0.45; cursor: not-allowed; }
   }
+}
+</style>
+
+<style lang="scss">
+/* The style picker's popper teleports to <body>, so its scrollbar rules live
+   outside the scoped block: bounded list height + an always-visible thin bar. */
+.stylePickPopper .el-select-dropdown__wrap {
+  max-height: 224px;
+  scrollbar-width: thin;
+}
+
+.stylePickPopper .el-scrollbar__bar.is-vertical {
+  display: block;
+  opacity: 1;
+  width: 6px;
 }
 </style>

@@ -214,6 +214,11 @@ export interface CoreResult {
   filename?: string | undefined
   /** P8-M3: MIME type of the produced bytes. */
   mime?: string | undefined
+  /** Phase-9: preset option ids superseded this run by custom axis prose
+   * (Layer-0 arbitration, non-destructive — reported, never persisted). */
+  styleSuperseded?: readonly string[] | undefined
+  /** Phase-9: warn-only lexical collisions as `axis:optionId` (Layer-1). */
+  styleWarnings?: readonly string[] | undefined
 }
 
 /**

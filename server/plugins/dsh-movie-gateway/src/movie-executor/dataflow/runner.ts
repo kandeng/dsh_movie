@@ -192,6 +192,11 @@ export async function runDataflowPrompt(
         outputs: result.outputs ?? [],
         ...(result.modality === undefined ? {} : { modality: result.modality }),
         ...(result.contentRef === undefined ? {} : { contentRef: result.contentRef }),
+        // Phase-9 style lexicon: the run's Layer-0 supersedence + Layer-1
+        // warnings ride the executed record so the Studio editor can strike
+        // superseded preset chips through and show warn-only collisions.
+        ...(result.styleSuperseded === undefined ? {} : { styleSuperseded: result.styleSuperseded }),
+        ...(result.styleWarnings === undefined ? {} : { styleWarnings: result.styleWarnings }),
       }
       deps.broadcast([{ type: 'executed', data: { prompt_id: promptId, node: nodeId, output, token: token.tokenId } }] as ExecMessage[])
       job.append(`[${classTypeOf(nodeId)}] ${String(output['artifact'])}\n`, { channel: 'log' })

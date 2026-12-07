@@ -138,9 +138,9 @@ check(
     && Object.keys(info['ImageGenerator']!.input.required).sort().join(',') === 'frameRole,mode,model,variant',
 )
 check(
-  'object_info: VideoGenerator advertises the unified REF slot and requires mode, duration and the appended model widget',
+  'object_info: VideoGenerator advertises the unified REF slot and requires mode, duration, the appended model, stylePick and the Phase-9 format trio widgets',
   Object.keys(info['VideoGenerator']!.input.optional).sort().join(',') === 'in'
-    && Object.keys(info['VideoGenerator']!.input.required).sort().join(',') === 'duration,mode,model',
+    && Object.keys(info['VideoGenerator']!.input.required).sort().join(',') === 'audio,duration,mode,model,ratio,resolution,stylePick',
 )
 check(
   'object_info advertises the variant COMBO with its options and qwen default',

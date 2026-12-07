@@ -170,6 +170,14 @@ export interface NodeHandlerContext {
    */
   linkSourceType?: ((sourceId: string, slotIndex: number) => string | undefined) | undefined
   /**
+   * Phase-9 style lexicon: one raw widget value of a link's SOURCE node (e.g.
+   * the Text Input's `axis` tag), or `undefined` when the source or widget is
+   * absent. The unified `REF` adapter reads the source's `axis` through this
+   * seam so custom prose keeps its direction-axis provenance into the
+   * consuming generator's Layer-0 supersedence rule.
+   */
+  linkSourceWidget?: ((sourceId: string, widget: string) => string | undefined) | undefined
+  /**
    * df18: the bundle/role-tagged pieces a link's source produced, when the
    * runtime tracks per-piece metadata (batch: the storyboard loop's tagged
    * output pieces; dataflow: the delivery token's pieces). `undefined` when
@@ -262,6 +270,18 @@ export interface NodeHandlerOutput {
   filename?: string | undefined
   /** Phase 8 P8-M3: MIME type of the produced bytes. */
   mime?: string | undefined
+  /**
+   * Phase-9 style lexicon: option ids whose axis was superseded by custom
+   * axis-bound prose this run (Layer-0, non-destructive). Propagated into the
+   * `executed` frame so the Studio editor strikes the preset chip through.
+   */
+  styleSuperseded?: readonly string[] | undefined
+  /**
+   * Phase-9 style lexicon: `axis:optionId` pairs whose antonyms collided with
+   * custom prose this run (Layer-1, warn-only). Propagated into the `executed`
+   * frame so the Studio editor shows a non-blocking warning.
+   */
+  styleWarnings?: readonly string[] | undefined
 }
 
 /** Executes one node class (D4: one adapter per family/modality). */

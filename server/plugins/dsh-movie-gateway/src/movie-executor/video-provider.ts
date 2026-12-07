@@ -7,14 +7,15 @@
  *
  *   POST {baseUrl}/services/aigc/video-generation/video-synthesis
  *        header `X-DashScope-Async: enable`, `Authorization: Bearer <key>`
- *        body   `{ model, input: { prompt, img_url? }, parameters: { audio } }`
+ *        body   `{ model, input: { prompt, img_url? }, parameters }`
  *        →      `{ output: { task_id } }`
  *   GET  {baseUrl}/tasks/{task_id}
  *        →      `{ output: { task_status, video_url?, message? } }`
  *
  * Native audio (D15 / "Video Native Audio Strategy"): `audio: true` asks the
  * model to render synchronized diegetic sound into the mp4 by default; it stays
- * editable per-deployment via env without a code change.
+ * editable per-deployment via env without a code change, and per-node via the
+ * Studio "Model & Format" audio widget (the widget wins when present).
  *
  * Persistence (fail-closed): the DashScope `video_url` is a TEMPORARY OSS link,
  * so once the task succeeds the provider downloads the mp4 server-side (with
@@ -111,6 +112,11 @@ function promptOf(inputs: Record<string, unknown>): string {
   if (resolved !== undefined) parts.push(resolved)
   const prompt = text(inputs['prompt'])
   if (prompt !== undefined) parts.push(prompt)
+  // Phase-9 style lexicon: preset fragments always ride AFTER the user's own
+  // prose (fixed axis order was applied at expansion time in the adapter), so
+  // custom wording keeps precedence while presets add the missing detail.
+  const lexicon = text(inputs['styleLexicon'])
+  if (lexicon !== undefined) parts.push(lexicon)
   const joined = parts.join('\n\n').trim()
   return joined === '' ? 'a short cinematic clip' : joined
 }
@@ -160,6 +166,18 @@ interface TaskEnvelope {
 }
 
 /**
+ * wan models whose video-synthesis seam accepts `parameters.resolution` +
+ * `parameters.ratio` + `parameters.duration` (wan3.x / wan2.7+). wan2.6 and
+ * older take a per-model `size` enum we cannot enumerate safely, so they keep
+ * the model-decided defaults (exactly the pre-Phase-9 behavior).
+ */
+const MODERN_WAN = /^wan(?:3|2\.7)/
+/** The ratio enum the modern seam and the Studio picker share. */
+const WAN_RATIOS = new Set(['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
+/** The resolution tiers the Studio picker offers (upper-cased on the wire). */
+const WAN_RESOLUTIONS = new Set(['480P', '720P'])
+
+/**
  * Create the Bailian "Happyhorse" video provider.
  * @param config - the resolved video-model config (from {@link videoConfigFromEnv}).
  * @param logger - diagnostics sink.
@@ -185,10 +203,27 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
       if (model === '') {
         throw new Error('video generation failed: no video model — the node carries no model pin and DSH_VIDEO_MODEL is unset')
       }
+      // Phase-9 format trio (Studio "Model & Format"): the per-node audio
+      // widget overrides the deployment default; ratio/resolution/duration
+      // ride only on the modern wan seam that accepts them.
+      const audioWidget = text(inputs['audio'])
+      const parameters: Record<string, unknown> = {
+        audio: audioWidget === undefined ? config.audio : audioWidget !== 'no',
+      }
+      if (MODERN_WAN.test(model)) {
+        const ratio = text(inputs['ratio'])
+        if (ratio !== undefined && WAN_RATIOS.has(ratio)) parameters.ratio = ratio
+        const resolution = text(inputs['resolution'])
+        if (resolution !== undefined && WAN_RESOLUTIONS.has(resolution.toUpperCase())) {
+          parameters.resolution = resolution.toUpperCase()
+        }
+        const duration = Number(inputs['duration'])
+        if (Number.isFinite(duration)) parameters.duration = Math.min(30, Math.max(2, Math.round(duration)))
+      }
       const body = {
         model,
         input: { prompt, ...(imgUrl === undefined ? {} : { img_url: imgUrl }) },
-        parameters: { audio: config.audio },
+        parameters,
       }
       const createUrl = `${config.baseUrl}/services/aigc/video-generation/video-synthesis`
       let taskId: string
