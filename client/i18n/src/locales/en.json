@@ -3727,5 +3727,9 @@
   "有声": "Sound on",
   "无声": "No sound",
   "更多预设…": "More presets…",
-  "与画面同步的音轨": "Soundtrack synced to the picture"
+  "与画面同步的音轨": "Soundtrack synced to the picture",
+  "故事板角色": "Storyboard role",
+  "单张图": "Single image",
+  "末帧": "Last frame",
+  "保存失败，请稍后重试": "Save failed; please retry later"
 }

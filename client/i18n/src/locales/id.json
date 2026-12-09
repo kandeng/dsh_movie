@@ -1291,7 +1291,7 @@
   "首选本地端口": "Port lokal pilihan",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Port pilihan {0} sedang digunakan; beralih ke {1}.",
   "首页": "Halaman beranda",
-  "首帧": "bingkai pertama",
+  "首帧": "Frame pertama",
   "首帧和尾帧各只能选择一张图片": "Hanya satu gambar yang dapat dipilih untuk setiap frame pertama dan frame terakhir.",
   "首帧可选": "Bingkai pertama opsional",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Izinkan pembacaan file penyedia lokal untuk men-debug API pembuatan dan hasil media.",
@@ -3597,5 +3597,9 @@
   "无声": "Tanpa suara",
   "更多预设…": "Preset lainnya…",
   "与画面同步的音轨": "Soundtrack tersinkron dengan gambar",
-  "时长": "Durasi"
+  "时长": "Durasi",
+  "故事板角色": "Peran storyboard",
+  "单张图": "Gambar tunggal",
+  "末帧": "Frame terakhir",
+  "保存失败，请稍后重试": "Gagal menyimpan; coba lagi nanti"
 }

@@ -57,6 +57,14 @@ export interface WorkspaceGraphHandle {
   applyGraph(graph: WorkflowGraph): Promise<void>;
   /** Host-only debounced draft autosave (no-op for viewers / while suppressed). */
   autosave(graph: WorkflowGraph): void;
+  /**
+   * Host-only IMMEDIATE draft put (no debounce, cancels a pending one): for
+   * pre-navigation flushes, where the debounced autosave would otherwise be
+   * cancelled by the component unmount and the return hydrate would reload
+   * the stale server draft (losing in-flight edits). Resolves `false` when
+   * the put failed, so callers can abort the navigation and keep the edits.
+   */
+  autosaveNow(graph: WorkflowGraph): Promise<boolean>;
   /** Host-only server-side undo; applies the resulting draft to the canvas. */
   undo(): Promise<void>;
   /** Host-only server-side redo; applies the resulting draft to the canvas. */
@@ -144,15 +152,17 @@ export function useWorkspaceGraph(
     redoDepth.value = state.redoDepth;
   }
 
-  async function putDraft(graph: WorkflowGraph): Promise<void> {
+  async function putDraft(graph: WorkflowGraph): Promise<boolean> {
     const id = roomId.value;
-    if (id === "" || !role.isHost.value) return;
+    if (id === "" || !role.isHost.value) return true;
     try {
       const res = await rpc.call("workspace/draft.put", { roomId: id, graph });
       applyDraftState(res);
       lastError.value = null;
+      return true;
     } catch (caught) {
       lastError.value = describeError(caught);
+      return false;
     }
   }
 
@@ -160,6 +170,13 @@ export function useWorkspaceGraph(
     if (suppress || !role.isHost.value) return;
     if (autosaveTimer !== null) clearTimeout(autosaveTimer);
     autosaveTimer = setTimeout(() => { autosaveTimer = null; void putDraft(graph); }, AUTOSAVE_DEBOUNCE_MS);
+  }
+
+  /** Immediate flush variant of {@link autosave} (see interface note). */
+  async function autosaveNow(graph: WorkflowGraph): Promise<boolean> {
+    if (suppress || !role.isHost.value) return true;
+    if (autosaveTimer !== null) { clearTimeout(autosaveTimer); autosaveTimer = null; }
+    return putDraft(graph);
   }
 
   /** Re-read the draft depths from the server (after commit/revert clear it). */
@@ -355,6 +372,7 @@ export function useWorkspaceGraph(
     endSuppress,
     applyGraph,
     autosave,
+    autosaveNow,
     undo,
     redo,
     commit,

@@ -765,7 +765,7 @@ function importTargetFor(classType: string): SkillTarget {
 }
 
 /** Import button: stash the pick context (intent-prefilled) and route to /plugins. */
-function startImport(): void {
+async function startImport(): Promise<void> {
   const id = editingNodeId.value;
   const draft = editorDraft.value;
   if (editorReadonly.value || id === null || draft === null) return;
@@ -775,7 +775,7 @@ function startImport(): void {
     return;
   }
   // Persist in-flight edits so the return re-opens from the saved canonical data.
-  if (editorDirty.value) saveEditor();
+  if (!(await persistBeforeLeave())) return;
   const widgetName = editorImportWidget.value;
   const seed = widgetName === ""
     ? ""
@@ -966,6 +966,9 @@ const formatSummary = computed<string>(() => {
     if (widget.name === "duration") parts.push(`${value} s`);
     else if (widget.name === "ratio" || widget.name === "resolution") parts.push(value);
     else if (widget.name === "audio") parts.push(translate(value === "no" ? "无声" : "有声"));
+    else if (widget.name === "frameRole" && value !== "") {
+      parts.push(translate(value === "FIRST" ? "首帧" : "末帧"));
+    }
   }
   return parts.join(" · ");
 });
@@ -984,13 +987,35 @@ const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
   ratio: "画幅比例",
   resolution: "分辨率",
   audio: "音频",
+  frameRole: "故事板角色",
 };
 function widgetLabelOf(widget: NodeWidgetView): string {
   return translate(WIDGET_LABEL_KEYS[widget.name] ?? widget.name);
 }
 
+/**
+ * Flush in-flight editor edits into the server draft BEFORE a cross-route
+ * jump (model pick / skill import / Skills page). saveEditor() only reaches
+ * the local vue-flow store; the debounced graphChanged → autosave chain is
+ * cancelled by the unmount (onScopeDispose clears the timers), and the return
+ * hydrate would reload the stale server draft — losing name/description.
+ * Resolves `false` (after a warning) when the flush put failed, so callers
+ * abort the jump and the in-flight edits stay in the open editor.
+ */
+async function persistBeforeLeave(): Promise<boolean> {
+  if (editorDirty.value) saveEditor();
+  const graph = await bridge.exportGraph();
+  if (graph === null) return true;
+  const ok = await workspace.autosaveNow(graph);
+  if (!ok) {
+    ElMessage.warning(translate("保存失败，请稍后重试"));
+    return false;
+  }
+  return true;
+}
+
 /** Model selector: stash the pick context and route to /plugins Models pick-mode. */
-function startModelPick(): void {
+async function startModelPick(): Promise<void> {
   const id = editingNodeId.value;
   if (editorReadonly.value || id === null || !editorHasModel.value) return;
   const roomId = roomIdRef.value;
@@ -999,7 +1024,7 @@ function startModelPick(): void {
     return;
   }
   // Persist in-flight edits so the return re-opens from the saved canonical data.
-  if (editorDirty.value) saveEditor();
+  if (!(await persistBeforeLeave())) return;
   modelPickStore.begin({ roomId, nodeId: String(id), classType: editorClassType.value });
   void router.push({ path: "/plugins", query: { category: "models", mode: "pick" } });
 }
@@ -1066,10 +1091,14 @@ function axisLabelOf(axis: string): string {
   return isStyleAxis(axis) ? translate(STYLE_AXIS_LABEL_KEYS[axis]) : axis;
 }
 
-/** Translated option label for a COMBO widget value (axis widget, audio mode). */
+/** Translated option label for a COMBO widget value (axis, audio, frameRole). */
 function widgetOptionLabel(widget: NodeWidgetView, option: string): string {
   if (widget.name === "axis") return axisLabelOf(option);
   if (widget.name === "audio") return translate(option === "no" ? "无声" : "与画面同步的音轨");
+  if (widget.name === "frameRole") {
+    if (option === "") return translate("单张图");
+    return translate(option === "FIRST" ? "首帧" : "末帧");
+  }
   return option;
 }
 
@@ -1078,8 +1107,9 @@ const STYLE_MORE_SENTINEL = "__more__";
 
 /** Axis pick handler: the trailing "more…" option routes to Plugins → Skills
     instead of writing the widget; everything else behaves as before. */
-function onStyleAxisPick(axis: StyleAxis, id: string): void {
+async function onStyleAxisPick(axis: StyleAxis, id: string): Promise<void> {
   if (id === STYLE_MORE_SENTINEL) {
+    if (!(await persistBeforeLeave())) return;
     void router.push({ path: "/plugins", query: { category: "skills" } });
     return;
   }

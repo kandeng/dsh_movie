@@ -1290,7 +1290,7 @@
   "首选本地端口": "Cổng địa phương ưa thích",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Cổng ưu tiên {0} đang được sử dụng, đã chuyển sang {1}.",
   "首页": "Trang chủ",
-  "首帧": "Khung hình đầu tiên",
+  "首帧": "Khung đầu",
   "首帧和尾帧各只能选择一张图片": "Chỉ có thể chọn một ảnh cho mỗi khung hình đầu tiên và khung hình cuối cùng.",
   "首帧可选": "Khung đầu tiên là tùy chọn",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Cho phép đọc tệp nhà cung cấp trên máy để gỡ lỗi API tạo nội dung và kết quả đa phương tiện.",
@@ -3598,5 +3598,9 @@
   "无声": "Không âm thanh",
   "更多预设…": "Thêm preset…",
   "与画面同步的音轨": "Nhạc nền đồng bộ với hình ảnh",
-  "时长": "Thời lượng"
+  "时长": "Thời lượng",
+  "故事板角色": "Vai trò storyboard",
+  "单张图": "Một ảnh",
+  "末帧": "Khung cuối",
+  "保存失败，请稍后重试": "Lưu thất bại; vui lòng thử lại sau"
 }
