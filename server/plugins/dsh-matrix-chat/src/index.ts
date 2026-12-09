@@ -24,11 +24,11 @@ import { AgentInbox } from './agent-inbox.ts'
 import { createRoomPoster, type RoomPoster } from './room-post.ts'
 import { createSdkLogger } from './sdk-logger.ts'
 import type {
-  MatrixChat, MatrixChatStatus, MatrixRoomId, MatrixUserId, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
+  MatrixChat, MatrixChatStatus, MatrixMedia, MatrixRoomId, MatrixUserId, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
 } from './types.ts'
 
 export type {
-  MatrixChat, MatrixChatStatus, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
+  MatrixChat, MatrixChatStatus, MatrixMedia, PostFile, PostOptions, RoomMessage, RoomReply, VideoRefPost,
 } from './types.ts'
 
 /** Stable Loader identity. */
@@ -161,6 +161,39 @@ export function apply(ctx: Context, config: Config): void {
         return await poster.sendMedia(roomId, bytes, { filename, mimetype: mime }, options)
       } catch (error) {
         ctx.logger.warn('[matrix-chat] postMedia %s failed: %s', roomId, String(error))
+        return undefined
+      }
+    },
+    async downloadMedia(mxc: string): Promise<MatrixMedia | undefined> {
+      // Synapse 1.157 authenticated media — the legacy unauthenticated
+      // /_matrix/media route is disabled, so download via the client endpoint
+      // with the bot's Bearer token. Degrades to undefined on any failure so a
+      // generation leg falls back honestly instead of crashing the run.
+      if (typeof mxc !== 'string' || !mxc.startsWith('mxc://')) return undefined
+      const body = mxc.slice('mxc://'.length)
+      const slash = body.indexOf('/')
+      if (slash <= 0) return undefined
+      const serverName = body.slice(0, slash)
+      const mediaId = body.slice(slash + 1)
+      if (serverName === '' || mediaId === '') return undefined
+      const token = await botToken()
+      if (token === null) {
+        ctx.logger.warn('[matrix-chat] downloadMedia %s skipped: no bot token', mxc)
+        return undefined
+      }
+      const url = `${homeserverUrlOf(ctx)}/_matrix/client/v1/media/download/${encodeURIComponent(serverName)}/${encodeURIComponent(mediaId)}`
+      try {
+        const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30_000) })
+        if (!response.ok) {
+          ctx.logger.warn('[matrix-chat] downloadMedia %s -> HTTP %s', mxc, String(response.status))
+          return undefined
+        }
+        const mime = (response.headers.get('content-type') ?? '').split(';')[0]!.trim()
+        const bytes = new Uint8Array(await response.arrayBuffer())
+        if (bytes.byteLength === 0) return undefined
+        return { bytes, mime }
+      } catch (error) {
+        ctx.logger.warn('[matrix-chat] downloadMedia %s failed: %s', mxc, String(error))
         return undefined
       }
     },

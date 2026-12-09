@@ -33,6 +33,7 @@ import { LlmTextAgent } from './movie-executor/llm-text.ts'
 import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-provider.ts'
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
 import { createAudioRoutingProvider, createTtsProvider, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
+import { createBailianImageProvider, imageConfigFromEnv } from './movie-executor/bailian-image-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import { backendForModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
@@ -293,6 +294,14 @@ export function apply(ctx: Context, config: Config): void {
       })
     const videoConfig = videoConfigFromEnv(bailianEnv)
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
+    // Server-side `mxc://` media resolver (the reference-image seam). The Studio
+    // client submits a canvas upload / chat pick as a Matrix `mxc://` content URI
+    // (a browser `blob:` URL is unreachable from any generation leg), so the
+    // image legs download it here through the matrix-chat bot's authenticated
+    // media endpoint. Late-bound per call (matrix-chat may activate after us);
+    // absent -> mxc refs are rejected and the leg degrades honestly.
+    const mxcDownloader = (mxcUri: string): Promise<{ bytes: Uint8Array; mime: string } | undefined> =>
+      ctx.get('matrixChat')?.downloadMedia(mxcUri) ?? Promise.resolve(undefined)
     // Phase 8 (D2/D13): the local-first ComfyUI backend, config-gated on
     // DSH_COMFY_BASE_URL (loopback by default). Without it, image stays unbacked
     // and video keeps the Happyhorse-only behavior — a settings/env change, not
@@ -302,13 +311,19 @@ export function apply(ctx: Context, config: Config): void {
     const comfyTemplates = loadComfyTemplates()
     const comfyProvider = comfyConfig === undefined
       ? undefined
-      : createComfyProvider(comfyConfig, ctx.logger, comfyTemplates)
+      : createComfyProvider(comfyConfig, ctx.logger, comfyTemplates, mxcDownloader)
     // Bailian TTS backend for the Audio Generator: the Studio editor's pinned
     // model (e.g. `qwen-audio-3.0-tts-plus`) is authoritative — a `tts` pin
     // routes here, anything else keeps the ComfyUI Stable Audio SFX backend.
     const ttsConfig = ttsConfigFromEnv(bailianEnv)
     const ttsProvider = ttsConfig === undefined ? undefined : createTtsProvider(ttsConfig, ctx.logger)
     const audioProvider = createAudioRoutingProvider({ tts: ttsProvider, comfy: comfyProvider })
+    // Bailian image backend (DashScope multimodal generation): the mirror of
+    // the Happyhorse video leg — the Studio editor's pinned model (e.g.
+    // `qwen-image-3.0-pro`) is authoritative, so a `bailian-image` pin rides
+    // THIS leg while checkpoint-filename pins keep the ComfyUI image leg.
+    const bailianImageConfig = imageConfigFromEnv(bailianEnv)
+    const bailianImageProvider = bailianImageConfig === undefined ? undefined : createBailianImageProvider(bailianImageConfig, ctx.logger, mxcDownloader)
     // Supply-driven model-pin → backend-family resolver. The primary source of
     // truth is the client-published Supply inventory (the connected providers'
     // model cards); the fallback keeps a DashScope-style pin on Bailian and a
@@ -318,6 +333,7 @@ export function apply(ctx: Context, config: Config): void {
       templates: comfyTemplates,
       bailianVideo: videoProvider !== undefined,
       bailianTts: ttsProvider !== undefined,
+      bailianImage: bailianImageProvider !== undefined,
       comfyConfigured: comfyProvider !== undefined,
     }
     const resolveModel = (pin: string | undefined, modality: RoutableModality): BackendFamily | undefined =>
@@ -335,20 +351,25 @@ export function apply(ctx: Context, config: Config): void {
       ...(audioProvider === undefined ? {} : { audio: audioProvider }),
       ...(videoProvider === undefined ? {} : { bailianVideo: videoProvider }),
       ...(ttsProvider === undefined ? {} : { bailianTts: ttsProvider }),
+      ...(bailianImageProvider === undefined ? {} : { bailianImage: bailianImageProvider }),
       fallback: cannedMediaProvider,
       resolve: resolveModel,
     })
     // The D15 availability gate, now dynamic for the GPU modalities (P8-M5):
     // text needs a live LLM; image needs a configured ComfyUI whose last health
-    // probe passed (fail-closed before the first probe); video needs a ready
-    // ComfyUI OR a configured Happyhorse endpoint; audio needs a ready ComfyUI
-    // whose inventory covers the Stable Audio template OR a configured Bailian
-    // TTS key (the editor-pinned model then selects the speech backend).
+    // probe passed (fail-closed before the first probe) OR a configured Bailian
+    // image leg (the pin then selects it); video needs a ready ComfyUI OR a
+    // configured Happyhorse endpoint; audio needs a ready ComfyUI whose
+    // inventory covers the Stable Audio template OR a configured Bailian TTS
+    // key (the editor-pinned model then selects the speech backend).
     const availability: ModelAvailability = {
       for(modality) {
         if (modality === undefined) return 'available'
         if (modality === 'text') return llmText !== undefined ? 'available' : 'unavailable'
-        if (modality === 'image') return comfyProvider !== undefined && comfyProvider.readiness().image ? 'available' : 'unavailable'
+        if (modality === 'image') {
+          const comfyReady = comfyProvider !== undefined && comfyProvider.readiness().image
+          return comfyReady || bailianImageProvider !== undefined ? 'available' : 'unavailable'
+        }
         if (modality === 'video') {
           const comfyReady = comfyProvider !== undefined && comfyProvider.readiness().video
           return comfyReady || videoProvider !== undefined ? 'available' : 'unavailable'
@@ -359,6 +380,25 @@ export function apply(ctx: Context, config: Config): void {
         }
         return 'unavailable'
       },
+    }
+    // Fix A (self-healing probe): a generator modality whose ONLY backend is
+    // ComfyUI can wedge on a stale fail-closed readiness snapshot — the
+    // activation probe fails once, `graphNeedsComfyBackend` stays false for
+    // Bailian-tagged pins, and the cached NOT_READY never refreshes even
+    // though the backend is actually live. Which modalities have a Bailian
+    // leg decides where the cached ComfyUI snapshot is still load-bearing.
+    const BAILIAN_LEG_OF_MODALITY: Readonly<Record<RoutableModality, boolean>> = {
+      image: bailianImageProvider !== undefined,
+      video: videoProvider !== undefined,
+      audio: ttsProvider !== undefined,
+    }
+    function graphTouchesUnreadyComfyOnlyModality(graph: PromptGraph): boolean {
+      return Object.values(graph).some((node) => {
+        const modality = MODALITY_OF_GENERATOR[node.class_type]
+        if (modality === undefined || BAILIAN_LEG_OF_MODALITY[modality]) return false
+        const readiness = comfyProvider?.readiness()
+        return readiness !== undefined && readiness[modality] === false
+      })
     }
     // Optional `customer_service` room poster (D15 notice + D8 echo + the
     // workspace video gadget). Cordis can activate movie-gateway BEFORE
@@ -414,11 +454,16 @@ export function apply(ctx: Context, config: Config): void {
         // ACT: graph-aware — the gate only applies when the submitted graph
         // actually contains a ComfyUI-backed generator; a Bailian-only workflow
         // (TextInput/TextGenerator/…) runs with the GPU engine offline.
+        // Fix A (self-healing probe): also re-probe when the graph touches a
+        // modality whose cached readiness is false AND whose only backend is
+        // ComfyUI (no Bailian leg), so a stale activation-time NOT_READY
+        // snapshot heals at submit time instead of wedging every run.
         ...(comfyProvider === undefined ? {} : {
           beforeRun: async (graph: PromptGraph): Promise<void> => {
-            if (!graphNeedsComfyBackend(graph, resolveModel)) return
+            const needsComfy = graphNeedsComfyBackend(graph, resolveModel)
+            if (!needsComfy && !graphTouchesUnreadyComfyOnlyModality(graph)) return
             const readiness = await comfyProvider.probe(false)
-            if (!readiness.image && !readiness.video) {
+            if (needsComfy && !readiness.image && !readiness.video) {
               throw new Error('ComfyUI backend is not ready (health probe failed closed)')
             }
           },

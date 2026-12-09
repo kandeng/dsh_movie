@@ -59,6 +59,14 @@ export interface PostFile {
   mimetype: string
 }
 
+/** Media bytes downloaded server-side from an `mxc://` content URI. */
+export interface MatrixMedia {
+  /** The raw media bytes. */
+  bytes: Uint8Array
+  /** The MIME type reported by the homeserver (empty when unknown). */
+  mime: string
+}
+
 /**
  * Payload of the rich workspace-ref video event (the chatroom "gadget").
  * Playback rides the gateway Range route over `workspace`; Matrix carries only
@@ -119,6 +127,17 @@ export interface MatrixChat {
    * transport is absent or the post failed.
    */
   postMedia(roomId: MatrixRoomId, bytes: Uint8Array, filename: string, mime: string, options?: PostOptions): Promise<string | undefined>
+  /**
+   * Download `mxc://` media bytes server-side through the bot's authenticated
+   * media endpoint. Synapse 1.157 disables the legacy unauthenticated
+   * `/_matrix/media` route, so a reference the browser can only hand over as an
+   * `mxc://` content URI (a canvas image upload / chat pick) is resolved here
+   * with the bot's Bearer token. This is how the movie executor's generation
+   * legs fetch reference images the DashScope/ComfyUI hosts can never reach.
+   * @returns the bytes + mime, or `undefined` when the transport is absent, the
+   * URI is malformed, or the download failed (degrade, never throw).
+   */
+  downloadMedia(mxc: string): Promise<MatrixMedia | undefined>
   /**
    * Post the rich workspace-ref video event (chatroom "gadget"): one
    * `m.room.message` carrying `dsh.workspace`, an `info.thumbnail_url` poster

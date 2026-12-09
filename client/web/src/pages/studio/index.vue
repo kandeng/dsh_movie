@@ -2001,7 +2001,9 @@ async function applyUploadedFile(file: File): Promise<void> {
   try {
     const uploaded = await uploadMedia(file);
     if (uploaded.uri === "") throw new Error("unresolved media");
-    setDraftContent({ origin: "upload", uri: uploaded.uri, mime: uploaded.mime, name: uploaded.name });
+    // `uri` is the browser blob (local preview); `mxc` is the server-resolvable
+    // content URI submitted in its place so the generation legs can download it.
+    setDraftContent({ origin: "upload", uri: uploaded.uri, mime: uploaded.mime, name: uploaded.name, mxc: uploaded.mxc });
   } catch {
     ElMessage.error(translate("上传失败，请稍后重试"));
   } finally {
@@ -2049,7 +2051,7 @@ function onPickMessage(message: ChatMessage): void {
   if (editorModality.value === "text") {
     setDraftContent({ origin: "chat", text: message.body, name: message.body, msgId: message.id });
   } else {
-    setDraftContent({ origin: "chat", uri: message.url, mime: message.mimetype, name: message.body, msgId: message.id });
+    setDraftContent({ origin: "chat", uri: message.url, mime: message.mimetype, name: message.body, msgId: message.id, mxc: message.mxc });
   }
 }
 

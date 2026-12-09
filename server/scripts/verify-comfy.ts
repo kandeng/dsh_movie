@@ -35,6 +35,8 @@ import {
   type ComfyTemplate,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/comfy-templates.ts'
 import { cannedMediaProvider, createRoutingMediaProvider, type MediaGeneration } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
+import { backendForModel, setSupplyInventory } from '../plugins/dsh-movie-gateway/src/movie-executor/model-routing.ts'
+import { fetchRefBytes, isResolvableRef, refToDataUri } from '../plugins/dsh-movie-gateway/src/movie-executor/media-refs.ts'
 import { startPromptJob, type RunPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/runner.ts'
 import { PERMISSIVE_AVAILABILITY } from '../plugins/dsh-movie-gateway/src/movie-executor/model-catalog.ts'
 import { createRoomNotifier, type RoomPoster } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
@@ -280,6 +282,56 @@ async function main(): Promise<void> {
   check('routing: ImageGenerator → image route', (await routing.generate('ImageGenerator', {})).media === 'img')
   check('routing: VideoGenerator → video route', (await routing.generate('VideoGenerator', {})).media === 'vid')
   check('routing: legacy step → canned fallback', (await routing.generate('MovieTextToImage', {})).media === 'canned')
+
+  /* --- M2: Supply-driven pin routing (bailian-image leg + fix B fallback) --- */
+  setSupplyInventory([{ providerType: 'bailian', modelIds: ['qwen-image-3.0-pro'] }])
+  check('pin routing: a bailian-tagged image pin resolves to bailian-image when the leg is configured',
+    backendForModel('qwen-image-3.0-pro', 'image', { bailianImage: true, comfyConfigured: true }) === 'bailian-image')
+  check('pin routing: fix B — a bailian-tagged image pin falls back to comfy when ComfyUI is the only backend',
+    backendForModel('qwen-image-3.0-pro', 'image', { comfyConfigured: true }) === 'comfy')
+  check('pin routing: a bailian-tagged image pin with NO backend at all resolves to undefined',
+    backendForModel('qwen-image-3.0-pro', 'image', {}) === undefined)
+  setSupplyInventory([])
+  const bailianImageRouting = createRoutingMediaProvider({
+    image: tag('img'),
+    bailianImage: tag('bailian-img'),
+    fallback: cannedMediaProvider,
+    resolve: (pin) => (pin === 'qwen-image-3.0-pro' ? 'bailian-image' : 'comfy'),
+  })
+  check('pin routing: a bailian-image pin rides the Bailian leg, not ComfyUI',
+    (await bailianImageRouting.generate('ImageGenerator', { model: 'qwen-image-3.0-pro' })).media === 'bailian-img')
+  check('pin routing: any other pin keeps the ComfyUI image leg',
+    (await bailianImageRouting.generate('ImageGenerator', { model: 'sd_xl_base_1.0.safetensors' })).media === 'img')
+  const leglessRouting = createRoutingMediaProvider({
+    image: tag('img'),
+    fallback: cannedMediaProvider,
+    resolve: () => 'bailian-image',
+  })
+  const leglessFailure = await leglessRouting.generate('ImageGenerator', { model: 'qwen-image-3.0-pro' }).then((): undefined => undefined, (error: unknown): string => String(error))
+  check('pin routing: a bailian-image pin with NO configured leg fails loudly (never silently rides ComfyUI)',
+    typeof leglessFailure === 'string' && leglessFailure.includes('no Bailian image endpoint is configured'))
+
+  /* --- M2b: server-side reference resolution (the i2i ref seam) -------------
+   * The Studio client submits a canvas upload / chat pick as an `mxc://` content
+   * URI; a browser `blob:` URL is unreachable from every generation leg. These
+   * lock the resolver: blob rejected, mxc resolved via the injected Matrix
+   * downloader (bytes + data URI), and a failed download fails closed. */
+  check('refs: a blob: reference is NOT server-resolvable (the client submits mxc instead)',
+    !isResolvableRef('blob:http://127.0.0.1:5173/abc', true))
+  check('refs: an mxc:// reference is resolvable only when a Matrix downloader is present',
+    isResolvableRef('mxc://localhost/abc', true) && !isResolvableRef('mxc://localhost/abc', false))
+  check('refs: data: and http(s): references stay resolvable without a downloader',
+    isResolvableRef('data:image/png;base64,AA', false) && isResolvableRef('https://x/y.png', false))
+  const fakeMxc = async (uri: string): Promise<{ bytes: Uint8Array; mime: string } | undefined> =>
+    uri === 'mxc://localhost/good' ? { bytes: new Uint8Array([1, 2, 3]), mime: 'image/png' } : undefined
+  const mxcBytes = await fetchRefBytes('mxc://localhost/good', fakeMxc)
+  check('refs: an mxc:// reference downloads to bytes via the Matrix downloader',
+    mxcBytes.bytes.length === 3 && mxcBytes.mime === 'image/png')
+  check('refs: an mxc:// reference inlines to a base64 data URI for the Bailian seam',
+    (await refToDataUri('mxc://localhost/good', fakeMxc)) === 'data:image/png;base64,AQID')
+  const mxcFailure = await fetchRefBytes('mxc://localhost/bad', fakeMxc).then((): undefined => undefined, (error: unknown): string => String(error))
+  check('refs: a failed mxc:// download throws (fail-closed, never a silent empty ref)',
+    typeof mxcFailure === 'string' && mxcFailure.includes('download failed'))
 
   /* --- M5: fail-closed probe ---------------------------------------------- */
   const dead = createComfyProvider({ endpoints: ['http://127.0.0.1:1'], pollIntervalMs: 50, timeoutMs: 2000, inflightMax: 1 }, logger, templates)

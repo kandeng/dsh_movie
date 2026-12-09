@@ -24,6 +24,9 @@ export type ChatMessage = {
   msgtype: string; // m.text / m.image / m.video / ...
   body: string;
   url: string; // 媒体消息解析出的可播放 blob 地址；文本消息为空串
+  // ACT: 原始 mxc:// 内容地址（鉴权媒体）：url 是仅供本机预览的 blob，服务端生成腿无法拉取；
+  // 画布「从聊天选取」把图片接入生成节点时改用此 mxc，由网关经机器人令牌下载。文本/工作区视频为空串。
+  mxc: string;
   // ACT: 视频封面（info.thumbnail_url 鉴权媒体解析后）；无缩略图为空串，卡片端回退首帧。
   thumb: string;
   // ACT: 附件 MIME 与字节数（info.mimetype / info.size）：主面板文本预览按 MIME+文件名判别渲染形态。
@@ -270,6 +273,7 @@ function refreshTimeline() {
       msgtype,
       body: typeof content.body === "string" ? content.body : "",
       url: playUrl,
+      mxc,
       thumb: cachedMediaUrl(thumbMxc),
       mimetype: typeof info.mimetype === "string" ? info.mimetype : "",
       size: typeof info.size === "number" ? info.size : 0,

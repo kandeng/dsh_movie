@@ -24,6 +24,7 @@
 import { randomUUID } from 'node:crypto'
 import { WebSocket } from 'ws'
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
+import { fetchRefBytes, isResolvableRef, type MxcDownloader } from './media-refs.ts'
 import {
   describeMissingFiles,
   instantiate,
@@ -248,7 +249,7 @@ function text(value: unknown): string | undefined {
  * Kept separate from {@link text} on purpose: `text` JOINS an array with `\n`,
  * which would fuse several URLs into one unusable reference.
  */
-function imageRefs(value: unknown): string[] {
+export function imageRefs(value: unknown): string[] {
   if (Array.isArray(value)) {
     return value
       .map((entry): string => (typeof entry === 'string' ? entry.trim() : ''))
@@ -328,7 +329,7 @@ const IMAGE_RATIO_DIMS: Readonly<Record<string, Readonly<Record<string, readonly
 }
 
 /** Map the image node's ratio/resolution widgets onto latent pixels. */
-function imageDimsFromFormat(ratio: string | undefined, resolution: string | undefined): { width: number; height: number } | undefined {
+export function imageDimsFromFormat(ratio: string | undefined, resolution: string | undefined): { width: number; height: number } | undefined {
   if (ratio === undefined) return undefined
   const tier = IMAGE_RATIO_DIMS[resolution ?? '720p'] ?? IMAGE_RATIO_DIMS['720p']
   if (tier === undefined) return undefined
@@ -434,6 +435,7 @@ export function createComfyProvider(
   config: ComfyConfig,
   logger: ComfyProviderLogger,
   templates: ComfyTemplates,
+  mxc?: MxcDownloader,
 ): ComfyProvider {
   const authHeaders = (): Record<string, string> =>
     config.token === undefined ? {} : { 'Authorization': `Bearer ${config.token}` }
@@ -692,18 +694,11 @@ export function createComfyProvider(
     void fetch(`${endpoint}/interrupt`, { method: 'POST', headers: authHeaders() }).catch((): void => {})
   }
 
-  /** Fetch input-image bytes for img2img (data: URL or http(s) reference). */
+  /** Fetch input-image bytes for img2img (data: URL, http(s) reference, or an
+   *  `mxc://` content URI downloaded via the Matrix bot transport). */
   async function inputImageBytes(ref: string): Promise<Uint8Array> {
-    if (ref.startsWith('data:')) {
-      const comma = ref.indexOf(',')
-      const meta = ref.slice(5, comma)
-      const payload = ref.slice(comma + 1)
-      const raw = meta.includes(';base64') ? Buffer.from(payload, 'base64') : Buffer.from(decodeURIComponent(payload), 'utf8')
-      return new Uint8Array(raw)
-    }
-    const response = await fetch(ref, { signal: AbortSignal.timeout(30_000) })
-    if (!response.ok) throw new Error(`comfy img2img input fetch failed: HTTP ${response.status}`)
-    return new Uint8Array(await response.arrayBuffer())
+    const { bytes } = await fetchRefBytes(ref, mxc)
+    return bytes
   }
 
   /** Upload input bytes via hand-built multipart (no FormData dependency). */
@@ -899,7 +894,7 @@ export function createComfyProvider(
             continue
           }
           try {
-            if (imageRef !== undefined && (imageRef.startsWith('data:') || /^https?:/i.test(imageRef))) {
+            if (imageRef !== undefined && isResolvableRef(imageRef, mxc !== undefined)) {
               const bytes = await inputImageBytes(imageRef)
               const uploaded = await uploadImage(candidate, bytes)
               const imageNode = template.meta.imageNode

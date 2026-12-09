@@ -81,6 +81,15 @@ export interface ContentRef {
   text?: string;
   /** Source room message id (chat origin). */
   msgId?: string;
+  /**
+   * Matrix `mxc://` content URI (upload/chat origin). The `uri` above is a
+   * browser-only `blob:` object URL used for local preview; NO server-side
+   * generation leg can fetch it. On submit, {@link workflowToPrompt} replaces
+   * the node's media widget value with this `mxc` so the gateway can download
+   * the reference through the Matrix bot (authenticated media) and feed it to
+   * the Bailian/ComfyUI image legs.
+   */
+  mxc?: string;
 }
 
 /** The `data` payload carried by every Vue Flow movie node. */
@@ -618,7 +627,17 @@ export function workflowToPrompt(graph: WorkflowGraph): PromptGraph {
 
     // Widget values zipped positionally with the widget schema (a widget is never
     // a link target on the functional catalog, so the two input kinds stay distinct).
-    const values = Array.isArray(node.widgets_values) ? node.widgets_values : [];
+    const values = Array.isArray(node.widgets_values) ? [...node.widgets_values] : [];
+    // A content-source node keeps a browser-only `blob:` object URL in its media
+    // widget (for local preview) and the server-resolvable `mxc://` content URI
+    // in properties.contentRef. Submit the mxc in place of the blob: no
+    // server-side generation leg can fetch a `blob:` URL, but the gateway can
+    // download an `mxc://` through the Matrix bot (authenticated media) and feed
+    // it to the Bailian/ComfyUI reference-image legs.
+    const refMxc = (node.properties?.contentRef as ContentRef | undefined)?.mxc;
+    if (typeof refMxc === "string" && refMxc.startsWith("mxc://") && values.length > 0) {
+      values[0] = refMxc;
+    }
     (schema?.widgets ?? []).forEach((widget, index) => {
       const fallback = widget.default ?? (widget.type === "COMBO" ? widget.options?.[0] ?? "" : "");
       inputs[widget.name] = values[index] ?? fallback;

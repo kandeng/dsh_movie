@@ -26,7 +26,7 @@
 import { templateByModelFile, type ComfyTemplates } from './comfy-templates.ts'
 
 /** The backend families a generator's model pin can resolve to. */
-export type BackendFamily = 'comfy' | 'bailian-video' | 'bailian-tts'
+export type BackendFamily = 'comfy' | 'bailian-video' | 'bailian-tts' | 'bailian-image'
 
 /** Platform tags stored per model id (a `bailian` tag is modality-narrowed later). */
 type PlatformTag = 'comfy' | 'bailian'
@@ -79,6 +79,8 @@ export interface ResolveOptions {
   bailianVideo?: boolean | undefined
   /** A Bailian TTS backend is configured. */
   bailianTts?: boolean | undefined
+  /** A Bailian image backend (DashScope multimodal generation) is configured. */
+  bailianImage?: boolean | undefined
   /** A ComfyUI backend is configured. */
   comfyConfigured?: boolean | undefined
 }
@@ -90,9 +92,10 @@ function templateModality(modality: RoutableModality): 'image' | 'video' | 'audi
 
 /** The Bailian family a modality maps to, when a Bailian backend serves it. */
 function bailianFamily(modality: RoutableModality, opts: ResolveOptions): BackendFamily | undefined {
+  if (modality === 'image') return opts.bailianImage === true ? 'bailian-image' : undefined
   if (modality === 'video') return opts.bailianVideo === true ? 'bailian-video' : undefined
   if (modality === 'audio') return opts.bailianTts === true ? 'bailian-tts' : undefined
-  return undefined // no Bailian image backend today
+  return undefined
 }
 
 /**
@@ -122,9 +125,13 @@ export function backendForModel(
     if (tags.has('bailian')) {
       const family = bailianFamily(modality, opts)
       if (family !== undefined) return family
-      // A Bailian-served modality with no Bailian backend configured: do not
-      // silently drag it onto ComfyUI; report unresolvable.
-      return undefined
+      // A Bailian-served modality with NO Bailian backend configured: ComfyUI
+      // is then the only configured backend that can serve the node, so fall
+      // back to it. Reporting `undefined` here instead wedged the modality:
+      // the pre-run health gate skips graphs with no comfy-resolved generator,
+      // so a stale fail-closed readiness snapshot was never refreshed and the
+      // D15 gate rejected every run of that modality.
+      return opts.comfyConfigured === true ? 'comfy' : undefined
     }
   }
 

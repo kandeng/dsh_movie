@@ -82,13 +82,13 @@ export const cannedMediaProvider: MediaProvider = {
 /**
  * Route media generation by class type AND by the node's configured model pin
  * (Supply-driven routing). The `image`/`video`/`audio` routes are the ComfyUI /
- * combined-audio defaults; `bailianVideo`/`bailianTts` are the Bailian legs a
- * model pin can select. When a {@link RoutingResolve} is supplied it decides the
- * backend family from the pin; without one (verifiers, legacy callers) the
- * historical class-type precedence applies unchanged. A pin-resolved Bailian
- * family whose leg is absent FAILS LOUDLY instead of silently riding ComfyUI —
- * a config gap must never masquerade as a wrong-backend success (soundless
- * ComfyUI clips for Bailian video pins).
+ * combined-audio defaults; `bailianVideo`/`bailianTts`/`bailianImage` are the
+ * Bailian legs a model pin can select. When a {@link RoutingResolve} is supplied
+ * it decides the backend family from the pin; without one (verifiers, legacy
+ * callers) the historical class-type precedence applies unchanged. A
+ * pin-resolved Bailian family whose leg is absent FAILS LOUDLY instead of
+ * silently riding ComfyUI — a config gap must never masquerade as a
+ * wrong-backend success (soundless ComfyUI clips for Bailian video pins).
  * @param routes - the real per-backend providers (when configured) + the canned fallback.
  * @returns the routing provider injected as the executor's media seam.
  */
@@ -98,6 +98,7 @@ export function createRoutingMediaProvider(routes: {
   audio?: MediaProvider | undefined
   bailianVideo?: MediaProvider | undefined
   bailianTts?: MediaProvider | undefined
+  bailianImage?: MediaProvider | undefined
   fallback: MediaProvider
   resolve?: RoutingResolve | undefined
 }): MediaProvider {
@@ -105,6 +106,14 @@ export function createRoutingMediaProvider(routes: {
     async generate(step: string, inputs: Record<string, unknown>, hooks?: MediaHooks): Promise<MediaGeneration> {
       const pin = typeof inputs['model'] === 'string' ? inputs['model'] : undefined
       if (step === 'ImageGenerator') {
+        const family = routes.resolve === undefined ? undefined : routes.resolve(pin, 'image')
+        if (family === 'bailian-image') {
+          if (routes.bailianImage === undefined) {
+            throw new Error('image model pin routes to Bailian but no Bailian image endpoint is configured (BAILIAN_API_KEY missing); refusing to silently substitute the ComfyUI backend')
+          }
+          return routes.bailianImage.generate(step, inputs, hooks)
+        }
+        if (family === 'comfy' && routes.image !== undefined) return routes.image.generate(step, inputs, hooks)
         return (routes.image ?? routes.fallback).generate(step, inputs, hooks)
       }
       if (step === 'VideoGenerator') {
