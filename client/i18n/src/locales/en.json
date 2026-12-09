@@ -1295,7 +1295,6 @@
   "首选本地端口": "Preferred local port",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Preferred port {0} is in use; switched to {1}.",
   "首页": "Home Page",
-  "首帧": "First frame",
   "首帧和尾帧各只能选择一张图片": "Only one picture can be selected for each of the first frame and the last frame.",
   "首帧可选": "The first frame is optional",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Authorize access to local provider files to debug generation APIs and preview media results.",
@@ -3728,8 +3727,5 @@
   "无声": "No sound",
   "更多预设…": "More presets…",
   "与画面同步的音轨": "Soundtrack synced to the picture",
-  "故事板角色": "Storyboard role",
-  "单张图": "Single image",
-  "末帧": "Last frame",
   "保存失败，请稍后重试": "Save failed; please retry later"
 }

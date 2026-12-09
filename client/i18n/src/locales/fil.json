@@ -1291,7 +1291,6 @@
   "首选本地端口": "Gustong lokal na port",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Ginagamit na ang gustong port {0}; napili sa halip ang {1}.",
   "首页": "Home page",
-  "首帧": "Unang frame",
   "首帧和尾帧各只能选择一张图片": "Isang larawan lamang ang maaaring piliin para sa bawat isa sa unang frame at huling frame.",
   "首帧可选": "Opsyonal ang unang frame",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Pahintulutang basahin ang lokal na file ng provider upang i-debug ang generation API at mga resulta ng media.",
@@ -3598,8 +3597,5 @@
   "更多预设…": "Higit pang preset…",
   "与画面同步的音轨": "Soundtrack na naka-sync sa larawan",
   "时长": "Tagal",
-  "故事板角色": "Papel sa storyboard",
-  "单张图": "Isang larawan",
-  "末帧": "Huling frame",
   "保存失败，请稍后重试": "Nabigo ang pag-save; subukan muli mamaya"
 }

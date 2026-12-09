@@ -112,18 +112,6 @@ function resolveFromTokens(tokens: readonly ExecToken[], sourceId: string, slotI
   return artifacts.length === 1 ? (artifacts[0] as string) : artifacts
 }
 
-/**
- * df18: the tagged pieces behind one link's token — the dataflow side of the
- * `resolvePieces` seam the Cache `assemble` policy zips by. Same match rule as
- * {@link resolveFromTokens}; `undefined` when the source sent nothing.
- */
-function resolvePiecesFromTokens(tokens: readonly ExecToken[], sourceId: string, slotIndex: number): readonly TokenPiece[] | undefined {
-  const match =
-    tokens.find((token): boolean => token.srcNode === sourceId && (token.srcSlot === slotIndex || token.srcSlot === undefined)) ??
-    tokens.find((token): boolean => token.srcNode === sourceId)
-  return match?.pieces
-}
-
 /** Narrow an input value to a ComfyUI link tuple (same rule as validate.ts). */
 function isLink(value: unknown): value is [string | number, number] {
   return (
@@ -480,7 +468,6 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         const ctx: NodeHandlerContext = {
           inputs,
           resolve: (sourceId: string, slotIndex: number): unknown => resolveFromTokens(input.tokens, sourceId, slotIndex),
-          resolvePieces: (sourceId: string, slotIndex: number): readonly TokenPiece[] | undefined => resolvePiecesFromTokens(input.tokens, sourceId, slotIndex),
           linkSourceType: (sourceId: string, slotIndex: number): string | undefined => {
             const sourceType = deps.graph[sourceId]?.class_type
             return sourceType === undefined ? undefined : outputSlotSchema(sourceType, slotIndex)?.type
@@ -626,19 +613,7 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         const cached = classType === 'Cache' && cacheEnabled
           ? cacheReplayEmissions((cacheStore as CacheCardStore).getCacheCards(roomId as string, nodeId))
           : []
-        // df18: a storyboard loop returns bundle-tagged `pieces` (one FIRST/LAST
-        // frame per prompt, each carrying its own bundle index). Emit them
-        // VERBATIM as ONE token — never through emissionsOf, which would flatten
-        // the multi-bundle set into a single bundle 0 and lose the tags the
-        // downstream Cache `assemble` zips by. One token (not one per bundle) so
-        // the Cache's variadic `in` slot still fires on a single wave and pulls
-        // every tagged piece via resolvePieces.
-        const emissions: TokenEmission[] =
-          cached.length > 0
-            ? cached
-            : result.pieces !== undefined && result.pieces.length > 0
-              ? [{ slot: 0, pieces: [...result.pieces] }]
-              : emissionsOf(classType, outputs)
+        const emissions: TokenEmission[] = cached.length > 0 ? cached : emissionsOf(classType, outputs)
         return {
           emissions,
           artifact,

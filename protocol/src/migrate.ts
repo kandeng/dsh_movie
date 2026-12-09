@@ -18,6 +18,15 @@
  *     order — and the stored node's `inputs` array is rewritten to the single
  *     unified slot, its PRIMARY `link` pointer set to the oldest link that
  *     still targets the node (matching the LiteGraph serialization shape).
+ *  2. Image Generator `frameRole` retirement — the df18 storyboard loop and
+ *     its widget are gone; stored `widgets_values` still carry the role at
+ *     index 3 (both the legacy 4-widget schema and the interim 7-widget one),
+ *     which would mis-zip onto `ratio`. Drop it so the remaining values
+ *     re-align onto [mode, variant, model, ratio, resolution, stylePick].
+ *  3. Cache `policy` retirement — the df18 `assemble` policy is gone and the
+ *     Cache schema now carries NO widgets; stored Cache nodes still hold the
+ *     one-element `widgets_values` (e.g. `assemble`). Drop it so a stale
+ *     value can never be re-zipped onto a future widget.
  *
  * @module @dsh-movie/protocol/migrate
  */
@@ -34,6 +43,12 @@ const UNIFIED_SLOT_NAME = 'in'
 /** The legacy second (`image`) input slot index folded into slot 0. */
 const LEGACY_SECOND_SLOT = 1
 
+/** The retired df18 `frameRole` widget values (index 3 of the old schemas). */
+const LEGACY_FRAME_ROLES: ReadonlySet<string> = new Set(['', 'FIRST', 'LAST'])
+
+/** The stored index of the retired `frameRole` value. */
+const LEGACY_FRAME_ROLE_INDEX = 3
+
 /**
  * Bring one editor graph up to the current node-catalog schema.
  * @param graph - the stored (possibly legacy) workflow graph.
@@ -41,12 +56,33 @@ const LEGACY_SECOND_SLOT = 1
  */
 export function migrateGraph(graph: WorkflowGraph): WorkflowGraph {
   if (typeof graph !== 'object' || graph === null || !Array.isArray(graph.nodes)) return graph
+  // 2. Drop the retired ImageGenerator `frameRole` value (idempotent: after
+  //    the splice index 3 holds a ratio like `16:9`, never a role literal).
+  // 3. Drop the retired Cache `policy` value (idempotent: the Cache schema
+  //    carries no widgets, so any stored value list is stale by definition).
+  let rolesChanged = false
+  const derolled: WorkflowNode[] = graph.nodes.map((node): WorkflowNode => {
+    if (node.type === 'Cache') {
+      if (!Array.isArray(node.widgets_values) || node.widgets_values.length === 0) return node
+      rolesChanged = true
+      return { ...node, widgets_values: [] }
+    }
+    if (node.type !== 'ImageGenerator') return node
+    const values = node.widgets_values
+    if (!Array.isArray(values) || values.length < 4) return node
+    const role = values[LEGACY_FRAME_ROLE_INDEX]
+    if (typeof role !== 'string' || !LEGACY_FRAME_ROLES.has(role)) return node
+    rolesChanged = true
+    const next = values.slice()
+    next.splice(LEGACY_FRAME_ROLE_INDEX, 1)
+    return { ...node, widgets_values: next }
+  })
   const unifiedIds = new Set<number>(
-    graph.nodes
+    derolled
       .filter((node): boolean => UNIFIED_REF_CLASSES.has(node.type))
       .map((node): number => node.id),
   )
-  if (unifiedIds.size === 0) return graph
+  if (unifiedIds.size === 0) return rolesChanged ? { ...graph, nodes: derolled } : graph
 
   // 1a. Fold links targeting the legacy second slot onto the unified slot 0.
   let linksChanged = false
@@ -69,7 +105,7 @@ export function migrateGraph(graph: WorkflowGraph): WorkflowGraph {
 
   // 1b. Rewrite stored per-node input arrays to the single unified slot.
   let nodesChanged = false
-  const nodes: WorkflowNode[] = graph.nodes.map((node): WorkflowNode => {
+  const nodes: WorkflowNode[] = derolled.map((node): WorkflowNode => {
     if (!unifiedIds.has(node.id)) return node
     const stored = node.inputs ?? []
     const alreadyUnified =
@@ -82,6 +118,6 @@ export function migrateGraph(graph: WorkflowGraph): WorkflowGraph {
     return { ...node, inputs: [slot] }
   })
 
-  if (!linksChanged && !nodesChanged) return graph
+  if (!linksChanged && !nodesChanged && !rolesChanged) return graph
   return { ...graph, links, nodes }
 }

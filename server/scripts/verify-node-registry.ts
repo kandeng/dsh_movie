@@ -132,10 +132,11 @@ check('object_info flags exactly the six legacy nodes deprecated', Object.entrie
 check(
   'object_info routes optional inputs to input.optional',
   // ImageGenerator carries the model-selector widgets (`variant` COMBO plus
-  // the appended STRING `model`, both → input.required) and its optional
-  // input slots (→ input.optional).
+  // the appended STRING `model`, both → input.required), the Phase-9 format
+  // pair + stylePick (appended, parity with the Video Generator minus its
+  // temporal trio) and its optional input slots (→ input.optional).
   Object.keys(info['ImageGenerator']!.input.optional).sort().join(',') === 'image,prompt,skill'
-    && Object.keys(info['ImageGenerator']!.input.required).sort().join(',') === 'frameRole,mode,model,variant',
+    && Object.keys(info['ImageGenerator']!.input.required).sort().join(',') === 'mode,model,ratio,resolution,stylePick,variant',
 )
 check(
   'object_info: VideoGenerator advertises the unified REF slot and requires mode, duration, the appended model, stylePick and the Phase-9 format trio widgets',
@@ -271,7 +272,7 @@ check(
     && cache.outputs[0]!.variadic === true,
   (cache?.outputs ?? []).map((slot): string => `${slot.name}:${slot.type}:${slot.variadic === true ? 'variadic' : 'single'}`).join(','),
 )
-check('Cache is a combiner that merges inputs and carries the df18 policy widget', cache?.family === 'combiner' && cache?.mergeInputs === true && cache?.widgets.length === 1 && cache?.widgets[0]!.name === 'policy')
+check('Cache is a combiner that merges inputs and carries no widgets', cache?.family === 'combiner' && cache?.mergeInputs === true && cache?.widgets.length === 0)
 
 const legacyGraph: WorkflowGraph = {
   last_node_id: 3,
@@ -317,6 +318,31 @@ check(
 check('migrateGraph is idempotent (re-running returns the same object)', migrateGraph(migrated) === migrated)
 const untouched: WorkflowGraph = { nodes: [{ id: 1, type: 'TextInput', pos: [0, 0], size: [230, 130], flags: 0, order: 0, mode: 0 }], links: [] }
 check('migrateGraph passes graphs without unified classes through unchanged', migrateGraph(untouched) === untouched)
+
+// Retired df18 `frameRole` widget: stored ImageGenerator values still carry the
+// role at index 3 (legacy 4-widget and interim 7-widget schemas); migrateGraph
+// splices it out so the remaining values never mis-zip onto `ratio`.
+const roledGraph: WorkflowGraph = {
+  nodes: [
+    { id: 1, type: 'ImageGenerator', pos: [0, 0], size: [230, 130], flags: 0, order: 0, mode: 0, widgets_values: ['t2i', 'qwen', '', 'FIRST', '16:9', '720p', ''] },
+    { id: 2, type: 'ImageGenerator', pos: [0, 150], size: [230, 130], flags: 0, order: 1, mode: 0, widgets_values: ['t2i', 'qwen', '', ''] },
+    { id: 3, type: 'Cache', pos: [0, 300], size: [230, 130], flags: 0, order: 2, mode: 0, widgets_values: ['assemble'] },
+  ],
+  links: [],
+}
+const derolled = migrateGraph(roledGraph)
+check(
+  'migrateGraph strips the retired frameRole value from both legacy ImageGenerator schemas',
+  JSON.stringify(derolled.nodes[0]?.widgets_values) === JSON.stringify(['t2i', 'qwen', '', '16:9', '720p', ''])
+    && JSON.stringify(derolled.nodes[1]?.widgets_values) === JSON.stringify(['t2i', 'qwen', '']),
+  JSON.stringify(derolled.nodes.map((node): unknown => node.widgets_values)),
+)
+check(
+  'migrateGraph strips the retired Cache policy value',
+  JSON.stringify(derolled.nodes[2]?.widgets_values) === JSON.stringify([]),
+  JSON.stringify(derolled.nodes[2]?.widgets_values),
+)
+check('migrateGraph frameRole strip is idempotent', migrateGraph(derolled) === derolled)
 
 process.stdout.write(failures === 0 ? '\nAll node-registry checks passed.\n' : `\n${failures} check(s) FAILED.\n`)
 process.exit(failures === 0 ? 0 : 1)

@@ -892,7 +892,9 @@ const editorModelLabel = computed<string>(() => {
  *  saved graphs keep their positional values and any stored text still applies
  *  at run time. */
 const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
-  ImageGenerator: ["mode", "variant"],
+  // `stylePick` is the raw Phase-9 lexicon JSON — the dedicated per-axis style
+  // picker below is its only editor surface (same rule as the Video Generator).
+  ImageGenerator: ["mode", "variant", "stylePick"],
   TextGenerator: ["prompt"],
   // The clip mode follows the linked storyboard frame (the provider derives
   // i2v/t2v from it), so an editor COMBO would be a second, competing source.
@@ -966,9 +968,6 @@ const formatSummary = computed<string>(() => {
     if (widget.name === "duration") parts.push(`${value} s`);
     else if (widget.name === "ratio" || widget.name === "resolution") parts.push(value);
     else if (widget.name === "audio") parts.push(translate(value === "no" ? "无声" : "有声"));
-    else if (widget.name === "frameRole" && value !== "") {
-      parts.push(translate(value === "FIRST" ? "首帧" : "末帧"));
-    }
   }
   return parts.join(" · ");
 });
@@ -987,7 +986,6 @@ const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
   ratio: "画幅比例",
   resolution: "分辨率",
   audio: "音频",
-  frameRole: "故事板角色",
 };
 function widgetLabelOf(widget: NodeWidgetView): string {
   return translate(WIDGET_LABEL_KEYS[widget.name] ?? widget.name);
@@ -1055,10 +1053,17 @@ const editorStylePick = computed<StylePick>(() => {
   return parseStylePick(editorDraft.value?.widgets[index]?.value ?? "");
 });
 
+/** Per-class axes the picker hides: `rhythm` is temporal (clip pacing), which
+    a still image cannot express, so the Image editor offers four axes. */
+const HIDDEN_STYLE_AXES: Readonly<Record<string, readonly StyleAxis[]>> = {
+  ImageGenerator: ["rhythm"],
+};
+
 /** Per-axis picker rows: translated axis label + the axis's option list. */
 const editorStyleAxisViews = computed<Array<{ axis: StyleAxis; label: string; options: readonly { id: string; label: string; desc: string }[] }>>(() => {
   if (editorStylePickIndex.value < 0) return [];
-  return STYLE_AXES.map((axis) => ({
+  const hidden = HIDDEN_STYLE_AXES[editorClassType.value] ?? [];
+  return STYLE_AXES.filter((axis) => !hidden.includes(axis)).map((axis) => ({
     axis,
     label: translate(STYLE_AXIS_LABEL_KEYS[axis]),
     options: STYLE_OPTIONS[axis].map((option) => ({
@@ -1091,14 +1096,10 @@ function axisLabelOf(axis: string): string {
   return isStyleAxis(axis) ? translate(STYLE_AXIS_LABEL_KEYS[axis]) : axis;
 }
 
-/** Translated option label for a COMBO widget value (axis, audio, frameRole). */
+/** Translated option label for a COMBO widget value (axis, audio). */
 function widgetOptionLabel(widget: NodeWidgetView, option: string): string {
   if (widget.name === "axis") return axisLabelOf(option);
   if (widget.name === "audio") return translate(option === "no" ? "无声" : "与画面同步的音轨");
-  if (widget.name === "frameRole") {
-    if (option === "") return translate("单张图");
-    return translate(option === "FIRST" ? "首帧" : "末帧");
-  }
   return option;
 }
 

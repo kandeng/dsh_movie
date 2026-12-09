@@ -1291,7 +1291,6 @@
   "首选本地端口": "Port setempat pilihan",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Port pilihan {0} sedang digunakan; port {1} dipilih sebagai ganti.",
   "首页": "Laman utama",
-  "首帧": "Bingkai pertama",
   "首帧和尾帧各只能选择一张图片": "Hanya satu gambar boleh dipilih untuk setiap bingkai pertama dan bingkai terakhir.",
   "首帧可选": "Bingkai pertama pilihan",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Benarkan fail penyedia setempat dibaca untuk menyahpepijat API penjanaan dan hasil media.",
@@ -3598,8 +3597,5 @@
   "更多预设…": "Lagi praset…",
   "与画面同步的音轨": "Runut bunyi segerak dengan gambar",
   "时长": "Tempoh",
-  "故事板角色": "Peran papan cerita",
-  "单张图": "Imej tunggal",
-  "末帧": "Bingkai terakhir",
   "保存失败，请稍后重试": "Gagal menyimpan; cuba lagi nanti"
 }

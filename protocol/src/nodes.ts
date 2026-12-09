@@ -346,17 +346,24 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // template whose primary weight it is (`templateByModelFile`), so the
       // paired VAE travels with it; empty = the `variant` widget's bundle.
       // The editor hides `mode` (auto-derived from the linked reference) and
-      // `variant` (superseded by this selector). APPENDED last so saved graphs'
-      // positional `widgets_values` keep their meaning.
+      // `variant` (superseded by this selector). APPENDED after `variant` so
+      // saved graphs' positional `widgets_values` keep their meaning.
       { name: 'model', type: 'STRING', default: '' },
-      // df18 storyboard loop: when set to a frame role, the generator iterates
-      // its linked prompt texts (one image per prompt, sequential ⇒
-      // deterministic) and stamps every produced piece `{bundle: i, role}`.
-      // A downstream Cache with `policy: assemble` zips the tagged pieces into
-      // storyboard bundles (Phase 3 §7.3). Empty = today's single-image
-      // behavior. APPENDED after `model` so positional `widgets_values` keep
-      // their meaning in every saved graph.
-      { name: 'frameRole', type: 'COMBO', options: ['', 'FIRST', 'LAST'], default: '' },
+      // Phase-9 format pair (Studio "Model & Format", parity with the Video
+      // Generator minus its temporal `duration`/`audio`): the ComfyUI image leg
+      // maps them onto the template latent geometry (a VAE-friendly pixel grid
+      // per ratio at the resolution tier); a backend with no size seam ignores
+      // them exactly like the older wan models ignore video's `ratio`.
+      // APPENDED after `model` so positional `widgets_values` keep meaning.
+      { name: 'ratio', type: 'COMBO', options: ['16:9', '21:9', '4:3', '1:1', '3:4', '9:16'], default: '16:9' },
+      { name: 'resolution', type: 'COMBO', options: ['480p', '720p'], default: '720p' },
+      // Phase-9 style lexicon (parity with the Video Generator, minus the
+      // temporal `rhythm` axis, which the Studio per-axis picker hides for
+      // stills): JSON `{axis: optionId}` expanded into a direction block
+      // appended AFTER the linked prose at run time. The editor hides the raw
+      // widget; the per-axis Visual Style picker is its only surface.
+      // APPENDED last so positional `widgets_values` keep meaning.
+      { name: 'stylePick', type: 'STRING', default: '' },
     ],
   },
   {
@@ -498,15 +505,7 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     // card's pieces; downstream resolution splices the list (see the Cache
     // branch in the combiner adapter).
     outputs: [{ name: 'media', type: '*', variadic: true }],
-    widgets: [
-      // df18 assemble policy: `append` records one card per arrival (today's
-      // behavior); `assemble` zips arriving pieces by their bundle tag into
-      // ONE card per bundle (untagged pieces broadcast to every bundle) and
-      // validates each bundle shape loudly (exactly one FIRST + one LAST
-      // image + ≥1 prompt text) before storing — the batch-side counterpart
-      // of the dataflow bundle-as-token invariant (Phase 3 §7.3).
-      { name: 'policy', type: 'COMBO', options: ['append', 'assemble'], default: 'append' },
-    ],
+    widgets: [],
   },
   // ── control: token routing driven by an out-of-process boolean skill (df14) ──
   {

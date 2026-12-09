@@ -1290,7 +1290,6 @@
   "首选本地端口": "Tercih edilen yerel port",
   "首选端口 {0} 已被占用，已顺延至 {1}。": "Tercih edilen port {0} kullanımda; onun yerine {1} seçildi.",
   "首页": "Ana sayfa",
-  "首帧": "İlk kare",
   "首帧和尾帧各只能选择一张图片": "İlk kare ve son karenin her biri için yalnızca bir resim seçilebilir.",
   "首帧可选": "İlk kare isteğe bağlı",
   "授权读取本地供应商文件，调试生成接口与媒体结果。": "Üretim API'sinde ve medya sonuçlarında hata ayıklamak için yerel sağlayıcı dosyasının okunmasına izin verin.",
@@ -3599,8 +3598,5 @@
   "更多预设…": "Daha fazla ön ayar…",
   "与画面同步的音轨": "Görüntüyle senkronize ses kuşağı",
   "时长": "Süre",
-  "故事板角色": "Storyboard rolü",
-  "单张图": "Tek görsel",
-  "末帧": "Son kare",
   "保存失败，请稍后重试": "Kaydetme başarısız; lütfen sonra yeniden deneyin"
 }

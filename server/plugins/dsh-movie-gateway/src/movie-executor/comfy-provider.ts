@@ -310,6 +310,33 @@ function wanFrames(seconds: number): number {
 }
 
 /**
+ * Phase-9 format pair (Studio "Model & Format") pixel grid for the image leg:
+ * the ratio COMBO at each resolution tier (the tier names the 16:9 height).
+ * Every entry is a multiple of 8 so the VAE downsamples cleanly. Legacy graphs
+ * carry no `ratio` widget, and then the template's native latent size stays
+ * authoritative (exactly the pre-Phase-9 behavior).
+ */
+const IMAGE_RATIO_DIMS: Readonly<Record<string, Readonly<Record<string, readonly [number, number]>>>> = {
+  '480p': {
+    '16:9': [832, 480], '21:9': [1120, 480], '4:3': [640, 480],
+    '1:1': [480, 480], '3:4': [480, 640], '9:16': [480, 832],
+  },
+  '720p': {
+    '16:9': [1280, 720], '21:9': [1680, 720], '4:3': [960, 720],
+    '1:1': [720, 720], '3:4': [720, 960], '9:16': [720, 1280],
+  },
+}
+
+/** Map the image node's ratio/resolution widgets onto latent pixels. */
+function imageDimsFromFormat(ratio: string | undefined, resolution: string | undefined): { width: number; height: number } | undefined {
+  if (ratio === undefined) return undefined
+  const tier = IMAGE_RATIO_DIMS[resolution ?? '720p'] ?? IMAGE_RATIO_DIMS['720p']
+  if (tier === undefined) return undefined
+  const dims = tier[ratio]
+  return dims === undefined ? undefined : { width: dims[0], height: dims[1] }
+}
+
+/**
  * Build the generation prompt from a generator node's resolved inputs.
  *
  * Composition order: the node's own `prompt`, then a craft skill WIRED IN from
@@ -322,6 +349,11 @@ function wanFrames(seconds: number): number {
  * `resolved` (every linked slot, in declared order) stays as the fallback when
  * nothing above is present, so a generator fed only by upstream links still gets
  * a real prompt; `'a cinematic scene'` is the empty default.
+ *
+ * Phase-9 style lexicon: the adapter's expanded preset fragment (`styleLexicon`)
+ * rides AFTER the prose (fixed axis order was applied at expansion time), so
+ * custom wording keeps precedence while presets add the missing detail — the
+ * same contract the Bailian video seam honors.
  */
 function promptOf(inputs: Record<string, unknown>): string {
   const parts: string[] = []
@@ -333,6 +365,8 @@ function promptOf(inputs: Record<string, unknown>): string {
     const resolved = text(inputs['resolved'])
     if (resolved !== undefined) parts.push(resolved)
   }
+  const lexicon = text(inputs['styleLexicon'])
+  if (lexicon !== undefined) parts.push(lexicon)
   const joined = parts.join('\n\n').trim()
   return joined === '' ? 'a cinematic scene' : joined
 }
@@ -808,6 +842,15 @@ export function createComfyProvider(
         if (width !== undefined) params.width = width
         const height = num(inputs['height'])
         if (height !== undefined) params.height = height
+        // Phase-9 format pair (image leg): the ratio/resolution widgets drive
+        // the latent geometry unless an explicit pixel override is present.
+        if (template.meta.modality === 'image' && params.width === undefined && params.height === undefined) {
+          const dims = imageDimsFromFormat(text(inputs['ratio']), text(inputs['resolution']))
+          if (dims !== undefined) {
+            params.width = dims.width
+            params.height = dims.height
+          }
+        }
         const length = num(inputs['length'])
         if (length !== undefined) params.length = length
         const steps = num(inputs['steps'])
