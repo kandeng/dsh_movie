@@ -99,7 +99,7 @@ function graphNeedsComfyBackend(
  * @returns the trimmed key, or `''` when none is configured (key-free degrade).
  */
 function resolveBailianKey(serverRoot: string): string {
-  return readBailianEnvVar(serverRoot, 'BAILIAN_API_KEY')
+  return readEnvVar(serverRoot, 'BAILIAN_API_KEY')
 }
 
 /**
@@ -112,11 +112,36 @@ function resolveBailianKey(serverRoot: string): string {
  * @returns the trimmed base URL, or `''` when none is configured.
  */
 function resolveBailianBaseUrl(serverRoot: string): string {
-  return readBailianEnvVar(serverRoot, 'BAILIAN_BASE_URL')
+  return readEnvVar(serverRoot, 'BAILIAN_BASE_URL')
 }
 
-/** Read one Bailian credential var: live environment wins, then `server/.env`. */
-function readBailianEnvVar(serverRoot: string, name: 'BAILIAN_API_KEY' | 'BAILIAN_BASE_URL'): string {
+/**
+ * D7 (chatroom conversation → canvas graph) master switch, OFF by default.
+ *
+ * The mined-intent pipeline auto-synthesizes nodes/groups from room chatter —
+ * it once turned a single image request into a 17-node "Reference Pack"
+ * collection, and chat utterances can never EXECUTE a node, only rebuild the
+ * graph. Correct chat→graph semantics (including chat→execute) are a separate,
+ * larger redesign, so until then room conversation must not intervene in the
+ * workflow graph. Set `MOVIE_CANVAS_D7=1` (live env or `server/.env`) to
+ * re-enable the legacy pipeline for experimentation.
+ *
+ * The name deliberately avoids the `DSH_` prefix: dsh-app-boot treats `DSH_*`
+ * as bootstrap-only and THROWS when a discovered `.env` declares one (that is
+ * why every `DSH_COMFY_*` launch var lives in `server/comfy.env` instead). A
+ * `DSH_`-prefixed switch documented as a `server/.env` entry would therefore
+ * stop the gateway from booting at all.
+ *
+ * @param serverRoot - absolute path to the `server/` directory.
+ * @returns true only when the switch is explicitly enabled.
+ */
+export function canvasD7Enabled(serverRoot: string): boolean {
+  const raw = readEnvVar(serverRoot, 'MOVIE_CANVAS_D7').toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
+}
+
+/** Read one config var: live environment wins, then `server/.env`. */
+function readEnvVar(serverRoot: string, name: string): string {
   const fromEnv = (process.env[name] ?? '').trim()
   if (fromEnv !== '') return fromEnv
   const pattern = new RegExp(`^${name}=(.*)$`)
@@ -266,10 +291,14 @@ export function apply(ctx: Context, config: Config): void {
     }
     // D7 is otherwise invisible when degraded (the listener simply never
     // registers and ctx.logger.info is filtered at the default level), so state
-    // the arm decision once at boot on stdout for operability.
+    // the arm decision once at boot on stdout for operability. The switch is the
+    // outer gate: chat never touches the graph while it is off, whatever the
+    // credentials say.
+    const d7Switch = canvasD7Enabled(serverRoot)
     console.log(
-      '[movie-gateway] D7 intent miner %s (key=%s, subagents=%s)',
-      subagents === undefined || bailianKey === '' ? 'OFF' : 'armed',
+      '[movie-gateway] D7 intent miner %s (switch=%s, key=%s, subagents=%s)',
+      !d7Switch || subagents === undefined || bailianKey === '' ? 'OFF' : 'armed',
+      d7Switch ? 'on' : 'off',
       bailianKey === '' ? 'missing' : 'set',
       subagents === undefined ? 'missing' : 'present',
     )
@@ -468,13 +497,14 @@ export function apply(ctx: Context, config: Config): void {
             }
           },
         }),
-        // P5-M4 D7: conversation → graph. The Bailian-backed text seam doubles as
-        // the cheap intent router (`mineIntent`); without it (no subagents/key) D7
-        // stays off and the chat relay is unaffected. `onRoomMessage` subscribes to
-        // the global `matrix/room-message` event matrix-chat emits for every inbound
-        // HUMAN utterance (the bot's own narration/echo/notice is filtered upstream,
-        // so a commit can never re-trigger itself).
-        ...(llmText === undefined ? {} : { intentMiner: llmText }),
+        // P5-M4 D7: conversation → graph, DISABLED by default (canvasD7Enabled).
+        // The Bailian-backed text seam doubles as the cheap intent router
+        // (`mineIntent`); wiring it is what lets room chatter rebuild the canvas,
+        // so the miner is only injected when the master switch is on AND the text
+        // seam exists (no subagents/key → D7 off regardless). With the miner
+        // absent the gateway never registers the `matrix/room-message` listener,
+        // so chat can no longer intervene in the workflow graph at all.
+        ...(llmText === undefined || !d7Switch ? {} : { intentMiner: llmText }),
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
