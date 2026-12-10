@@ -445,6 +445,40 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // filename (or no pin) keeps the bundled Stable Audio SFX template.
       // APPENDED last so saved graphs' positional `widgets_values` keep meaning.
       { name: 'model', type: 'STRING', default: '' },
+      // ── Audio editor surface (layout pass). Every field below is APPENDED
+      //    after `model` so saved graphs keep their positional meaning, and old
+      //    2-value graphs hydrate these with their defaults. The Bailian speech
+      //    seam (`qwen-audio-3.0-tts-plus`) is the intended consumer; the
+      //    executor wiring (node value → API param) lands in a later pass, so
+      //    today these widgets are the Studio editor's layout surface only. ──
+      //
+      // 模型与格式 — voice ids are model-specific and the only confirmed-valid
+      // one is `…-longcanzhuyue`, so the picker ships as a single-option COMBO
+      // until the official voice list is available. Language is a hint (only the
+      // first value reaches the API); British/American English are separate
+      // options because accent is a language-level choice here (the mechanism
+      // pass maps both onto the API `en` hint plus instruction prose). Format is
+      // mp3-only by decision (no wav).
+      { name: 'voice', type: 'COMBO', options: ['qwen-audio-3.0-tts-plus-longcanzhuyue'], default: 'qwen-audio-3.0-tts-plus-longcanzhuyue' },
+      { name: 'language', type: 'COMBO', options: ['auto', 'zh', 'en-gb', 'en-us', 'ja', 'ko', 'fr', 'de', 'ru', 'es', 'it', 'ar', 'pt', 'th', 'id', 'vi'], default: 'auto' },
+      { name: 'format', type: 'COMBO', options: ['mp3'], default: 'mp3' },
+      //
+      // 音效 — creative direction presets (emotion / role) plus a free-text
+      // style instruction that also carries dialect/accent requests. Empty id
+      // = no preset. Stored as ids; a later pass maps them onto the API
+      // `instruction` field.
+      { name: 'emotion', type: 'COMBO', options: ['', 'calm', 'gentle', 'passionate', 'sad', 'tense'], default: '' },
+      { name: 'role', type: 'COMBO', options: ['', 'narration', 'radio', 'documentary', 'news', 'audiobook', 'ad'], default: '' },
+      { name: 'instruction', type: 'STRING', multiline: true, default: '' },
+      //
+      // 音质 — the physical voice features, rendered as sliders in the editor.
+      { name: 'rate', type: 'FLOAT', default: 1, min: 0.5, max: 2 },
+      { name: 'pitch', type: 'FLOAT', default: 1, min: 0.5, max: 2 },
+      { name: 'volume', type: 'INT', default: 50, min: 0, max: 100 },
+      //
+      // Deliberately NOT exposed: seed / AIGC tag are dropped by decision, and
+      // Markdown filter + hot_fix always run at their provider defaults (not
+      // configurable), so no widget exists for any of them.
     ],
   },
   // ── combiners: deterministic, no model call ──

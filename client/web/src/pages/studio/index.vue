@@ -438,6 +438,11 @@ const editorClassType = computed(() => {
  *  card list (CacheCards) and hides the widget / References / output sections. */
 const editorIsCache = computed(() => editorClassType.value === "Cache");
 
+/** True when the edited node is the Audio Generator: it swaps the generic
+ *  parameter loop for the bespoke audio sections (音色/语言/格式 rows inside
+ *  模型与格式, then 音效 / 音质 sliders / 文本 / 高级). */
+const editorIsAudio = computed(() => editorClassType.value === "AudioGenerator");
+
 /** Resolve an `mxc://` piece artifact for CacheCards via the authenticated
  *  Synapse media download (the same resolver the generated-media view uses). */
 function resolveCacheMedia(uri: string): Promise<string> {
@@ -904,7 +909,14 @@ const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
   // The sound/music flavor follows the pinned model + the prompt, so the COMBO
   // would only compete with them (the widget stays in the schema, so saved
   // graphs keep their positional value and it still applies at run time).
-  AudioGenerator: ["kind"],
+  // The rest of the audio widgets are rendered by the BESPOKE audio sections
+  // below (模型与格式 voice/language/format rows, 音效, 音质 sliders), never by
+  // the generic widget loop — so they are all hidden here.
+  AudioGenerator: [
+    "kind", "voice", "language", "format",
+    "emotion", "role", "instruction",
+    "rate", "pitch", "volume",
+  ],
 };
 
 /**
@@ -926,6 +938,101 @@ const editorParamGroupLabel = computed<string>(() =>
   selectedSchema.value?.family === "generator" ? translate("模型与格式") : translate("内容"),
 );
 
+// ── Audio Generator bespoke editor (layout pass). The generic widget loop is
+//    suppressed for every audio widget (HIDDEN_PARAM_WIDGETS above); these
+//    helpers + dictionaries drive the hand-built 模型与格式 rows, 音效, 音质
+//    sliders, 文本 and 高级 sections. Values bind straight to the node's draft
+//    widgets, so the layout is interactive and persists — but NOTHING here is
+//    wired to the executor yet (no API mapping, no audition endpoint). ──
+
+interface AudioOption { id: string; labelKey: string }
+
+/** Language hint (only the first value reaches the API; `auto` = omit).
+ *  British/American English are two separate options: accent is a
+ *  language-level choice here (no dialect field), and any finer dialect is
+ *  written into the 风格指令 free text. */
+const AUDIO_LANGUAGE_OPTIONS: readonly AudioOption[] = [
+  { id: "auto", labelKey: "自动" },
+  { id: "zh", labelKey: "中文" },
+  { id: "en-gb", labelKey: "英语（英式）" },
+  { id: "en-us", labelKey: "英语（美式）" },
+  { id: "ja", labelKey: "日语" },
+  { id: "ko", labelKey: "韩语" },
+  { id: "fr", labelKey: "法语" },
+  { id: "de", labelKey: "德语" },
+  { id: "ru", labelKey: "俄语" },
+  { id: "es", labelKey: "西班牙语" },
+  { id: "it", labelKey: "意大利语" },
+  { id: "ar", labelKey: "阿拉伯语" },
+  { id: "pt", labelKey: "葡萄牙语" },
+  { id: "th", labelKey: "泰语" },
+  { id: "id", labelKey: "印度尼西亚语" },
+  { id: "vi", labelKey: "越南语" },
+];
+/** 音效 — emotion preset. */
+const AUDIO_EMOTION_OPTIONS: readonly AudioOption[] = [
+  { id: "calm", labelKey: "平静" },
+  { id: "gentle", labelKey: "温柔" },
+  { id: "passionate", labelKey: "激昂" },
+  { id: "sad", labelKey: "悲伤" },
+  { id: "tense", labelKey: "紧张" },
+];
+/** 音效 — role / persona preset. */
+const AUDIO_ROLE_OPTIONS: readonly AudioOption[] = [
+  { id: "narration", labelKey: "旁白解说" },
+  { id: "radio", labelKey: "电台主播" },
+  { id: "documentary", labelKey: "纪录片" },
+  { id: "news", labelKey: "新闻播报" },
+  { id: "audiobook", labelKey: "有声书" },
+  { id: "ad", labelKey: "广告配音" },
+];
+function audioOptionLabel(options: readonly AudioOption[], id: string): string {
+  const hit = options.find((option): boolean => option.id === id);
+  return hit === undefined ? id : translate(hit.labelKey);
+}
+
+/** The single confirmed voice id renders under a friendly label. */
+function audioVoiceLabel(id: string): string {
+  return id === "qwen-audio-3.0-tts-plus-longcanzhuyue" ? translate("默认音色") : id;
+}
+
+const audioWidgetIndex = (name: string): number =>
+  (editorDraft.value?.widgets ?? []).findIndex((widget): boolean => widget.name === name);
+function audioString(name: string): string {
+  const index = audioWidgetIndex(name);
+  return index < 0 ? "" : asString(editorDraft.value?.widgets[index]?.value ?? "");
+}
+function audioNumber(name: string, fallback: number): number {
+  const index = audioWidgetIndex(name);
+  if (index < 0) return fallback;
+  const parsed = Number(editorDraft.value?.widgets[index]?.value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+function setAudioWidget(name: string, value: unknown): void {
+  const index = audioWidgetIndex(name);
+  if (editorReadonly.value || index < 0) return;
+  setDraftWidget(index, value);
+}
+
+/** Layout pass: the audition endpoint is not wired yet — the button is present
+ *  so the design can be verified, and it reports that playback is coming. */
+function auditionVoice(): void {
+  ElMessage.info(translate("试听功能即将上线"));
+}
+
+/** Folded-head one-liners for the audio sections. */
+const soundSummary = computed<string>(() => {
+  const parts: string[] = [];
+  const emotion = audioString("emotion");
+  const role = audioString("role");
+  if (emotion !== "") parts.push(audioOptionLabel(AUDIO_EMOTION_OPTIONS, emotion));
+  if (role !== "") parts.push(audioOptionLabel(AUDIO_ROLE_OPTIONS, role));
+  if (audioString("instruction").trim() !== "") parts.push(translate("自定义指令"));
+  return parts.join(" · ");
+});
+const qualitySummary = computed<string>(() =>
+  `${translate("语速")} ${audioNumber("rate", 1).toFixed(2)}× · ${translate("音调")} ${audioNumber("pitch", 1).toFixed(2)}× · ${translate("音量")} ${audioNumber("volume", 50)}`);
+
 /** Phase-9 layout: sections hidden visually while their implementation stays
  *  (the canvas already shows the edges; craft skills read as direction presets).
  *  Flip a flag to bring the block back unchanged — computeds/data paths intact. */
@@ -940,19 +1047,26 @@ interface EditorSections {
   identity: boolean;
   format: boolean;
   style: boolean;
+  // Audio Generator bespoke sections (layout pass): 音效 / 音质.
+  sound: boolean;
+  quality: boolean;
 }
-const openSections = ref<EditorSections>({ identity: true, format: false, style: false });
+const openSections = ref<EditorSections>({ identity: true, format: false, style: false, sound: false, quality: false });
 function toggleSection(section: keyof EditorSections): void {
   openSections.value[section] = !openSections.value[section];
 }
 function defaultOpenSections(): EditorSections {
+  const closed: EditorSections = { identity: false, format: false, style: false, sound: false, quality: false };
   const formatRendered = editorParamWidgets.value.length > 0 || editorHasModel.value;
   const styleRendered = editorStyleAxisViews.value.length > 0;
-  if ((editorDraft.value?.title.trim() ?? "") === "") return { identity: true, format: false, style: false };
-  if (!editorHasModel.value && formatRendered) return { identity: false, format: true, style: false };
-  if (styleRendered) return { identity: false, format: false, style: true };
-  if (formatRendered) return { identity: false, format: true, style: false };
-  return { identity: true, format: false, style: false };
+  if ((editorDraft.value?.title.trim() ?? "") === "") return { ...closed, identity: true };
+  // Audio Generator (layout pass): open the model/format row plus the two
+  // creative sections so the design is visible on open.
+  if (editorIsAudio.value) return { ...closed, format: true, sound: true, quality: true };
+  if (!editorHasModel.value && formatRendered) return { ...closed, format: true };
+  if (styleRendered) return { ...closed, style: true };
+  if (formatRendered) return { ...closed, format: true };
+  return { ...closed, identity: true };
 }
 
 /** One-line value summary shown on each folded section head. */
@@ -2361,6 +2475,62 @@ function goLogin() {
                 </el-tag>
               </div>
             </div>
+            <!-- Audio Generator (layout pass): the 音色 / 语言 / 输出格式 rows
+                 live in 模型与格式 beside the model pin. Voice is a single-option
+                 COMBO (only one confirmed-valid id) with a 试听 button; language
+                 is a hint; format is mp3-only. All bind to the node's widgets;
+                 none is wired to the executor yet. -->
+            <template v-if="editorIsAudio">
+              <div class="fieldRow">
+                <label class="fieldLabel modelLabel">
+                  {{ translate("音色") }}
+                  <el-button
+                    class="openButton"
+                    text
+                    size="small"
+                    :disabled="editorReadonly"
+                    @click="auditionVoice">
+                    {{ translate("试听") }}
+                  </el-button>
+                </label>
+                <el-select
+                  :model-value="audioString('voice')"
+                  :disabled="editorReadonly"
+                  @update:model-value="(value) => setAudioWidget('voice', value)">
+                  <el-option
+                    v-for="option in (editorDraft?.widgets[audioWidgetIndex('voice')]?.options ?? [])"
+                    :key="option"
+                    :label="audioVoiceLabel(option)"
+                    :value="option" />
+                </el-select>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLabel">{{ translate("语言") }}</label>
+                <el-select
+                  :model-value="audioString('language')"
+                  :disabled="editorReadonly"
+                  @update:model-value="(value) => setAudioWidget('language', value)">
+                  <el-option
+                    v-for="option in AUDIO_LANGUAGE_OPTIONS"
+                    :key="option.id"
+                    :label="translate(option.labelKey)"
+                    :value="option.id" />
+                </el-select>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLabel">{{ translate("输出格式") }}</label>
+                <el-select
+                  :model-value="audioString('format')"
+                  :disabled="editorReadonly"
+                  @update:model-value="(value) => setAudioWidget('format', value)">
+                  <el-option
+                    v-for="option in (editorDraft?.widgets[audioWidgetIndex('format')]?.options ?? [])"
+                    :key="option"
+                    :label="option"
+                    :value="option" />
+                </el-select>
+              </div>
+            </template>
             <input
               ref="textFileInput"
               type="file"
@@ -2408,6 +2578,120 @@ function goLogin() {
                 @update:model-value="(value) => setDraftWidget(index, value)" />
               <span v-else class="fieldRaw">{{ asString(widget.value) }}</span>
             </div>
+            </div>
+          </div>
+
+          <!-- Audio 音效 (Sound Effects): creative direction presets — 情绪 /
+               角色 single-selects plus a free-text 风格指令 that also carries
+               dialect/accent requests. Layout pass: values persist on the
+               node's widgets; the executor mapping onto the API `instruction`
+               (and decision-1 arbitration: a linked text whose type is `prompt`
+               wins, otherwise these settings apply) lands in a later pass. -->
+          <div v-if="editorIsAudio" class="fieldGroup section">
+            <div class="sectionHead" @click="toggleSection('sound')">
+              <span class="sectionCaret" :class="{ open: openSections.sound }" aria-hidden="true"></span>
+              <span class="sectionLabel">{{ translate("音效") }}</span>
+              <span class="sectionSummary">{{ soundSummary }}</span>
+            </div>
+            <div v-show="openSections.sound" class="sectionBody">
+              <div class="fieldRow">
+                <label class="fieldLabel">{{ translate("情绪") }}</label>
+                <el-select
+                  class="nowheel"
+                  :model-value="audioString('emotion')"
+                  :disabled="editorReadonly"
+                  clearable
+                  :placeholder="translate('（不使用预设）')"
+                  @update:model-value="(value) => setAudioWidget('emotion', asString(value ?? ''))">
+                  <el-option value="" :label="translate('（不使用预设）')" />
+                  <el-option v-for="option in AUDIO_EMOTION_OPTIONS" :key="option.id" :value="option.id" :label="translate(option.labelKey)" />
+                </el-select>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLabel">{{ translate("角色") }}</label>
+                <el-select
+                  class="nowheel"
+                  :model-value="audioString('role')"
+                  :disabled="editorReadonly"
+                  clearable
+                  :placeholder="translate('（不使用预设）')"
+                  @update:model-value="(value) => setAudioWidget('role', asString(value ?? ''))">
+                  <el-option value="" :label="translate('（不使用预设）')" />
+                  <el-option v-for="option in AUDIO_ROLE_OPTIONS" :key="option.id" :value="option.id" :label="translate(option.labelKey)" />
+                </el-select>
+              </div>
+              <div class="fieldRow">
+                <label class="fieldLabel" for="audioInstruction">{{ translate("风格指令") }}</label>
+                <el-input
+                  id="audioInstruction"
+                  class="nowheel"
+                  type="textarea"
+                  :rows="3"
+                  resize="vertical"
+                  :placeholder="translate('例如：使用四川方言、甜美的女声，适当加入语气词、话语标记、轻声叹息等，让朗读更自然、更像真人。')"
+                  :model-value="audioString('instruction')"
+                  :disabled="editorReadonly"
+                  @update:model-value="(value) => setAudioWidget('instruction', value)" />
+                <p class="contentHint">{{ translate("如需指定方言或口音，请直接在指令中写明，例如“用四川话朗读”或“带英式口音”。") }}</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Audio 音质 (Sound Quality): the physical voice features as sliders
+               — 语速 (rate) / 音调 (pitch) / 音量 (volume). Element Plus
+               el-slider with a numeric readout at the row's right. -->
+          <div v-if="editorIsAudio" class="fieldGroup section">
+            <div class="sectionHead" @click="toggleSection('quality')">
+              <span class="sectionCaret" :class="{ open: openSections.quality }" aria-hidden="true"></span>
+              <span class="sectionLabel">{{ translate("音质") }}</span>
+              <span class="sectionSummary">{{ qualitySummary }}</span>
+            </div>
+            <div v-show="openSections.quality" class="sectionBody">
+              <div class="fieldRow">
+                <div class="sliderHead">
+                  <label class="fieldLabel">{{ translate("语速") }}</label>
+                  <span class="sliderValue">{{ audioNumber('rate', 1).toFixed(2) }}×</span>
+                </div>
+                <el-slider
+                  class="nowheel audioSlider"
+                  :model-value="audioNumber('rate', 1)"
+                  :min="0.5"
+                  :max="2"
+                  :step="0.05"
+                  :disabled="editorReadonly"
+                  :show-tooltip="false"
+                  @update:model-value="(value) => setAudioWidget('rate', Number(value))" />
+              </div>
+              <div class="fieldRow">
+                <div class="sliderHead">
+                  <label class="fieldLabel">{{ translate("音调") }}</label>
+                  <span class="sliderValue">{{ audioNumber('pitch', 1).toFixed(2) }}×</span>
+                </div>
+                <el-slider
+                  class="nowheel audioSlider"
+                  :model-value="audioNumber('pitch', 1)"
+                  :min="0.5"
+                  :max="2"
+                  :step="0.05"
+                  :disabled="editorReadonly"
+                  :show-tooltip="false"
+                  @update:model-value="(value) => setAudioWidget('pitch', Number(value))" />
+              </div>
+              <div class="fieldRow">
+                <div class="sliderHead">
+                  <label class="fieldLabel">{{ translate("音量") }}</label>
+                  <span class="sliderValue">{{ audioNumber('volume', 50) }}</span>
+                </div>
+                <el-slider
+                  class="nowheel audioSlider"
+                  :model-value="audioNumber('volume', 50)"
+                  :min="0"
+                  :max="100"
+                  :step="1"
+                  :disabled="editorReadonly"
+                  :show-tooltip="false"
+                  @update:model-value="(value) => setAudioWidget('volume', Number(value))" />
+              </div>
             </div>
           </div>
 
@@ -3760,6 +4044,25 @@ function goLogin() {
 
 .numberField {
   width: 100%;
+}
+
+/* Audio 音质 sliders: a label + numeric readout head sits over the track. */
+.sliderHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sliderValue {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-regular);
+}
+
+.audioSlider {
+  width: 100%;
+  margin: 6px 6px 0;
 }
 
 .fieldRaw {
