@@ -37,6 +37,9 @@ export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "ar", name: "العربية" }, { code: "fa", name: "فارسی" }, { code: "tr", name: "Türkçe" },
 ];
 const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr };
+/** The en catalog widened to an index signature: the JSON import infers a closed
+ *  object-literal type, which cannot be probed with a runtime string key. */
+const enCatalog: Record<string, string> = en;
 let activeLocale: Locale = "zh-CN";
 const listeners = new Set<(locale: Locale) => void>();
 const formatters = new Map<string, IntlMessageFormat>();
@@ -96,7 +99,12 @@ export function translate(message: string | MessageDescriptor, values?: Record<s
   const id = typeof message === "string" ? message : message.id;
   const parameters = values ?? (typeof message === "string" ? undefined : message.values);
   const catalog = Object.hasOwn(catalogs, language) ? catalogs[language] : undefined;
-  const translated = catalog && Object.hasOwn(catalog, id) && typeof catalog[id] === "string" ? catalog[id] : id;
+  const inCatalog = catalog && Object.hasOwn(catalog, id) && typeof catalog[id] === "string" ? catalog[id] : undefined;
+  // English is the FALLBACK language: a key missing from the active locale
+  // resolves to its en value, never to the raw (Chinese) key, so untranslated
+  // strings read as English instead of leaking source keys (e.g. the model
+  // chip's 默认模型 under a locale that has not translated it yet).
+  const translated = inCatalog ?? (typeof enCatalog[id] === "string" ? enCatalog[id] : id);
   if (!parameters || !Object.keys(parameters).length) return translated;
   const format = (text: string) => {
     const cacheKey = `${language}\0${text}`;

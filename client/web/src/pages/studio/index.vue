@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { translate } from "@dsh-movie/i18n/vue";
 import type { NodeRunStatus, WorkflowGraph, WorkflowGroup, MovieStepResult, MovieStepStatus, MovieStepId, ImportedSkillRef, SkillTarget } from "@dsh-movie/protocol";
 import { FUNCTIONAL_NODES, MOVIE_NODES, slotCompatible, templateById, STYLE_AXES, STYLE_AXIS_LABEL_KEYS, STYLE_OPTIONS, isStyleAxis, parseStylePick, styleOption, type StyleAxis, type StylePick } from "@dsh-movie/protocol";
@@ -1334,6 +1334,15 @@ const textKindHint = computed<string>(() => {
   const key = TEXT_KIND_HINT_KEYS[asString(kind?.value ?? "general")];
   return key === undefined ? "" : translate(key);
 });
+/** Inline editor warning (case B/C guard): the Text Generator has neither an
+ *  instruction nor any incoming link, so a run would invent its own source. */
+const textUngroundedWarning = computed<string>(() => {
+  if (editorClassType.value !== "TextGenerator") return "";
+  const prompt = (editorDraft.value?.widgets ?? []).find((widget): boolean => widget.name === "prompt");
+  if (asString(prompt?.value ?? "").trim() !== "") return "";
+  if ((editorRefChips.value?.length ?? 0) > 0) return "";
+  return translate("既无指令也无上游输入，运行时会自行虚构内容");
+});
 
 /** Sentinel option id that ends every Visual Style axis list (jump to Skills). */
 const STYLE_MORE_SENTINEL = "__more__";
@@ -1494,6 +1503,7 @@ async function runCurrentGraph() {
     ElMessage.warning(translate("画布为空，请先添加节点"));
     return;
   }
+  if (!(await confirmUngroundedText(graph, null))) return;
   runningDemo.value = true;
   paintedCount.value = 0;
   execStatus.reset();
@@ -1539,6 +1549,7 @@ async function runSelection() {
     ElMessage.warning(translate("所选节点不在当前画布中"));
     return;
   }
+  if (!(await confirmUngroundedText(subGraph, null))) return;
   runningDemo.value = true;
   paintedCount.value = 0;
   execStatus.reset();
@@ -1557,6 +1568,46 @@ async function runSelection() {
     ElMessage.error(translate("工作流提交失败"));
   } finally {
     runningDemo.value = false;
+  }
+}
+
+/** Text Generator nodes inside a run scope that would execute UNGROUNDED: an
+ *  empty instruction widget AND no incoming link (neither context prose nor a
+ *  reference image), so the model would invent its own source. Returns display
+ *  names for the pre-run confirm; `ids === null` means the whole graph. */
+function ungroundedTextNodes(graph: WorkflowGraph, ids: ReadonlySet<number> | null): string[] {
+  const incoming = new Set<number>();
+  for (const link of graph.links ?? []) {
+    if (Array.isArray(link) && link.length >= 4) incoming.add(Number(link[3]));
+  }
+  const names: string[] = [];
+  for (const node of graph.nodes) {
+    if (node.type !== "TextGenerator") continue;
+    if (ids !== null && !ids.has(node.id)) continue;
+    const first = node.widgets_values?.[0];
+    const instruction = typeof first === "string" ? first.trim() : "";
+    if (instruction !== "" || incoming.has(node.id)) continue;
+    const title = node.title?.trim() ?? "";
+    names.push(title !== "" ? title : `TextGenerator #${node.id}`);
+  }
+  return names;
+}
+
+/** Pre-run gate: confirm before submitting a scope that contains ungrounded
+ *  Text Generator nodes (case B/C guard). Resolves true when the run may
+ *  proceed; the executor itself stays lenient and backward-compatible. */
+async function confirmUngroundedText(graph: WorkflowGraph, ids: ReadonlySet<number> | null): Promise<boolean> {
+  const names = ungroundedTextNodes(graph, ids);
+  if (names.length === 0) return true;
+  try {
+    await ElMessageBox.confirm(
+      translate("以下文本生成节点既无指令也无上游输入，运行时会自行虚构内容：{0}。仍要运行吗？", { 0: names.join("、") }),
+      translate("无接地文本节点"),
+      { confirmButtonText: translate("仍要运行"), cancelButtonText: translate("取消"), type: "warning" },
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -2698,6 +2749,7 @@ function goLogin() {
                 @update:model-value="(value) => setDraftWidget(index, value)" />
               <span v-else class="fieldRaw">{{ asString(widget.value) }}</span>
             </div>
+            <p v-if="widget.name === 'prompt' && textUngroundedWarning !== ''" class="contentHint contentHintWarn">{{ textUngroundedWarning }}</p>
             <p v-if="widget.name === 'kind' && textKindHint !== ''" class="contentHint">{{ textKindHint }}</p>
             </template>
             </div>
@@ -4294,6 +4346,12 @@ function goLogin() {
   font-size: 12px;
   line-height: 1.5;
   color: var(--el-text-color-placeholder);
+}
+
+// Case B/C guard: the ungrounded Text Generator warning rides the hint style
+// but in warning color so it reads as a problem, not a footnote.
+.contentHintWarn {
+  color: var(--el-color-warning);
 }
 
 // Pick-from-chat dialog (D12b): a scrollable list of recent room media/text.
