@@ -28,6 +28,7 @@ import { useProviders } from "@/composables/useProviders";
 import { buildDemoWorkflow, buildDemoPrompt, findMovieNode } from "@/utils/demoWorkflow";
 import { mergesInputs, routeInputSlotByType, schemaFor, workflowToPrompt, extractRunSelection, type MovieNodeData, type NodeWidgetView, type ContentRef } from "@/canvas/graphMapper";
 import { fetchMediaBlobUrl } from "@/lib/matrixMedia";
+import { clientConfig } from "@/config";
 import { nodeSkin } from "@/canvas/nodeSkin";
 import { previewKind, type TextPreviewKind } from "@/utils/textPreview";
 import type { CanvasToolMode } from "@/canvas/toolContext";
@@ -160,17 +161,30 @@ const appliedGeneratedRefs = new Set<string>();
 watch(execStatus.outputById, (byId) => {
   for (const [id, output] of byId) {
     if (typeof output !== "object" || output === null) continue;
-    const refRaw = (output as Record<string, unknown>).contentRef;
-    if (typeof refRaw !== "object" || refRaw === null) continue;
-    const contentRef = refRaw as ContentRef;
-    if (contentRef.origin !== "generated" || typeof contentRef.uri !== "string" || contentRef.uri === "") continue;
-    const key = `${id}:${contentRef.uri}`;
-    if (roomRole.isHost.value && !appliedGeneratedRefs.has(key)) {
-      appliedGeneratedRefs.add(key);
-      bridge.setNodeMeta(id, { contentRef });
+    const record = output as Record<string, unknown>;
+    const refRaw = record.contentRef;
+    const parsedRef = typeof refRaw === "object" && refRaw !== null ? (refRaw as ContentRef) : undefined;
+    const contentRef = parsedRef !== undefined && parsedRef.origin === "generated" &&
+        typeof parsedRef.uri === "string" && parsedRef.uri !== ""
+      ? parsedRef
+      : undefined;
+    if (contentRef !== undefined) {
+      const key = `${id}:${contentRef.uri}`;
+      if (roomRole.isHost.value && !appliedGeneratedRefs.has(key)) {
+        appliedGeneratedRefs.add(key);
+        bridge.setNodeMeta(id, { contentRef });
+      }
     }
-    if (contentRef.uri.startsWith("mxc://") && !generatedMediaById.value.has(id)) {
-      void fetchMediaBlobUrl(contentRef.uri, auth.accessToken)
+    // Resolve the media to an authenticated blob URL so the editor's
+    // <img>/<video>/<audio> can render it. Prefer the generated contentRef uri;
+    // fall back to a bare mxc artifact (e.g. the Save Output passthrough, which
+    // carries no contentRef because it produces no bytes) so saved audio/video/
+    // image still preview as a native player instead of the raw JSON summary.
+    const refUri = contentRef?.uri ?? "";
+    const bareArtifact = typeof record.artifact === "string" ? record.artifact : "";
+    const mxcUri = refUri.startsWith("mxc://") ? refUri : (bareArtifact.startsWith("mxc://") ? bareArtifact : "");
+    if (mxcUri !== "" && !generatedMediaById.value.has(id)) {
+      void fetchMediaBlobUrl(mxcUri, auth.accessToken)
         .then((blobUrl) => {
           if (!blobUrl) return;
           const next = new Map(generatedMediaById.value);
@@ -938,12 +952,13 @@ const editorParamGroupLabel = computed<string>(() =>
   selectedSchema.value?.family === "generator" ? translate("模型与格式") : translate("内容"),
 );
 
-// ── Audio Generator bespoke editor (layout pass). The generic widget loop is
-//    suppressed for every audio widget (HIDDEN_PARAM_WIDGETS above); these
-//    helpers + dictionaries drive the hand-built 模型与格式 rows, 音效, 音质
-//    sliders, 文本 and 高级 sections. Values bind straight to the node's draft
-//    widgets, so the layout is interactive and persists — but NOTHING here is
-//    wired to the executor yet (no API mapping, no audition endpoint). ──
+// ── Audio Generator bespoke editor. The generic widget loop is suppressed for
+//    every audio widget (HIDDEN_PARAM_WIDGETS above); these helpers +
+//    dictionaries drive the hand-built 模型与格式 rows, 音效 and 音质 sliders.
+//    Values bind straight to the node's draft widgets and persist; the executor
+//    maps them onto the Bailian SpeechSynthesizer call (tts-provider
+//    buildTtsBody). The 试听 button posts the draft values to the gateway
+//    /audition route and plays the returned sample (no graph run needed). ──
 
 interface AudioOption { id: string; labelKey: string }
 
@@ -1014,10 +1029,53 @@ function setAudioWidget(name: string, value: unknown): void {
   setDraftWidget(index, value);
 }
 
-/** Layout pass: the audition endpoint is not wired yet — the button is present
- *  so the design can be verified, and it reports that playback is coming. */
-function auditionVoice(): void {
-  ElMessage.info(translate("试听功能即将上线"));
+/** Audition (试听) playback state: guards against overlapping requests and
+ *  holds the current sample so a repeat click stops the previous one. */
+const auditionBusy = ref(false);
+let auditionAudio: HTMLAudioElement | undefined;
+
+/** Synthesize a fixed sample sentence with the draft widget values on the
+ *  gateway `POST /audition` route (tts-provider `synthesizeAudition`) and play
+ *  the returned audio. 503 = no TTS key configured; any other failure surfaces
+ *  a retry hint. Loopback-trusted like the run submit, so no bearer is sent. */
+async function auditionVoice(): Promise<void> {
+  if (auditionBusy.value) return;
+  auditionBusy.value = true;
+  try {
+    const resp = await fetch(`${clientConfig.gatewayUrl}/audition`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: audioString("model"),
+        voice: audioString("voice"),
+        language: audioString("language"),
+        emotion: audioString("emotion"),
+        role: audioString("role"),
+        instruction: audioString("instruction"),
+        rate: audioNumber("rate", 1),
+        pitch: audioNumber("pitch", 1),
+        volume: audioNumber("volume", 50),
+      }),
+    });
+    if (resp.status === 503) {
+      ElMessage.warning(translate("试听服务未配置"));
+      return;
+    }
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    auditionAudio?.pause();
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    auditionAudio = audio;
+    const release = (): void => URL.revokeObjectURL(url);
+    audio.addEventListener("ended", release);
+    audio.addEventListener("error", release);
+    await audio.play();
+  } catch {
+    ElMessage.error(translate("试听失败，请稍后重试"));
+  } finally {
+    auditionBusy.value = false;
+  }
 }
 
 /** Folded-head one-liners for the audio sections. */
@@ -1047,7 +1105,7 @@ interface EditorSections {
   identity: boolean;
   format: boolean;
   style: boolean;
-  // Audio Generator bespoke sections (layout pass): 音效 / 音质.
+  // Audio Generator bespoke sections: 音效 / 音质.
   sound: boolean;
   quality: boolean;
 }
@@ -1060,8 +1118,8 @@ function defaultOpenSections(): EditorSections {
   const formatRendered = editorParamWidgets.value.length > 0 || editorHasModel.value;
   const styleRendered = editorStyleAxisViews.value.length > 0;
   if ((editorDraft.value?.title.trim() ?? "") === "") return { ...closed, identity: true };
-  // Audio Generator (layout pass): open the model/format row plus the two
-  // creative sections so the design is visible on open.
+  // Audio Generator: open the model/format row plus the two creative sections
+  // so the design is visible on open.
   if (editorIsAudio.value) return { ...closed, format: true, sound: true, quality: true };
   if (!editorHasModel.value && formatRendered) return { ...closed, format: true };
   if (styleRendered) return { ...closed, style: true };
@@ -2475,11 +2533,11 @@ function goLogin() {
                 </el-tag>
               </div>
             </div>
-            <!-- Audio Generator (layout pass): the 音色 / 语言 / 输出格式 rows
-                 live in 模型与格式 beside the model pin. Voice is a single-option
-                 COMBO (only one confirmed-valid id) with a 试听 button; language
-                 is a hint; format is mp3-only. All bind to the node's widgets;
-                 none is wired to the executor yet. -->
+            <!-- Audio Generator: the 音色 / 语言 / 输出格式 rows live in
+                 模型与格式 beside the model pin. Voice is a single-option COMBO
+                 (only one confirmed-valid id) with a 试听 button; language is a
+                 hint; format is mp3-only. All bind to the node's widgets and
+                 reach the API via tts-provider buildTtsBody. -->
             <template v-if="editorIsAudio">
               <div class="fieldRow">
                 <label class="fieldLabel modelLabel">
@@ -2489,6 +2547,7 @@ function goLogin() {
                     text
                     size="small"
                     :disabled="editorReadonly"
+                    :loading="auditionBusy"
                     @click="auditionVoice">
                     {{ translate("试听") }}
                   </el-button>
@@ -2583,10 +2642,11 @@ function goLogin() {
 
           <!-- Audio 音效 (Sound Effects): creative direction presets — 情绪 /
                角色 single-selects plus a free-text 风格指令 that also carries
-               dialect/accent requests. Layout pass: values persist on the
-               node's widgets; the executor mapping onto the API `instruction`
-               (and decision-1 arbitration: a linked text whose type is `prompt`
-               wins, otherwise these settings apply) lands in a later pass. -->
+               dialect/accent requests. Values persist on the node's widgets and
+               the executor expands them into the API `instruction`
+               (tts-provider buildTtsBody); decision-1 arbitration: an
+               axis-tagged linked Text Input wins outright, otherwise these
+               settings apply. -->
           <div v-if="editorIsAudio" class="fieldGroup section">
             <div class="sectionHead" @click="toggleSection('sound')">
               <span class="sectionCaret" :class="{ open: openSections.sound }" aria-hidden="true"></span>
