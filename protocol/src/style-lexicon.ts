@@ -214,6 +214,20 @@ export function isStyleAxis(value: string): value is StyleAxis {
   return (STYLE_AXES as readonly string[]).includes(value)
 }
 
+/**
+ * The OVERALL-direction tag (the Text Input `axis` widget's `prompt` option):
+ * prose that speaks for EVERY axis at once, i.e. the global Layer-0 —
+ * downstream it supersedes the whole style pick of the run's Image/Video
+ * Generator and owns the Audio Generator's synthesis instruction.
+ */
+export const PROMPT_TAG = 'prompt'
+
+/** True when a Text Input `axis` value tags the prose as DIRECTION (the
+ *  overall `prompt` tag or one of the five axes) rather than material. */
+export function isDirectionTag(value: string): boolean {
+  return value === PROMPT_TAG || isStyleAxis(value)
+}
+
 /** Look up one option by axis + id, or `undefined`. */
 export function styleOption(axis: StyleAxis, id: string): StyleOption | undefined {
   return STYLE_OPTIONS[axis].find((option): boolean => option.id === id)
@@ -247,27 +261,40 @@ export function parseStylePick(raw: unknown): StylePick {
  *
  * Layer-0: custom prose bound to axis X supersedes the preset on axis X
  * (non-destructive — the pick stays on the node, the run reports it
- * `superseded`). Layer-1: an included preset whose antonyms appear in ANY
- * custom prose of the run yields a warn-only `axis:optionId` entry. Fragments
- * assemble in fixed axis order; when the block exceeds {@link FRAGMENT_BUDGET}
- * the trailing axes drop (camera first) so the user-adjacent style axes win.
+ * `superseded`); the overall `promptText` (a Text Input tagged `prompt`) is
+ * the GLOBAL Layer-0 — it supersedes EVERY picked preset of the run. The
+ * direction prose itself RIDES the block (overall first, then per-axis custom
+ * prose in axis order), so superseding a preset replaces its fragment with
+ * the user's own words instead of merely deleting it. Layer-1: an included
+ * preset whose antonyms appear in ANY custom prose of the run yields a
+ * warn-only `axis:optionId` entry. Fragments assemble in fixed axis order;
+ * when the block exceeds {@link FRAGMENT_BUDGET} the trailing entries drop
+ * (option fragments first, the overall direction last) so the user's own
+ * prose always wins the budget.
  */
-export function expandStylePick(pick: StylePick, axisTexts: readonly AxisText[]): StyleExpansion {
+export function expandStylePick(pick: StylePick, axisTexts: readonly AxisText[], promptText = ''): StyleExpansion {
   const customByAxis = new Map<StyleAxis, string>()
   for (const entry of axisTexts) {
     const prior = customByAxis.get(entry.axis)
     customByAxis.set(entry.axis, prior === undefined ? entry.text : `${prior}\n${entry.text}`)
   }
-  const allCustom = [...customByAxis.values()].join('\n').toLowerCase()
+  const direction = promptText.trim()
   const superseded: string[] = []
   const warnings: string[] = []
   const fragments: string[] = []
+  // The user's own direction prose rides FIRST: overall, then per-axis.
+  if (direction !== '') fragments.push(direction)
+  for (const axis of STYLE_AXES) {
+    const custom = customByAxis.get(axis)
+    if (custom !== undefined && custom.trim() !== '') fragments.push(custom.trim())
+  }
+  const allCustom = [direction, ...customByAxis.values()].join('\n').toLowerCase()
   for (const axis of STYLE_AXES) {
     const id = pick[axis]
     if (id === undefined) continue
     const option = styleOption(axis, id)
     if (option === undefined) continue
-    if (customByAxis.has(axis)) {
+    if (direction !== '' || customByAxis.has(axis)) {
       superseded.push(id)
       continue
     }

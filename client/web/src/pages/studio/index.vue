@@ -4,7 +4,7 @@ import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { translate } from "@dsh-movie/i18n/vue";
 import type { NodeRunStatus, WorkflowGraph, WorkflowGroup, MovieStepResult, MovieStepStatus, MovieStepId, ImportedSkillRef, SkillTarget } from "@dsh-movie/protocol";
-import { FUNCTIONAL_NODES, MOVIE_NODES, slotCompatible, templateById, STYLE_AXES, STYLE_AXIS_LABEL_KEYS, STYLE_OPTIONS, isStyleAxis, parseStylePick, styleOption, type StyleAxis, type StylePick } from "@dsh-movie/protocol";
+import { FUNCTIONAL_NODES, MOVIE_NODES, slotCompatible, templateById, STYLE_AXES, STYLE_AXIS_LABEL_KEYS, STYLE_OPTIONS, isStyleAxis, parseStylePick, styleOption, PROMPT_TAG, isDirectionTag, type StyleAxis, type StylePick } from "@dsh-movie/protocol";
 import groupChat from "@/components/groupChat.vue";
 import modeSwitcher from "@/components/modeSwitcher.vue";
 import { useAuthStore } from "@/stores/auth";
@@ -1043,9 +1043,59 @@ function audioNumber(name: string, fallback: number): number {
   const parsed = Number(editorDraft.value?.widgets[index]?.value);
   return Number.isFinite(parsed) ? parsed : fallback;
 }
+/** Axis tags of every Text Input linked DIRECTLY into the edited node ("" for
+ *  untagged sources). Direct links only: tag provenance stops at Cache /
+ *  TextGenerator, exactly mirroring the executor's routing; the executor
+ *  honours no node mute, so link presence alone is the run-time truth. */
+function inboundTextInputTags(): string[] {
+  const id = editingNodeId.value;
+  if (id === null) return [];
+  const tags: string[] = [];
+  for (const edge of bridge.flow.getEdges.value) {
+    if (edge.target !== String(id)) continue;
+    const source = bridge.flow.findNode(edge.source)?.data as MovieNodeData | undefined;
+    if (source?.classType !== "TextInput") continue;
+    tags.push(asString(source.widgets.find((widget) => widget.name === "axis")?.value ?? ""));
+  }
+  return tags;
+}
+
+/** True when a Prompt-direction Text Input links into the edited Image/Video
+ *  Generator: at run time its prose supersedes every style preset (global
+ *  Layer-0), so the Visual Style picker would be inert — lock it and say why.
+ *  Legacy per-axis tags supersede ONE axis only, so they do NOT lock. */
+const editorStyleLocked = computed<boolean>(() => {
+  const cls = editorClassType.value;
+  if (cls !== "ImageGenerator" && cls !== "VideoGenerator") return false;
+  return inboundTextInputTags().some((tag) => tag === PROMPT_TAG);
+});
+
+/** True when ANY direction-tagged Text Input (prompt or a legacy axis tag)
+ *  links into the edited Audio Generator: decision-1 arbitration in
+ *  tts-provider buildTtsBody lets such prose own the synthesis instruction
+ *  outright, so Emotion / Role / Style instruction would be inert — lock them
+ *  and say why. (Voice, language hint and Sound Quality survive the
+ *  arbitration and stay editable.) */
+const editorSoundInstructionLocked = computed<boolean>(() => {
+  if (editorClassType.value !== "AudioGenerator") return false;
+  return inboundTextInputTags().some((tag) => isDirectionTag(tag));
+});
+
+/** True when the Sound Effects lock is active AND the selected language
+ *  carries accent prose (en-gb / en-us only): decision-1 arbitration drops
+ *  that prose along with the rest of the editor-assembled instruction, while
+ *  `language_hints` (sent OUTSIDE the arbitration) keeps applying — so the
+ *  Language row stays editable and merely explains its superseded half. */
+const editorAccentSuperseded = computed<boolean>(() => {
+  if (!editorSoundInstructionLocked.value) return false;
+  const language = audioString("language");
+  return language === "en-gb" || language === "en-us";
+});
+
 function setAudioWidget(name: string, value: unknown): void {
   const index = audioWidgetIndex(name);
   if (editorReadonly.value || index < 0) return;
+  if (editorSoundInstructionLocked.value && (name === "emotion" || name === "role" || name === "instruction")) return;
   setDraftWidget(index, value);
 }
 
@@ -1174,7 +1224,7 @@ const styleSummary = computed<string>(() => {
 /** Human labels for the raw widget names shown as row labels. */
 const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
   duration: "时长",
-  axis: "风格轴",
+  axis: "类型",
   text: "文本",
   ratio: "画幅比例",
   resolution: "分辨率",
@@ -1272,6 +1322,7 @@ const editorStyleAxisViews = computed<Array<{ axis: StyleAxis; label: string; op
 
 /** Write one axis selection into the `stylePick` widget ("" clears the axis). */
 function setStyleAxis(axis: StyleAxis, id: string): void {
+  if (editorStyleLocked.value) return;
   const index = editorStylePickIndex.value;
   if (editorReadonly.value || index < 0) return;
   const pick: StylePick = { ...editorStylePick.value };
@@ -1286,9 +1337,21 @@ function setStyleAxis(axis: StyleAxis, id: string): void {
   setDraftWidget(index, Object.keys(ordered).length === 0 ? "" : JSON.stringify(ordered));
 }
 
-/** Translated label of one axis id ("" for the untagged/story choice). */
+/** Translated label of one Type-tag id (the Text Input's `axis` widget):
+ *  material / overall prompt / one of the five direction axes. */
+/** Options for a COMBO row: the schema list PLUS the draft's current value when
+    the schema no longer offers it (legacy Text Input axis tags saved before the
+    two-option reduction, retired model ids, …) — so old graphs display a
+    translated label and can be re-picked cleanly instead of showing a raw id. */
+function comboOptionsOf(widget: NodeWidgetView): readonly string[] {
+  const options = widget.options ?? [];
+  const value = asString(widget.value);
+  return value !== "" && !options.includes(value) ? [...options, value] : options;
+}
+
 function axisLabelOf(axis: string): string {
-  if (axis === "") return translate("（不标注 — 默认叙事文本）");
+  if (axis === "") return translate("素材原文");
+  if (axis === "prompt") return translate("提示词");
   return isStyleAxis(axis) ? translate(STYLE_AXIS_LABEL_KEYS[axis]) : axis;
 }
 
@@ -1333,6 +1396,17 @@ const textKindHint = computed<string>(() => {
   const kind = (editorDraft.value?.widgets ?? []).find((widget): boolean => widget.name === "kind");
   const key = TEXT_KIND_HINT_KEYS[asString(kind?.value ?? "general")];
   return key === undefined ? "" : translate(key);
+});
+/** Role hint for the Text Input's current Type tag: what downstream nodes do
+ *  with the text under each tag (material / overall direction / one axis). */
+const textAxisHint = computed<string>(() => {
+  if (editorClassType.value !== "TextInput") return "";
+  const axis = (editorDraft.value?.widgets ?? []).find((widget): boolean => widget.name === "axis");
+  const value = asString(axis?.value ?? "");
+  if (value === "") return translate("下游将其作为普通叙事素材（上下文／朗读稿）");
+  if (value === "prompt") return `${translate("整体方向：覆盖下游图像/视频节点的全部风格预设；连到音频生成时作为合成指令")} ${translate("链接到图像/视频生成节点时，其全部风格预设将被整体覆盖，选择器随之锁定。")}`;
+  if (isStyleAxis(value)) return translate("仅覆盖下游图像/视频节点该轴的风格预设；连到音频生成时作为合成指令");
+  return "";
 });
 /** Inline editor warning (case B/C guard): the Text Generator has neither an
  *  instruction nor any incoming link, so a run would invent its own source. */
@@ -2686,6 +2760,7 @@ function goLogin() {
                     :label="translate(option.labelKey)"
                     :value="option.id" />
                 </el-select>
+                <p v-if="editorAccentSuperseded" class="contentHint">{{ translate("已链接方向文本将覆盖该语言的口音散文；语言提示本身仍然生效。") }}</p>
               </div>
               <div class="fieldRow">
                 <label class="fieldLabel">{{ translate("输出格式") }}</label>
@@ -2729,7 +2804,7 @@ function goLogin() {
                 :model-value="asString(widget.value)"
                 :disabled="editorReadonly"
                 @update:model-value="(value) => setDraftWidget(index, value)">
-                <el-option v-for="option in widget.options ?? []" :key="option" :label="widgetOptionLabel(widget, option)" :value="option" />
+                <el-option v-for="option in comboOptionsOf(widget)" :key="option" :label="widgetOptionLabel(widget, option)" :value="option" />
               </el-select>
               <el-input-number
                 v-else-if="widget.type === 'INT' || widget.type === 'FLOAT'"
@@ -2751,6 +2826,7 @@ function goLogin() {
             </div>
             <p v-if="widget.name === 'prompt' && textUngroundedWarning !== ''" class="contentHint contentHintWarn">{{ textUngroundedWarning }}</p>
             <p v-if="widget.name === 'kind' && textKindHint !== ''" class="contentHint">{{ textKindHint }}</p>
+            <p v-if="widget.name === 'axis' && textAxisHint !== ''" class="contentHint">{{ textAxisHint }}</p>
             </template>
             </div>
           </div>
@@ -2769,12 +2845,13 @@ function goLogin() {
               <span class="sectionSummary">{{ soundSummary }}</span>
             </div>
             <div v-show="openSections.sound" class="sectionBody">
+              <p v-if="editorSoundInstructionLocked" class="contentHint">{{ translate("已链接方向文本：运行时将接管以下情绪／角色／风格指令；移除该连线以解锁。") }}</p>
               <div class="fieldRow">
                 <label class="fieldLabel">{{ translate("情绪") }}</label>
                 <el-select
                   class="nowheel"
                   :model-value="audioString('emotion')"
-                  :disabled="editorReadonly"
+                  :disabled="editorReadonly || editorSoundInstructionLocked"
                   clearable
                   :placeholder="translate('（不使用预设）')"
                   @update:model-value="(value) => setAudioWidget('emotion', asString(value ?? ''))">
@@ -2787,7 +2864,7 @@ function goLogin() {
                 <el-select
                   class="nowheel"
                   :model-value="audioString('role')"
-                  :disabled="editorReadonly"
+                  :disabled="editorReadonly || editorSoundInstructionLocked"
                   clearable
                   :placeholder="translate('（不使用预设）')"
                   @update:model-value="(value) => setAudioWidget('role', asString(value ?? ''))">
@@ -2805,7 +2882,7 @@ function goLogin() {
                   resize="vertical"
                   :placeholder="translate('例如：使用四川方言、甜美的女声，适当加入语气词、话语标记、轻声叹息等，让朗读更自然、更像真人。')"
                   :model-value="audioString('instruction')"
-                  :disabled="editorReadonly"
+                  :disabled="editorReadonly || editorSoundInstructionLocked"
                   @update:model-value="(value) => setAudioWidget('instruction', value)" />
                 <p class="contentHint">{{ translate("如需指定方言或口音，请直接在指令中写明，例如“用四川话朗读”或“带英式口音”。") }}</p>
               </div>
@@ -2881,6 +2958,7 @@ function goLogin() {
               <span class="sectionSummary">{{ styleSummary }}</span>
             </div>
             <div v-show="openSections.style" class="sectionBody">
+            <p v-if="editorStyleLocked" class="contentHint">{{ translate("已链接提示词方向文本：运行时将覆盖以下全部预设；移除该连线以解锁。") }}</p>
             <div v-for="row in editorStyleAxisViews" :key="row.axis" class="fieldRow">
               <label class="fieldLabel">{{ row.label }}</label>
               <div class="styleSelectWrap">
@@ -2888,7 +2966,7 @@ function goLogin() {
                 class="nowheel"
                 popper-class="stylePickPopper"
                 :model-value="editorStylePick[row.axis] ?? ''"
-                :disabled="editorReadonly"
+                :disabled="editorReadonly || editorStyleLocked"
                 clearable
                 :placeholder="translate('（不使用预设）')"
                 @update:model-value="(value) => onStyleAxisPick(row.axis, asString(value ?? ''))">
@@ -2987,8 +3065,12 @@ function goLogin() {
           </div>
 
           <!-- Row 5: the produced output — read-only; re-run to change it.
-               Phase-9 layout: this block is the Preview. -->
-          <div v-if="!editorIsCache" class="outputBlock">
+               Phase-9 layout: this block is the Preview. SOURCE nodes are
+               excluded: their run artifact is a passthrough of the widget
+               payload the content editor above already shows, so the block
+               would only duplicate it (generators keep it — theirs is the
+               ONLY surface showing the produced artifact). -->
+          <div v-if="!editorIsCache && !editorIsSource" class="outputBlock">
             <div class="outputLabel">
               {{ translate("预览") }}
               <el-button

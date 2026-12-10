@@ -3627,5 +3627,14 @@
   "葡萄牙语": "Portugis",
   "泰语": "Thai",
   "印度尼西亚语": "Indonesia",
-  "越南语": "Vietnam"
+  "越南语": "Vietnam",
+  "素材原文": "Teks sumber",
+  "下游将其作为普通叙事素材（上下文／朗读稿）": "Nod hilir melayankannya sebagai bahan naratif biasa (konteks / skrip bacaan)",
+  "整体方向：覆盖下游图像/视频节点的全部风格预设；连到音频生成时作为合成指令": "Arah keseluruhan: menggantikan semua praset gaya pada nod Imej/Video hilir; menjadi arahan sintesis untuk Audio Generator",
+  "仅覆盖下游图像/视频节点该轴的风格预设；连到音频生成时作为合成指令": "Menggantikan hanya praset gaya paksi ini pada nod Imej/Video hilir; menjadi arahan sintesis untuk Audio Generator",
+  "一段文本混合多个方向时选它；如需仅覆盖单轴，请拆分文本并标注对应轴。": "Pilih ini apabila satu teks mencampur beberapa arah; untuk menggantikan satu paksi sahaja, pisahkan teks dan tag setiap bahagian dengan paksi itu",
+  "链接到图像/视频生成节点时，其全部风格预设将被整体覆盖，选择器随之锁定。": "Semasa tertaut ke node Penjana Imej/Video, semua praset gaya di sana diganti dan pemilihnya dikunci",
+  "已链接提示词方向文本：运行时将覆盖以下全部预设；移除该连线以解锁。": "Teks arah Prompt yang tertaut akan menggantikan semua praset di bawah semasa run; buang pautan itu untuk membuka kunci",
+  "已链接方向文本：运行时将接管以下情绪／角色／风格指令；移除该连线以解锁。": "Teks arah yang tertaut menguasai Emosi / Peranan / Arahan gaya di bawah semasa run; buang pautan itu untuk membuka kunci",
+  "已链接方向文本将覆盖该语言的口音散文；语言提示本身仍然生效。": "Teks arah yang tertaut menggantikan prosa aksen bahasa ini; hint bahasa itu sendiri masih terpakai"
 }

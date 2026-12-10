@@ -33,7 +33,7 @@
  * @module dsh-movie-gateway/movie-executor/adapters
  */
 
-import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, REF_SLOT_TYPE, expandStylePick, isStyleAxis, parseStylePick, slotCompatible, type AxisText, type CacheCard, type CachePiece, type MovieNodeSchema, type StyleAxis } from '@dsh-movie/protocol'
+import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, PROMPT_TAG, REF_SLOT_TYPE, expandStylePick, isStyleAxis, parseStylePick, slotCompatible, type AxisText, type CacheCard, type CachePiece, type MovieNodeSchema, type StyleAxis } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { ModelUnavailableError } from '../errors.ts'
 import {
@@ -170,8 +170,10 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // slot WITH its axis provenance (the source Text Input's `axis` widget),
       // collected per axis here so the Video Generator's Layer-0 supersedence
       // and Layer-1 warning rules see exactly which direction each linked text
-      // speaks for. Untagged sources keep landing in `texts` (today's path).
+      // speaks for. The overall `prompt` tag collects apart (global Layer-0).
+      // Untagged sources keep landing in `texts` (today's path).
       const axisTexts = new Map<StyleAxis, string[]>()
+      const promptTexts: string[] = []
       for (const [key, value] of Object.entries(ctx.inputs)) {
         const slotType = schema.inputs.find((slot): boolean => slot.name === key)?.type
         // The unified REF slot (the Video Generator's single mixed-modality
@@ -197,6 +199,7 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
             const elements = Array.isArray(resolved) ? resolved : [resolved]
             for (const element of elements) {
               if (sourceType !== undefined && slotCompatible(sourceType, 'IMAGE')) refs.push(element)
+              else if (rawAxis === PROMPT_TAG) promptTexts.push(display(element))
               else if (sourceAxis !== undefined) {
                 const bucket = axisTexts.get(sourceAxis)
                 if (bucket === undefined) axisTexts.set(sourceAxis, [display(element)])
@@ -247,11 +250,8 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
           continue
         }
         const list = asLinkList(value)
-        if (list === undefined) {
-          // A single link tuple or a widget literal resolves exactly as before.
-          linked[key] = resolveValue(ctx, value)
-          continue
-        }
+        const single = list === undefined ? asLink(value) : undefined
+        const links = list ?? (single === undefined ? [] : [single])
         // A VARIADIC slot (several links) resolves element-wise in link-creation
         // order. How it composes depends on the slot TYPE:
         //  - TEXT (or a TEXT subtype / wildcard) joins into ONE `\n\n`-separated
@@ -260,6 +260,40 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
         //    the provider consumes each reference by role and never stringifies a
         //    URL into the prompt (e.g. an Image Generator's several input images).
         const textual = slotType === 'TEXT' || slotType === 'SCRIPT' || slotType === '*' || slotType === undefined
+        // Tag-aware routing (media generators only): a linked Text Input that
+        // carries a TYPE tag is DIRECTION prose, not material — it must not
+        // dilute the slot's plain text (which a non-empty `prompt` widget would
+        // clobber outright). Other consumers (TextGenerator context, Cache,
+        // SaveOutput) keep today's tag-blind join: for them every linked text
+        // is material. Provenance through a Cache is intentionally lost (the
+        // Cache card store has no axis of its own).
+        if (textual && links.length > 0 && (schema.classType === 'ImageGenerator' || schema.classType === 'VideoGenerator')) {
+          const plain: string[] = []
+          for (const link of links) {
+            const rawAxis = ctx.linkSourceWidget?.(link[0], 'axis')
+            const resolved = ctx.resolve(link[0], link[1])
+            // A variadic-output source (Cache) delivers an ordered ARRAY through
+            // one link; route each element by the same provenance rule.
+            const elements = Array.isArray(resolved) ? resolved : [resolved]
+            for (const element of elements) {
+              const shown = display(element)
+              if (shown === '') continue
+              if (rawAxis === PROMPT_TAG) promptTexts.push(shown)
+              else if (rawAxis !== undefined && isStyleAxis(rawAxis)) {
+                const bucket = axisTexts.get(rawAxis)
+                if (bucket === undefined) axisTexts.set(rawAxis, [shown])
+                else bucket.push(shown)
+              } else plain.push(shown)
+            }
+          }
+          if (plain.length > 0) linked[key] = plain.join('\n\n')
+          continue
+        }
+        if (list === undefined) {
+          // A single link tuple or a widget literal resolves exactly as before.
+          linked[key] = resolveValue(ctx, value)
+          continue
+        }
         linked[key] = textual ? resolveSlotText(ctx, value) : resolveSlotValues(ctx, value)
       }
       // An EMPTY prompt widget must not clobber a linked prompt slot. The media
@@ -270,18 +304,21 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // of blanking it.
       const inputs: Record<string, unknown> = { ...linked, resolved: sections, ...(prompt === '' ? {} : { prompt }) }
       // Phase-9 style lexicon (media generators): expand the node's `stylePick`
-      // presets against this run's axis-bound custom prose. Layer-0: prose on
-      // axis X supersedes the preset on axis X (reported, not destructive).
-      // Layer-1: antonym collisions yield warn-only `axis:optionId` entries.
-      // The direction block rides `styleLexicon`, appended AFTER the user's
-      // prose by the media provider's prompt assembly.
+      // presets against this run's direction prose. Layer-0: prose on axis X
+      // supersedes the preset on axis X, and an overall `prompt`-tagged text
+      // supersedes the WHOLE pick (global Layer-0); the prose itself rides the
+      // block, so a superseded preset is replaced by the user's words, not
+      // merely deleted (reported via `superseded`, non-destructive). Layer-1:
+      // antonym collisions yield warn-only `axis:optionId` entries. The
+      // direction block rides `styleLexicon`, appended AFTER the user's
+      // material by the media provider's prompt assembly.
       let styleSuperseded: readonly string[] | undefined
       let styleWarnings: readonly string[] | undefined
       if (schema.classType === 'VideoGenerator' || schema.classType === 'ImageGenerator') {
         const custom: AxisText[] = [...axisTexts.entries()]
           .filter(([, list]): boolean => list.some((entry): boolean => entry !== ''))
           .map(([axis, list]): AxisText => ({ axis, text: list.join('\n\n') }))
-        const expansion = expandStylePick(parseStylePick(ctx.inputs['stylePick']), custom)
+        const expansion = expandStylePick(parseStylePick(ctx.inputs['stylePick']), custom, promptTexts.join('\n\n'))
         if (expansion.fragment !== '') inputs['styleLexicon'] = expansion.fragment
         if (expansion.superseded.length > 0) styleSuperseded = expansion.superseded
         if (expansion.warnings.length > 0) styleWarnings = expansion.warnings

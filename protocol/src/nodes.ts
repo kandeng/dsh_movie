@@ -218,6 +218,26 @@ export const MOVIE_NODES: readonly MovieNodeSchema[] = [
  * the only forward registry primitives. Legacy step nodes above remain as
  * deprecated, still-executable aliases for one phase (D1).
  */
+/**
+ * The three media sources are IDENTICAL modulo modality (one payload widget in,
+ * one typed artifact out): the output type MUST stay statically declared per
+ * classType (link validation, adapter routing and the editor's drag rules all
+ * read the schema), so they share one factory instead of one merged node.
+ */
+function mediaSource(modality: Exclude<NodeModality, 'text'>, displayName: string, description: string): MovieNodeSchema {
+  return {
+    classType: `${modality[0]!.toUpperCase()}${modality.slice(1)}Input`,
+    displayName,
+    description,
+    category: 'movie/source',
+    family: 'source',
+    modality,
+    inputs: [],
+    outputs: [{ name: modality, type: modality.toUpperCase() }],
+    widgets: [{ name: modality, type: 'STRING', default: '' }],
+  }
+}
+
 export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
   // ── sources: payload widget in, one typed artifact out ──
   {
@@ -234,50 +254,30 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     // into a source redundant.)
     inputs: [],
     outputs: [{ name: 'text', type: 'TEXT' }],
-    // `axis` tags WHICH direction axis this prose speaks for (the style
-    // lexicon's Layer-0 provenance): a Text Input pinned to `style` supersedes
-    // the downstream Video Generator's selected `style` preset for that run.
-    // Empty = plain story/context prose (the default, today's behavior).
+    // `axis` is the Text Input's TYPE tag — WHICH role this prose plays in the
+    // graph (the style lexicon's provenance primitive), kept deliberately
+    // BINARY so the choice stays graspable: my material, or my direction?
+    //  - '' (Source material, default): plain story/context prose;
+    //  - 'prompt': OVERALL direction — supersedes EVERY style preset on the
+    //    downstream Image/Video Generator for that run (global Layer-0; while
+    //    such a link exists the Studio locks that generator's Visual Style
+    //    picker and says why), and owns the Audio Generator's synthesis
+    //    instruction outright.
+    // Legacy per-axis values ('style' | 'palette' | 'composition' | 'rhythm' |
+    // 'camera') are NO LONGER OFFERED but stay EXECUTABLE: the executor and
+    // expandStylePick still honour them for graphs saved before the reduction,
+    // and the Studio renders them as a conditional legacy option.
     // APPENDED after `text` so saved graphs' positional widgets_values keep
-    // their meaning.
+    // their meaning; option VALUES are stored strings, so shrinking the list
+    // never shifts a saved graph's selection.
     widgets: [
       { name: 'text', type: 'STRING', multiline: true, default: '' },
-      { name: 'axis', type: 'COMBO', options: ['', 'style', 'palette', 'composition', 'rhythm', 'camera'], default: '' },
+      { name: 'axis', type: 'COMBO', options: ['', 'prompt'], default: '' },
     ],
   },
-  {
-    classType: 'ImageInput',
-    displayName: 'Image Input',
-    description: 'Provide a raw image (upload, annotated screenshot, asset reference).',
-    category: 'movie/source',
-    family: 'source',
-    modality: 'image',
-    inputs: [],
-    outputs: [{ name: 'image', type: 'IMAGE' }],
-    widgets: [{ name: 'image', type: 'STRING', default: '' }],
-  },
-  {
-    classType: 'VideoInput',
-    displayName: 'Video Input',
-    description: 'Provide a raw video clip reference to the graph.',
-    category: 'movie/source',
-    family: 'source',
-    modality: 'video',
-    inputs: [],
-    outputs: [{ name: 'video', type: 'VIDEO' }],
-    widgets: [{ name: 'video', type: 'STRING', default: '' }],
-  },
-  {
-    classType: 'AudioInput',
-    displayName: 'Audio Input',
-    description: 'Provide a raw audio (sound / BGM) reference to the graph.',
-    category: 'movie/source',
-    family: 'source',
-    modality: 'audio',
-    inputs: [],
-    outputs: [{ name: 'audio', type: 'AUDIO' }],
-    widgets: [{ name: 'audio', type: 'STRING', default: '' }],
-  },
+  mediaSource('image', 'Image Input', 'Provide a raw image (upload, annotated screenshot, asset reference).'),
+  mediaSource('video', 'Video Input', 'Provide a raw video clip reference to the graph.'),
+  mediaSource('audio', 'Audio Input', 'Provide a raw audio (sound / BGM) reference to the graph.'),
   // ── generators: optional typed inputs, one typed artifact out ──
   {
     classType: 'TextGenerator',

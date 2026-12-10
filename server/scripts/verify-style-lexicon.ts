@@ -17,7 +17,10 @@
  *  - expandStylePick assembly: fragments join in fixed axis order AFTER the
  *    user's prose (the adapter appends the block last);
  *  - Layer-0: custom prose bound to axis X supersedes the preset on axis X
- *    (reported, non-destructive) while other axes keep injecting;
+ *    (reported, non-destructive) while other axes keep injecting; the prose
+ *    itself rides the block (superseding replaces, not deletes);
+ *  - global Layer-0: an overall `prompt`-tagged text supersedes EVERY picked
+ *    preset and rides the block ahead of per-axis prose;
  *  - Layer-1: an antonym appearing in ANY custom prose yields a warn-only
  *    `axis:optionId` entry WITHOUT suppressing the fragment;
  *  - budget: an over-long assembly drops trailing axes (camera first) until it
@@ -29,9 +32,11 @@
 
 import {
   FRAGMENT_BUDGET,
+  PROMPT_TAG,
   STYLE_AXES,
   STYLE_OPTIONS,
   expandStylePick,
+  isDirectionTag,
   isStyleAxis,
   parseStylePick,
   styleOption,
@@ -110,6 +115,36 @@ check(
   merged.superseded.length === 0 && merged.fragment.includes('handheld'),
   JSON.stringify(merged),
 )
+check(
+  'Layer-0: the custom prose itself rides the block (superseding replaces the fragment, not deletes it)',
+  merged.fragment.startsWith('first custom line; second axis text;'),
+  merged.fragment,
+)
+
+// ── 4b. global Layer-0: the overall `prompt` tag ──
+
+check(
+  'isDirectionTag accepts the prompt tag and the five axes, rejects material and unknown tags',
+  isDirectionTag(PROMPT_TAG) && STYLE_AXES.every((axis): boolean => isDirectionTag(axis)) && !isDirectionTag('') && !isDirectionTag('lighting') && !isStyleAxis(PROMPT_TAG),
+)
+const global0 = expandStylePick({ style: 'documentary', camera: 'handheld' }, [], 'moody neon night overall')
+check(
+  'global Layer-0: prompt-tagged prose supersedes EVERY picked preset (fixed axis order)',
+  global0.superseded.join(',') === 'documentary,handheld',
+  JSON.stringify(global0.superseded),
+)
+check(
+  'global Layer-0: the overall direction rides the block alone (no preset fragment survives)',
+  global0.fragment === 'moody neon night overall',
+  global0.fragment,
+)
+const mixedGlobal = expandStylePick({ camera: 'handheld' }, [{ axis: 'style', text: 'per-axis line' }], 'overall line')
+check(
+  'global Layer-0: overall direction rides BEFORE per-axis prose; the remaining preset still supersedes',
+  mixedGlobal.fragment === 'overall line; per-axis line' && mixedGlobal.superseded.join(',') === 'handheld',
+  JSON.stringify(mixedGlobal),
+)
+check('global Layer-0: an empty prompt text changes nothing (two-arg call parity)', expandStylePick({ style: 'documentary' }, [], '').fragment === expandStylePick({ style: 'documentary' }, []).fragment)
 
 // ── 5. Layer-1: warn-only lexical collision ──
 

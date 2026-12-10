@@ -3627,5 +3627,14 @@
   "葡萄牙语": "Portuguese",
   "泰语": "Thai",
   "印度尼西亚语": "Indonesian",
-  "越南语": "Vietnamese"
+  "越南语": "Vietnamese",
+  "素材原文": "Source material",
+  "下游将其作为普通叙事素材（上下文／朗读稿）": "Tinatrato ito ng mga downstream node bilang plain narrative material (context / binibigkas na script)",
+  "整体方向：覆盖下游图像/视频节点的全部风格预设；连到音频生成时作为合成指令": "Overall direction: nilalampasan ang lahat ng style preset sa downstream Image/Video nodes; napupunta sa Audio Generator bilang synthesis instruction",
+  "仅覆盖下游图像/视频节点该轴的风格预设；连到音频生成时作为合成指令": "Nilalampasan lamang ang style preset ng axis na ito sa downstream Image/Video nodes; napupunta sa Audio Generator bilang synthesis instruction",
+  "一段文本混合多个方向时选它；如需仅覆盖单轴，请拆分文本并标注对应轴。": "Piliin ito kapag pinaghahalo ng isang teksto ang ilang direction; para lampasan ang isang axis lamang, hatiin ang teksto at i-tag ang bawat bahagi sa axis na iyon",
+  "链接到图像/视频生成节点时，其全部风格预设将被整体覆盖，选择器随之锁定。": "Habang nakalink sa Image/Video Generator node, lahat ng style preset doon ay nilalampasan at naka-lock ang picker nito",
+  "已链接提示词方向文本：运行时将覆盖以下全部预设；移除该连线以解锁。": "Ang nakalink na Prompt-direction text ay lalampasan sa lahat ng preset sa ibaba kapag run; alisin ang link na iyon para ma-unlock",
+  "已链接方向文本：运行时将接管以下情绪／角色／风格指令；移除该连线以解锁。": "Ang nakalink na direction text ang mamamahala sa Emotion / Role / Style instruction sa ibaba kapag run; alisin ang link na iyon para ma-unlock",
+  "已链接方向文本将覆盖该语言的口音散文；语言提示本身仍然生效。": "Ang nakalink na direction text ay nilalampasan ang accent prose ng wikang ito; ang language hint mismo ay nananatiling bisa"
 }

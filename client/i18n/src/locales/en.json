@@ -3783,5 +3783,14 @@
   "无声": "No sound",
   "更多预设…": "More presets…",
   "与画面同步的音轨": "Soundtrack synced to the picture",
-  "保存失败，请稍后重试": "Save failed; please retry later"
+  "保存失败，请稍后重试": "Save failed; please retry later",
+  "素材原文": "Source material",
+  "下游将其作为普通叙事素材（上下文／朗读稿）": "Downstream nodes treat it as plain narrative material (context / spoken script).",
+  "整体方向：覆盖下游图像/视频节点的全部风格预设；连到音频生成时作为合成指令": "Overall direction: supersedes every style preset on downstream Image/Video nodes; feeds the Audio Generator as its synthesis instruction.",
+  "仅覆盖下游图像/视频节点该轴的风格预设；连到音频生成时作为合成指令": "Supersedes only this axis's style preset on downstream Image/Video nodes; feeds the Audio Generator as its synthesis instruction.",
+  "一段文本混合多个方向时选它；如需仅覆盖单轴，请拆分文本并标注对应轴。": "Choose it when one text mixes several directions; to supersede a single axis only, split the text and tag each part with that axis.",
+  "链接到图像/视频生成节点时，其全部风格预设将被整体覆盖，选择器随之锁定。": "While linked to an Image/Video Generator, every style preset there is superseded and its Visual Style picker locks.",
+  "已链接提示词方向文本：运行时将覆盖以下全部预设；移除该连线以解锁。": "A linked Prompt-direction text supersedes every preset below at run time; remove that link to unlock.",
+  "已链接方向文本：运行时将接管以下情绪／角色／风格指令；移除该连线以解锁。": "A linked direction text owns the Emotion / Role / Style instruction below at run time; remove that link to unlock.",
+  "已链接方向文本将覆盖该语言的口音散文；语言提示本身仍然生效。": "The linked direction text supersedes this language's accent prose; the language hint itself still applies."
 }
