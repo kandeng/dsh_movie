@@ -212,6 +212,40 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
           if (refs.length > 0) linked['image'] = refs
           continue
         }
+        // Audio Generator (mechanism pass): its variadic TEXT slot carries TWO
+        // roles — an UNTAGGED source is the SCRIPT to speak, while a Text Input
+        // carrying an `axis` tag is direction prose (a "prompt"-type text) that
+        // owns the synthesis instruction (decision-1 arbitration, the audio
+        // cousin of the Video Generator's Layer-0 supersedence). Collect the
+        // two roles separately so the TTS provider never has to guess from
+        // paragraph order.
+        if (schema.classType === 'AudioGenerator' && (slotType === 'TEXT' || slotType === undefined)) {
+          const single = asLink(value)
+          const links = asLinkList(value) ?? (single === undefined ? [] : [single])
+          const scripts: string[] = []
+          const directions: string[] = []
+          for (const link of links) {
+            const resolved = ctx.resolve(link[0], link[1])
+            const rawAxis = ctx.linkSourceWidget?.(link[0], 'axis')
+            const tagged = rawAxis !== undefined && rawAxis.trim() !== ''
+            // A variadic-output source (Cache) delivers an ordered ARRAY through
+            // one link; route each element by the same provenance rule.
+            const elements = Array.isArray(resolved) ? resolved : [resolved]
+            for (const element of elements) {
+              const shown = display(element)
+              if (shown === '') continue
+              if (tagged) directions.push(shown)
+              else scripts.push(shown)
+            }
+          }
+          if (links.length === 0 && value !== undefined && value !== null) {
+            const literal = display(resolveValue(ctx, value))
+            if (literal !== '') scripts.push(literal)
+          }
+          if (scripts.length > 0) linked[key] = scripts.join('\n\n')
+          if (directions.length > 0) linked['styleProse'] = directions.join('\n\n')
+          continue
+        }
         const list = asLinkList(value)
         if (list === undefined) {
           // A single link tuple or a widget literal resolves exactly as before.

@@ -18,10 +18,18 @@
  *        body   `{ model, input: { text, voice, format, sample_rate, instruction? } }`
  *        →      `{ output: { audio: { url?, data? }, finish_reason }, usage } }`
  *
- * The two inbound TEXT references (raw story + sound-style prompt) arrive
- * merged into one `\n\n`-joined `prompt` (the node is `mergeInputs`); the first
- * paragraph becomes the spoken `text` and any remainder becomes the free-style
- * `instruction` that colours emotion/character/pacing.
+ * The node's editor widgets drive the call (mechanism pass): `voice` /
+ * `format` override the env defaults, `language` maps onto `language_hints[0]`
+ * (en-gb / en-us both hint `en` and contribute an accent sentence), `emotion` /
+ * `role` presets expand into instruction prose, and `rate` / `pitch` / `volume`
+ * pass through as the physical voice features. Seed / AIGC tag are dropped by
+ * decision and Markdown-filter / hot-fix stay at their API defaults (never
+ * sent), so none of them appear here.
+ *
+ * Instruction ownership (decision 1): a linked Text Input carrying an `axis`
+ * tag arrives as `styleProse` and WINS outright; otherwise the instruction is
+ * assembled from the editor settings. Untagged linked texts are the spoken
+ * script (`prompt`).
  *
  * The provider is **config-gated**: {@link ttsConfigFromEnv} returns `undefined`
  * unless an API key is present, so a key-less deployment keeps the legacy
@@ -124,30 +132,95 @@ function text(value: unknown): string | undefined {
   return undefined
 }
 
-/** Assemble the merged textual prompt from a generator node's inputs. */
-function promptOf(inputs: Record<string, unknown>): string {
-  const parts: string[] = []
-  for (const key of ['prompt', 'skill', 'skills']) {
-    const value = text(inputs[key])
-    if (value !== undefined) parts.push(value)
-  }
-  if (parts.length === 0) {
-    const resolved = text(inputs['resolved'])
-    if (resolved !== undefined) parts.push(resolved)
-  }
-  return parts.join('\n\n').trim()
+/** Language id (editor) → API `language_hints[0]`; the split English options
+ *  both hint `en` (the accent rides in the instruction instead). `auto` and
+ *  unknown ids omit the hint entirely. */
+const LANGUAGE_HINT_BY_ID: Record<string, string> = {
+  zh: 'zh', 'en-gb': 'en', 'en-us': 'en', ja: 'ja', ko: 'ko', fr: 'fr', de: 'de',
+  ru: 'ru', es: 'es', it: 'it', ar: 'ar', pt: 'pt', th: 'th', id: 'id', vi: 'vi',
+}
+/** Accent sentence for the split English options (instruction prose). */
+const ACCENT_PROSE_BY_ID: Record<string, string> = {
+  'en-gb': 'British English accent',
+  'en-us': 'American English accent',
+}
+/** 音效 emotion preset → instruction prose. */
+const EMOTION_PROSE_BY_ID: Record<string, string> = {
+  calm: 'calm and unhurried delivery',
+  gentle: 'gentle, warm tone',
+  passionate: 'passionate, high-energy delivery',
+  sad: 'sad, mournful tone',
+  tense: 'tense, suspenseful pacing',
+}
+/** 音效 role preset → instruction prose. */
+const ROLE_PROSE_BY_ID: Record<string, string> = {
+  narration: 'documentary-style narration',
+  radio: 'radio-host presentation',
+  documentary: 'documentary narrator voice',
+  news: 'news-anchor diction',
+  audiobook: 'audiobook storytelling',
+  ad: 'punchy advertising voice-over',
+}
+
+/** Clamp a numeric widget into the API-accepted range. */
+function clamp(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+}
+
+/** The synthesis request body this provider posts. */
+export interface TtsRequest {
+  model: string
+  input: Record<string, unknown>
 }
 
 /**
- * Split the merged prompt into (spoken text, style instruction).
- * The Audio Generator merges its inbound TEXT links `\n\n`-joined in link
- * order (story first, style second), so the first paragraph is what should be
- * *spoken* and everything after it describes *how* to speak it.
+ * Map the Audio Generator's editor widgets onto the SpeechSynthesizer body.
+ * Pure (no I/O) so the mapping is unit-checkable without a network.
+ * @param inputs - the resolved node inputs (widgets + linked slots).
+ * @param config - the resolved TTS config (env defaults).
+ * @returns the request body; `text` is added by the caller.
  */
-function splitTextAndInstruction(prompt: string): { text: string; instruction?: string } {
-  const [first, ...rest] = prompt.split(/\n{2,}/)
-  const instruction = rest.join(' ').trim()
-  return { text: (first ?? '').trim(), ...(instruction === '' ? {} : { instruction }) }
+export function buildTtsBody(inputs: Record<string, unknown>, config: TtsModelConfig): TtsRequest {
+  const model = text(inputs['model']) ?? config.defaultModel
+  const language = text(inputs['language']) ?? 'auto'
+  const hint = LANGUAGE_HINT_BY_ID[language]
+  // Decision-1 arbitration: an axis-tagged linked text (`styleProse`) owns the
+  // instruction outright; otherwise the editor settings assemble it.
+  let instruction = text(inputs['styleProse'])
+  if (instruction === undefined) {
+    const pieces: string[] = []
+    const accent = ACCENT_PROSE_BY_ID[language]
+    if (accent !== undefined) pieces.push(accent)
+    const emotion = EMOTION_PROSE_BY_ID[text(inputs['emotion']) ?? '']
+    if (emotion !== undefined) pieces.push(emotion)
+    const role = ROLE_PROSE_BY_ID[text(inputs['role']) ?? '']
+    if (role !== undefined) pieces.push(role)
+    const skill = text(inputs['skill']) ?? text(inputs['skills'])
+    if (skill !== undefined) pieces.push(skill)
+    const free = text(inputs['instruction'])
+    if (free !== undefined) pieces.push(free)
+    if (pieces.length > 0) instruction = pieces.join('\n')
+  }
+  const nodeFormat = text(inputs['format'])
+  const format = nodeFormat !== undefined && MIME_BY_FORMAT[nodeFormat] !== undefined ? nodeFormat : config.format
+  return {
+    model,
+    input: {
+      voice: text(inputs['voice']) ?? config.voice,
+      format,
+      sample_rate: config.sampleRate,
+      rate: clamp(Number(inputs['rate'] ?? 1), 0.5, 2, 1),
+      pitch: clamp(Number(inputs['pitch'] ?? 1), 0.5, 2, 1),
+      volume: Math.round(clamp(Number(inputs['volume'] ?? 50), 0, 100, 50)),
+      ...(hint === undefined ? {} : { language_hints: [hint] }),
+      ...(instruction === undefined ? {} : { instruction }),
+    },
+  }
+}
+
+/** The spoken script: untagged linked texts, falling back to `resolved`. */
+function spokenTextOf(inputs: Record<string, unknown>): string {
+  return text(inputs['prompt']) ?? text(inputs['resolved']) ?? ''
 }
 
 /** The SpeechSynthesizer response envelope this provider reads. */
@@ -157,6 +230,105 @@ interface TtsEnvelope {
   request_id?: string
   code?: string
   message?: string
+}
+
+/** The downloaded synthesis result shared by `generate` and the audition. */
+export interface TtsSynthesisResult {
+  /** The encoded audio bytes. */
+  bytes: Uint8Array
+  /** The MIME type matching the body's `format`. */
+  mime: string
+  /** The audio encoding actually requested. */
+  format: string
+}
+
+/**
+ * POST one SpeechSynthesizer body and download the audio. The single
+ * round-trip shared by node execution (`generate`) and the editor audition.
+ * @param config - the resolved TTS config (base URL + key).
+ * @param body - the request body (`input.text` must already be set).
+ * @param logger - diagnostics sink.
+ * @param label - caller label for the log lines (e.g. the node class type).
+ * @param signal - optional abort signal.
+ * @returns the audio bytes plus their mime/format.
+ */
+export async function synthesizeSpeech(
+  config: TtsModelConfig,
+  body: TtsRequest,
+  logger: TtsProviderLogger,
+  label: string,
+  signal?: AbortSignal,
+): Promise<TtsSynthesisResult> {
+  const url = `${config.baseUrl}${TTS_PATH}`
+  const format = String(body.input['format'] ?? config.format)
+  let envelope: TtsEnvelope
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(signal === undefined ? {} : { signal }),
+    })
+    envelope = (await response.json()) as TtsEnvelope
+    if (!response.ok || envelope.output?.audio === undefined) {
+      throw new Error(`HTTP ${response.status} ${envelope.code ?? ''} ${envelope.message ?? ''}`.trim())
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    logger.warn('[movie-executor] %s tts synthesis failed (model %s): %s', label, body.model, message)
+    throw new Error(`tts generation failed: ${message}`)
+  }
+
+  const audio = envelope.output?.audio ?? {}
+  const characters = envelope.usage?.characters
+  logger.info(
+    '[movie-executor] %s tts ok (model %s, request %s, characters %s)',
+    label,
+    body.model,
+    envelope.request_id ?? '?',
+    characters ?? '?',
+  )
+
+  // Prefer the 24h signed URL; fall back to inline base64 audio bytes.
+  let bytes: Uint8Array
+  if (audio.url) {
+    const response = await fetch(audio.url, ...(signal === undefined ? [] : [{ signal }]))
+    if (!response.ok) throw new Error(`tts audio download failed: HTTP ${response.status}`)
+    bytes = new Uint8Array(await response.arrayBuffer())
+  } else if (audio.data) {
+    bytes = new Uint8Array(Buffer.from(audio.data, 'base64'))
+  } else {
+    throw new Error('tts response carried neither audio.url nor audio.data')
+  }
+  return { bytes, mime: MIME_BY_FORMAT[format] ?? 'application/octet-stream', format }
+}
+
+/** Fixed audition sentence for the split English options. */
+const AUDITION_TEXT_EN = 'Hello, this is a voice audition sample. The quick brown fox jumps over the lazy dog.'
+/** Fixed audition sentence for every other language setting (incl. auto/zh). */
+const AUDITION_TEXT_ZH = '你好，这是一段试听示例。声音的自然度和情感表现力，都可以通过风格指令进一步调整。'
+
+/**
+ * Synthesize the editor's 试听 (audition) sample: a fixed sentence spoken with
+ * the draft widget values, so the user hears voice + language + style + the
+ * physical sliders without running the graph. `inputs` uses the same widget
+ * names as the Audio Generator (voice/language/emotion/role/instruction/rate/
+ * pitch/volume), so {@link buildTtsBody} does the mapping unchanged.
+ * @param config - the resolved TTS config.
+ * @param inputs - the editor's draft widget values.
+ * @param logger - diagnostics sink.
+ * @param signal - optional abort signal.
+ */
+export async function synthesizeAudition(
+  config: TtsModelConfig,
+  inputs: Record<string, unknown>,
+  logger: TtsProviderLogger,
+  signal?: AbortSignal,
+): Promise<TtsSynthesisResult> {
+  const language = text(inputs['language']) ?? 'auto'
+  const body = buildTtsBody(inputs, config)
+  body.input['text'] = language === 'en-gb' || language === 'en-us' ? AUDITION_TEXT_EN : AUDITION_TEXT_ZH
+  return synthesizeSpeech(config, body, logger, 'audition', signal)
 }
 
 /**
@@ -180,68 +352,18 @@ export function createTtsProvider(config: TtsModelConfig, logger: TtsProviderLog
           `Pick a '-tts-' model in the editor.`,
         )
       }
-      const prompt = promptOf(inputs)
-      if (prompt === '') throw new Error(`${classType}: no text input linked — nothing to synthesize`)
-      const { text: spoken, instruction } = splitTextAndInstruction(prompt)
-
-      const body = {
-        model,
-        input: {
-          text: spoken,
-          voice: config.voice,
-          format: config.format,
-          sample_rate: config.sampleRate,
-          ...(instruction === undefined ? {} : { instruction }),
-        },
-      }
-      const url = `${config.baseUrl}${TTS_PATH}`
-      let envelope: TtsEnvelope
-      try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Authorization': `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          ...(hooks?.signal === undefined ? {} : { signal: hooks.signal }),
-        })
-        envelope = (await response.json()) as TtsEnvelope
-        if (!response.ok || envelope.output?.audio === undefined) {
-          throw new Error(`HTTP ${response.status} ${envelope.code ?? ''} ${envelope.message ?? ''}`.trim())
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        logger.warn('[movie-executor] %s tts synthesis failed (model %s): %s', classType, model, message)
-        throw new Error(`tts generation failed: ${message}`)
-      }
-
-      const audio = envelope.output?.audio ?? {}
-      const characters = envelope.usage?.characters
-      logger.info(
-        '[movie-executor] %s tts ok (model %s, request %s, characters %s)',
-        classType,
-        model,
-        envelope.request_id ?? '?',
-        characters ?? '?',
-      )
-
-      // Prefer the 24h signed URL; fall back to inline base64 audio bytes.
-      let bytes: Uint8Array
-      if (audio.url) {
-        const response = await fetch(audio.url, ...(hooks?.signal === undefined ? [] : [{ signal: hooks.signal }]))
-        if (!response.ok) throw new Error(`tts audio download failed: HTTP ${response.status}`)
-        bytes = new Uint8Array(await response.arrayBuffer())
-      } else if (audio.data) {
-        bytes = new Uint8Array(Buffer.from(audio.data, 'base64'))
-      } else {
-        throw new Error('tts response carried neither audio.url nor audio.data')
-      }
-
-      const filename = `dsh-movie-tts-${Date.now()}.${config.format}`
+      const spoken = spokenTextOf(inputs)
+      if (spoken === '') throw new Error(`${classType}: no text input linked — nothing to synthesize`)
+      const body = buildTtsBody(inputs, config)
+      body.input['text'] = spoken
+      const { bytes, mime, format } = await synthesizeSpeech(config, body, logger, classType, hooks?.signal)
+      const filename = `dsh-movie-tts-${Date.now()}.${format}`
       return {
-        artifact: audio.url ?? filename,
+        artifact: filename,
         media: 'audio',
         bytes,
         filename,
-        mime: MIME_BY_FORMAT[config.format] ?? 'application/octet-stream',
+        mime,
       }
     },
   }

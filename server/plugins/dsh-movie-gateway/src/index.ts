@@ -32,7 +32,7 @@ import { cannedMediaProvider, createRoutingMediaProvider } from './movie-executo
 import { LlmTextAgent } from './movie-executor/llm-text.ts'
 import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-provider.ts'
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
-import { createAudioRoutingProvider, createTtsProvider, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
+import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
 import { createBailianImageProvider, imageConfigFromEnv } from './movie-executor/bailian-image-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import { backendForModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
@@ -508,6 +508,14 @@ export function apply(ctx: Context, config: Config): void {
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
+        // Audio Generator editor 试听: wire the audition seam only when a
+        // Bailian TTS key is configured (ttsConfig present); otherwise the
+        // route stays absent and answers 503 so the Studio button reports the
+        // feature is unconfigured rather than silently failing.
+        ...(ttsConfig === undefined ? {} : {
+          audition: (params: Record<string, unknown>): Promise<{ bytes: Uint8Array; mime: string }> =>
+            synthesizeAudition(ttsConfig, params, ctx.logger).then(({ bytes, mime }): { bytes: Uint8Array; mime: string } => ({ bytes, mime })),
+        }),
       })
       ctx.logger.info('[movie-gateway] Leg B/C gateway active on port %d', config.port)
       return async () => {

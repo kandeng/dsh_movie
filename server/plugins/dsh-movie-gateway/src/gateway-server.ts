@@ -197,6 +197,15 @@ export interface GatewayServerDeps {
    * that never touch the GPU backend (pure LLM / text workflows).
    */
   beforeRun?: ((graph: PromptGraph) => Promise<void>) | undefined
+  /**
+   * Optional Audio Generator editor audition (试听) seam. When present,
+   * `POST /audition` accepts the editor's draft widget values, synthesizes a
+   * fixed sample sentence with them (tts-provider `synthesizeAudition`), and
+   * streams the audio bytes back; when absent (no Bailian TTS key) the route
+   * answers 503 so the Studio button can say the feature is unconfigured.
+   * Loopback-trusted like `/prompt` (no bearer gate).
+   */
+  audition?: ((params: Record<string, unknown>) => Promise<{ bytes: Uint8Array; mime: string }>) | undefined
 }
 
 /**
@@ -463,7 +472,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -1703,6 +1712,25 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     if (method === 'POST' && pathname === '/prompt') {
       await handlePromptPost(req, res)
+      return
+    }
+    if (method === 'POST' && pathname === '/audition') {
+      // Audio Generator editor 试听: draft widget values in, sample audio out.
+      // Loopback-trusted like /prompt; 503 when no TTS backend is configured.
+      if (audition === undefined) {
+        sendRaw(res, 503, { error: 'audition-unavailable' })
+        return
+      }
+      try {
+        const params = await readParams(req)
+        const { bytes, mime } = await audition(params)
+        applyCors(res)
+        res.writeHead(200, { 'Content-Type': mime, 'Content-Length': String(bytes.byteLength) })
+        res.end(Buffer.from(bytes))
+      } catch (error) {
+        logger.warn('[movie-gateway] /audition failed: %s', String(error))
+        sendRaw(res, 502, { error: error instanceof Error ? error.message : String(error) })
+      }
       return
     }
     sendRaw(res, 404, { error: 'not-found' })

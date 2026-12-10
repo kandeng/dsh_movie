@@ -445,12 +445,13 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       // filename (or no pin) keeps the bundled Stable Audio SFX template.
       // APPENDED last so saved graphs' positional `widgets_values` keep meaning.
       { name: 'model', type: 'STRING', default: '' },
-      // ── Audio editor surface (layout pass). Every field below is APPENDED
-      //    after `model` so saved graphs keep their positional meaning, and old
-      //    2-value graphs hydrate these with their defaults. The Bailian speech
-      //    seam (`qwen-audio-3.0-tts-plus`) is the intended consumer; the
-      //    executor wiring (node value → API param) lands in a later pass, so
-      //    today these widgets are the Studio editor's layout surface only. ──
+      // ── Audio editor surface. Every field below is APPENDED after `model`
+      //    so saved graphs keep their positional meaning, and old 2-value
+      //    graphs hydrate these with their defaults. The Bailian speech seam
+      //    (`qwen-audio-3.0-tts-plus`) consumes them: tts-provider buildTtsBody
+      //    maps voice/format/language/emotion/role/instruction/rate/pitch/
+      //    volume onto the SpeechSynthesizer call (language → language_hints[0],
+      //    presets → instruction prose). ──
       //
       // 模型与格式 — voice ids are model-specific and the only confirmed-valid
       // one is `…-longcanzhuyue`, so the picker ships as a single-option COMBO
