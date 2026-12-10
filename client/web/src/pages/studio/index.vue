@@ -904,17 +904,17 @@ const editorModelLabel = computed<string>(() => {
 /** Widgets the editor hides per class type: the Image Generator's `mode` is
  *  auto-derived at run time from the linked reference (image linked ⇒
  *  image_to_image), and its `variant` is superseded by the model selector row
- *  (the pinned checkpoint picks the validated bundle). The Text Generator's
- *  `prompt` is hidden under the same don't-duplicate philosophy: the instruction
- *  rides the linked `context` slot (a Text Input node), so an editor field would
- *  be a second, competing source. All hidden widgets stay in the schema, so
- *  saved graphs keep their positional values and any stored text still applies
- *  at run time. */
+ *  (the pinned checkpoint picks the validated bundle). All hidden widgets stay
+ *  in the schema, so saved graphs keep their positional values and any stored
+ *  text still applies at run time. */
 const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
   // `stylePick` is the raw Phase-9 lexicon JSON — the dedicated per-axis style
   // picker below is its only editor surface (same rule as the Video Generator).
   ImageGenerator: ["mode", "variant", "stylePick"],
-  TextGenerator: ["prompt"],
+  // NOTE: the Text Generator's `prompt` is intentionally NOT hidden — it is the
+  // visible 指令 instruction row (the INSTRUCTION slot of buildTextPrompt),
+  // which is distinct from the linked `context` CONTEXT slot, so the two never
+  // compete the way a duplicated source would.
   // The clip mode follows the linked storyboard frame (the provider derives
   // i2v/t2v from it), so an editor COMBO would be a second, competing source.
   // `stylePick` is the raw Phase-9 lexicon JSON — the dedicated per-axis style
@@ -934,6 +934,17 @@ const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
 };
 
 /**
+ * Display-only row order per class type (Model → Language → Type → Instruction
+ * for the Text Generator): compact selects first so they stay scannable above
+ * the fold, the tall multiline instruction last (mirrors the audio editor's
+ * 风格指令-at-bottom placement). Schema order is UNTOUCHED, so positional
+ * `widgets_values` keep their meaning; this only reorders the rendered rows.
+ */
+const PARAM_ROW_ORDER: Readonly<Record<string, readonly string[]>> = {
+  TextGenerator: ["language", "kind", "prompt"],
+};
+
+/**
  * The generic Row-4b parameter widgets, EXCLUDING the `model` widget (rendered
  * separately as the top selector) and any class-hidden widget (above). Each
  * entry keeps its ORIGINAL draft index so {@link setDraftWidget} still writes
@@ -941,9 +952,18 @@ const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
  */
 const editorParamWidgets = computed<Array<{ widget: NodeWidgetView; index: number }>>(() => {
   const hidden = HIDDEN_PARAM_WIDGETS[editorClassType.value] ?? [];
-  return (editorDraft.value?.widgets ?? [])
+  const rows = (editorDraft.value?.widgets ?? [])
     .map((widget, index) => ({ widget, index }))
     .filter((entry) => entry.widget.name !== "model" && !hidden.includes(entry.widget.name));
+  const order = PARAM_ROW_ORDER[editorClassType.value];
+  if (order === undefined) return rows;
+  // Unlisted widgets keep their relative order AFTER the listed ones.
+  const ranked = rows.map((entry, position): { entry: { widget: NodeWidgetView; index: number }; rank: number } => {
+    const found = order.indexOf(entry.widget.name);
+    return { entry, rank: found === -1 ? order.length + position : found };
+  });
+  ranked.sort((a, b) => a.rank - b.rank);
+  return ranked.map((item) => item.entry);
 });
 
 /** Row-4b group title: generators fold the model pin + format widgets into one
@@ -1140,6 +1160,7 @@ const formatSummary = computed<string>(() => {
     if (widget.name === "duration") parts.push(`${value} s`);
     else if (widget.name === "ratio" || widget.name === "resolution") parts.push(value);
     else if (widget.name === "audio") parts.push(translate(value === "no" ? "无声" : "有声"));
+    else if (widget.name === "kind") parts.push(translate(TEXT_KIND_LABEL_KEYS[value] ?? value));
   }
   return parts.join(" · ");
 });
@@ -1158,6 +1179,9 @@ const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
   ratio: "画幅比例",
   resolution: "分辨率",
   audio: "音频",
+  kind: "类型",
+  language: "语言",
+  prompt: "指令",
 };
 function widgetLabelOf(widget: NodeWidgetView): string {
   return translate(WIDGET_LABEL_KEYS[widget.name] ?? widget.name);
@@ -1272,8 +1296,44 @@ function axisLabelOf(axis: string): string {
 function widgetOptionLabel(widget: NodeWidgetView, option: string): string {
   if (widget.name === "axis") return axisLabelOf(option);
   if (widget.name === "audio") return translate(option === "no" ? "无声" : "与画面同步的音轨");
+  if (widget.name === "kind") return translate(TEXT_KIND_LABEL_KEYS[option] ?? option);
+  if (widget.name === "language") return translate(TEXT_LANGUAGE_LABEL_KEYS[option] ?? option);
   return option;
 }
+
+/** Text Generator output-kind selector (Option-1 design): option ids → label
+ *  keys, plus the "ideal upstream" hint shown under the kind row. The kind
+ *  names the OUTPUT shape only; the hint guides what to link into `context`
+ *  (e.g. a shot plan reads best from a script, image prompts from a shot plan). */
+const TEXT_KIND_LABEL_KEYS: Readonly<Record<string, string>> = {
+  general: "通用",
+  script: "文学剧本",
+  shotplan: "分镜计划",
+  narration: "旁白配音稿",
+  "image-prompt": "图像提示词",
+  "video-prompt": "视频提示词",
+};
+const TEXT_KIND_HINT_KEYS: Readonly<Record<string, string>> = {
+  script: "理想上游：原始故事（文本输入节点）",
+  shotplan: "理想上游：文学剧本（上一级文本生成节点）",
+  narration: "理想上游：文学剧本（上一级文本生成节点）",
+  "image-prompt": "理想上游：分镜计划（上一级文本生成节点）",
+  "video-prompt": "理想上游：分镜计划（上一级文本生成节点）",
+};
+/** Text Generator output-language option ids → label keys (single `en`). */
+const TEXT_LANGUAGE_LABEL_KEYS: Readonly<Record<string, string>> = {
+  auto: "自动",
+  zh: "中文", en: "英语", ja: "日语", ko: "韩语", fr: "法语", de: "德语",
+  ru: "俄语", es: "西班牙语", it: "意大利语", ar: "阿拉伯语", pt: "葡萄牙语",
+  th: "泰语", id: "印度尼西亚语", vi: "越南语",
+};
+/** The "ideal upstream" hint for the Text Generator's current kind ("" otherwise). */
+const textKindHint = computed<string>(() => {
+  if (editorClassType.value !== "TextGenerator") return "";
+  const kind = (editorDraft.value?.widgets ?? []).find((widget): boolean => widget.name === "kind");
+  const key = TEXT_KIND_HINT_KEYS[asString(kind?.value ?? "general")];
+  return key === undefined ? "" : translate(key);
+});
 
 /** Sentinel option id that ends every Visual Style axis list (jump to Skills). */
 const STYLE_MORE_SENTINEL = "__more__";
@@ -2596,7 +2656,8 @@ function goLogin() {
               class="fileInput"
               accept=".md,.markdown,.txt,text/plain,text/markdown"
               @change="onTextFile" />
-            <div v-for="{ widget, index } in editorParamWidgets" :key="widget.name" class="fieldRow">
+            <template v-for="{ widget, index } in editorParamWidgets" :key="widget.name">
+            <div class="fieldRow">
               <label class="fieldLabel">{{ widgetLabelOf(widget) }}</label>
               <el-input
                 v-if="widget.type === 'STRING' && widget.multiline === true"
@@ -2637,6 +2698,8 @@ function goLogin() {
                 @update:model-value="(value) => setDraftWidget(index, value)" />
               <span v-else class="fieldRaw">{{ asString(widget.value) }}</span>
             </div>
+            <p v-if="widget.name === 'kind' && textKindHint !== ''" class="contentHint">{{ textKindHint }}</p>
+            </template>
             </div>
           </div>
 

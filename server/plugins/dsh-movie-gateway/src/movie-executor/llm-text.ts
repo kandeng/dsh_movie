@@ -161,6 +161,43 @@ function resolvedSections(inputs: Record<string, unknown>): string[] {
 }
 
 /**
+ * Per-`kind` TASK lines for the Text Generator's output-kind selector (Option-1
+ * design: the kind names the OUTPUT shape; the upstream input is whatever is
+ * linked, so each template is input-tolerant but output-strict). `general`
+ * carries no task block and keeps the historical free-form behavior. Scaffolding
+ * stays English; only the produced text is localized (see LANGUAGE_NAME_BY_ID).
+ */
+const KIND_TASK_BY_ID: Record<string, readonly string[]> = {
+  script: [
+    'TASK: Write a literary movie script — ordered scenes with brief action and dialogue.',
+    'Dramatize the source into a self-contained screenplay; keep scene headings short.',
+  ],
+  shotplan: [
+    'TASK: Produce a concise numbered shot plan from the source.',
+    'For each shot give the framing, the action, and a duration in seconds.',
+  ],
+  narration: [
+    'TASK: Reduce the source to clean speakable narration / voice-over lines.',
+    'No scene headings, no action lines, no speaker tags — only the words a voice reads.',
+  ],
+  'image-prompt': [
+    'TASK: Produce one dense text-to-image prompt per shot/scene in the source, one per line.',
+    'Each prompt states subject, composition, lighting, and lens; no numbering, no prose.',
+  ],
+  'video-prompt': [
+    'TASK: Produce one text-to-video prompt per shot/scene in the source, one per line.',
+    'Each prompt states the visual, the camera move, and the duration in seconds; no numbering, no prose.',
+  ],
+}
+
+/** Output-language id → English language name for the localization directive. */
+const LANGUAGE_NAME_BY_ID: Record<string, string> = {
+  zh: 'Chinese', en: 'English', ja: 'Japanese', ko: 'Korean', fr: 'French', de: 'German',
+  ru: 'Russian', es: 'Spanish', it: 'Italian', ar: 'Arabic', pt: 'Portuguese', th: 'Thai',
+  id: 'Indonesian', vi: 'Vietnamese',
+}
+
+/**
  * Compose the instruction prompt for one text-generator node.
  *
  * This is the SINGLE seam both the legacy `MovieScript`/`MovieShotPlan` steps
@@ -179,11 +216,20 @@ export function buildTextPrompt(classType: string, inputs: Record<string, unknow
   // as quoted untrusted material by `skill-import.composeSkillSection`); appended
   // verbatim so the frame the model is given is exactly the one the bridge built.
   const skills = display(inputs['skills'])
+  // Output-kind selector (Text Generator). Absent (legacy MovieScript /
+  // MovieShotPlan steps, or graphs saved before the widget) → `general`, which
+  // emits NO task block so those paths stay byte-identical to before.
+  const kind = display(inputs['kind']) || 'general'
+  const language = display(inputs['language']) || 'auto'
   const lines: string[] = [
     `You are the dsh_movie "${classType}" text generator.`,
     'Write the text described below. Reply with ONLY the text — no prose, no markdown fences, no tool calls.',
     '',
   ]
+  const task = KIND_TASK_BY_ID[kind]
+  if (task !== undefined) lines.push(...task, '')
+  const languageName = LANGUAGE_NAME_BY_ID[language]
+  if (languageName !== undefined) lines.push(`OUTPUT LANGUAGE: write the produced text in ${languageName}.`, '')
   if (instruction !== '') lines.push(`INSTRUCTION: ${instruction}`, '')
   if (sections.length > 0) lines.push('CONTEXT (linked upstream sections, in order):', ...sections, '')
   if (skills !== '') lines.push(skills, '')

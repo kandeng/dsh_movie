@@ -306,6 +306,18 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     widgets: [
       { name: 'prompt', type: 'STRING', multiline: true, default: '' },
       { name: 'model', type: 'STRING', default: '' },
+      // Output-kind selector (Option-1 design): the kind names the OUTPUT shape
+      // only; the upstream input is whatever is linked into `context` (the
+      // Studio editor shows an "ideal upstream" hint per kind). The executor
+      // picks a per-kind prompt template (llm-text buildTextPrompt); `general`
+      // keeps the historical free-form behavior. APPENDED after `model` so
+      // positional `widgets_values` keep meaning.
+      { name: 'kind', type: 'COMBO', options: ['general', 'script', 'shotplan', 'narration', 'image-prompt', 'video-prompt'], default: 'general' },
+      // Output language: `auto` mirrors the dominant language of the linked
+      // context / prompt; any other id localizes ONLY the produced text (the
+      // prompt scaffolding stays English). Single `en` here (no en-gb/en-us
+      // split — accent is meaningless for written text, unlike the TTS node).
+      { name: 'language', type: 'COMBO', options: ['auto', 'zh', 'en', 'ja', 'ko', 'fr', 'de', 'ru', 'es', 'it', 'ar', 'pt', 'th', 'id', 'vi'], default: 'auto' },
     ],
   },
   {
