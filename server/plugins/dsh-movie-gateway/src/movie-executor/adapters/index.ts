@@ -38,6 +38,7 @@ import type { CacheArrival } from '../../workspace-store.ts'
 import { ModelUnavailableError } from '../errors.ts'
 import {
   registerNodeHandlers,
+  type NodeFanoutItem,
   type NodeHandler,
   type NodeHandlerContext,
   type NodeHandlerOutput,
@@ -150,6 +151,138 @@ function sourceHandler(schema: MovieNodeSchema): NodeHandler {
       const composed = [display(artifact ?? ''), ...blocks].filter((text): boolean => text !== '').join('\n\n')
       return { outputs: [composed], artifact: composed }
     },
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Model-B fan-out generators (Storyboard / Character Sheet)                   */
+/* -------------------------------------------------------------------------- */
+
+/** The batch image classes: one firing → N media calls → N emissions. */
+const FANOUT_IMAGE_CLASSES: ReadonlySet<string> = new Set(['Storyboard', 'CharacterSheet'])
+
+/** A shot-plan line marker: `1.` / `1)` / `Shot 3:` / `Scene 2)` … */
+const SHOT_MARKER = /^\s*(?:\d+[.)\u3001]|shot\s*\d+\s*[:.)\-\u2014]?|scene\s*\d+\s*[:.)\-\u2014]?)\s*/i
+
+/** The craft-standard character-sheet views, in review order (K = maxItems). */
+const CHARACTER_VIEWS: readonly string[] = [
+  'front view',
+  'three-quarter view',
+  'side profile view',
+  'back view',
+  'close-up expression portrait',
+  'full-body action pose',
+]
+
+/**
+ * Split a shot plan into one item per shot: when at least two lines carry a
+ * shot marker the marked lines win (their markers stripped — the frame prompt
+ * is the shot's prose, not its numbering); otherwise every non-empty line is
+ * a shot. The FIRST `maxItems` items are kept (the run-budget cap).
+ */
+function splitShotPlan(text: string, maxItems: number): string[] {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line): string => line.trim())
+    .filter((line): boolean => line !== '')
+  const numbered = lines.filter((line): boolean => SHOT_MARKER.test(line))
+  const chosen = numbered.length >= 2 ? numbered : lines
+  return chosen
+    .map((line): string => line.replace(SHOT_MARKER, '').trim() || line)
+    .slice(0, maxItems)
+}
+
+/** The `maxItems` widget value, clamped to the schema's INT bounds. */
+function fanoutCap(schema: MovieNodeSchema, inputs: Record<string, unknown>): number {
+  const widget = schema.widgets.find((entry): boolean => entry.name === 'maxItems')
+  const fallback = typeof widget?.default === 'number' ? widget.default : 8
+  const raw = Number(inputs['maxItems'] ?? fallback)
+  const min = typeof widget?.min === 'number' ? widget.min : 1
+  const max = typeof widget?.max === 'number' ? widget.max : 32
+  return Number.isFinite(raw) ? Math.min(max, Math.max(min, Math.trunc(raw))) : fallback
+}
+
+/** The plain material text of a fan-out node: the `prompt` key when the
+ *  tag-aware routing filled it, else the joined resolved TEXT sections. */
+function fanoutMaterial(inputs: Record<string, unknown>): string {
+  const prompt = display(inputs['prompt'])
+  if (prompt !== '') return prompt
+  const sections = inputs['resolved']
+  return Array.isArray(sections) ? sections.map((entry): string => display(entry)).filter((text): boolean => text !== '').join('\n\n') : ''
+}
+
+/** Derive the per-item prompt list (fail loudly when there is no material). */
+function fanoutItems(schema: MovieNodeSchema, inputs: Record<string, unknown>): string[] {
+  const cap = fanoutCap(schema, inputs)
+  const material = fanoutMaterial(inputs)
+  if (schema.classType === 'CharacterSheet') {
+    if (material === '') {
+      throw new Error('CharacterSheet: no character description linked — connect a Text Input or Text Generator to the prompt slot')
+    }
+    return CHARACTER_VIEWS.slice(0, cap).map(
+      (view): string => `${material}\n[${view} — same character; identical face, costume and palette across the sheet]`,
+    )
+  }
+  const items = splitShotPlan(material, cap)
+  if (items.length === 0) {
+    throw new Error('Storyboard: no shot items found in the linked text — provide a shot plan with one shot per line')
+  }
+  return items
+}
+
+/**
+ * Run one fan-out generator firing: derive the item list, call the media seam
+ * ONCE PER ITEM as `ImageGenerator` (so the whole existing routing — Bailian /
+ * ComfyUI legs, model pin, reference-derived t2i/i2i mode — applies unchanged),
+ * and return the ordered items on `fanout`. A failing item rejects the run
+ * (fail-loudly, v1). Without a media seam every item degrades to an honest
+ * canned placeholder, keeping offline verification deterministic.
+ */
+async function runImageFanout(
+  schema: MovieNodeSchema,
+  ctx: NodeHandlerContext,
+  inputs: Record<string, unknown>,
+  styleSuperseded: readonly string[] | undefined,
+  styleWarnings: readonly string[] | undefined,
+): Promise<NodeHandlerOutput> {
+  const items = fanoutItems(schema, inputs)
+  const fanout: NodeFanoutItem[] = []
+  let mediaTag = 'canned'
+  for (let index = 0; index < items.length; index++) {
+    if (ctx.media === undefined) {
+      fanout.push({ artifact: cannedText(schema.classType, `frame ${index + 1}/${items.length}: ${items[index]!.slice(0, 80)}`), text: items[index] })
+      continue
+    }
+    const generation = await ctx.media.generate('ImageGenerator', { ...inputs, prompt: items[index] }, {
+      ...(ctx.progress === undefined
+        ? {}
+        : {
+            onProgress: (percent: number): void => {
+              const clamped = Math.min(100, Math.max(0, percent))
+              ctx.progress?.(Math.round(((index + clamped / 100) / items.length) * 100))
+            },
+          }),
+      ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+    })
+    mediaTag = generation.media ?? mediaTag
+    fanout.push({
+      artifact: generation.artifact ?? '',
+      ...(generation.bytes === undefined ? {} : { bytes: generation.bytes }),
+      ...(generation.filename === undefined ? {} : { filename: generation.filename }),
+      ...(generation.mime === undefined ? {} : { mime: generation.mime }),
+      text: items[index],
+    })
+  }
+  const artifacts = fanout.map((item): string => item.artifact)
+  return {
+    // The legacy batch walk splices this array downstream (degraded parity);
+    // the dataflow core ignores it and emits one token per `fanout` item.
+    outputs: [artifacts],
+    artifact: `[${schema.classType}] ${artifacts.length} frame(s)`,
+    media: mediaTag,
+    fanout,
+    ...(styleSuperseded === undefined ? {} : { styleSuperseded }),
+    ...(styleWarnings === undefined ? {} : { styleWarnings }),
   }
 }
 
@@ -267,7 +400,7 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
         // SaveOutput) keep today's tag-blind join: for them every linked text
         // is material. Provenance through a Cache is intentionally lost (the
         // Cache card store has no axis of its own).
-        if (textual && links.length > 0 && (schema.classType === 'ImageGenerator' || schema.classType === 'VideoGenerator')) {
+        if (textual && links.length > 0 && (schema.classType === 'ImageGenerator' || schema.classType === 'VideoGenerator' || FANOUT_IMAGE_CLASSES.has(schema.classType))) {
           const plain: string[] = []
           for (const link of links) {
             const rawAxis = ctx.linkSourceWidget?.(link[0], 'axis')
@@ -314,7 +447,7 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // material by the media provider's prompt assembly.
       let styleSuperseded: readonly string[] | undefined
       let styleWarnings: readonly string[] | undefined
-      if (schema.classType === 'VideoGenerator' || schema.classType === 'ImageGenerator') {
+      if (schema.classType === 'VideoGenerator' || schema.classType === 'ImageGenerator' || FANOUT_IMAGE_CLASSES.has(schema.classType)) {
         const custom: AxisText[] = [...axisTexts.entries()]
           .filter(([, list]): boolean => list.some((entry): boolean => entry !== ''))
           .map(([axis, list]): AxisText => ({ axis, text: list.join('\n\n') }))
@@ -334,6 +467,10 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
       // posts the customer_service notice and fails the node `model-unavailable`.
       if (ctx.availability.for(schema.modality) === 'unavailable') {
         throw new ModelUnavailableError(schema.modality ?? 'media', schema.classType)
+      }
+      // Model-B fan-out: one media call per shot/view, N emissions downstream.
+      if (FANOUT_IMAGE_CLASSES.has(schema.classType)) {
+        return await runImageFanout(schema, ctx, inputs, styleSuperseded, styleWarnings)
       }
       if (ctx.media === undefined) {
         const artifact = cannedText(schema.classType, `placeholder ${schema.modality ?? 'media'} artifact`)
@@ -644,7 +781,7 @@ function handlerForSchema(schema: MovieNodeSchema): NodeHandler {
   }
 }
 
-/** The built-in handlers for all thirteen functional class types. */
+/** The built-in handlers for all fifteen functional class types. */
 export const BUILTIN_NODE_HANDLERS: Readonly<Record<string, NodeHandler>> = Object.fromEntries(
   FUNCTIONAL_NODES.map((schema): [string, NodeHandler] => [schema.classType, handlerForSchema(schema)]),
 )

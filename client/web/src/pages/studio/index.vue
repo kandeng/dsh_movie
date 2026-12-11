@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, provide, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { translate } from "@dsh-movie/i18n/vue";
@@ -12,6 +12,7 @@ import { useMatrixChat, type ChatMessage } from "@/composables/useMatrixChat";
 import { useVueFlowBridge } from "@/composables/useVueFlowBridge";
 import { useChatSplitWidth } from "@/composables/useChatSplitWidth";
 import VueFlowCanvas from "@/canvas/VueFlowCanvas.vue";
+import { CANVAS_RUNTIME_KEY, type CanvasRuntimeBundles } from "@/canvas/runtimeContext";
 import NodeCascade, { type CascadeSelection } from "@/canvas/NodeCascade.vue";
 import CacheCards from "@/pages/studio/CacheCards.vue";
 import { expandTemplate } from "@/canvas/expandTemplate";
@@ -157,6 +158,27 @@ const workspace = useWorkspaceGraph(roomIdRef, bridge, roomRole);
 //    `mxc://` artifact to an authenticated blob URL so the editor's <img>/<video>
 //    can render it (Synapse media download requires the Bearer token).
 const generatedMediaById = ref<Map<number, string>>(new Map());
+/** Per-`mxc://` blob URLs. A fan-out run delivers N distinct media URIs inside
+ *  one executed frame, so the Preview switcher needs one blob per URI — the
+ *  node-keyed map above only ever holds the node's primary contentRef. */
+const mediaBlobByUri = ref<Map<string, string>>(new Map());
+const pendingMediaUris = new Set<string>();
+/** Fetch `uri` once and cache its blob URL; no-op when known or in flight. */
+function ensureMediaBlob(uri: string): void {
+  if (!uri.startsWith("mxc://") || mediaBlobByUri.value.has(uri) || pendingMediaUris.has(uri)) return;
+  pendingMediaUris.add(uri);
+  void fetchMediaBlobUrl(uri, auth.accessToken)
+    .then((blobUrl) => {
+      pendingMediaUris.delete(uri);
+      if (!blobUrl) return;
+      const next = new Map(mediaBlobByUri.value);
+      next.set(uri, blobUrl);
+      mediaBlobByUri.value = next;
+    })
+    .catch(() => {
+      pendingMediaUris.delete(uri);
+    });
+}
 const appliedGeneratedRefs = new Set<string>();
 watch(execStatus.outputById, (byId) => {
   for (const [id, output] of byId) {
@@ -190,6 +212,9 @@ watch(execStatus.outputById, (byId) => {
           const next = new Map(generatedMediaById.value);
           next.set(id, blobUrl);
           generatedMediaById.value = next;
+          const byUri = new Map(mediaBlobByUri.value);
+          byUri.set(mxcUri, blobUrl);
+          mediaBlobByUri.value = byUri;
         })
         .catch(() => {
           // Media fetch failure degrades to the text/glyph view (R8).
@@ -529,14 +554,6 @@ const selectedOutput = computed<{ modality: string; artifact: string; media: str
   return { modality, artifact, media, isUrl: /^(https?:|data:|blob:)/i.test(artifact) };
 });
 
-/** True when the editor should render a media element instead of raw text. */
-const outputMediaKind = computed<"image" | "video" | "audio" | "">(() => {
-  const output = selectedOutput.value;
-  if (output === undefined || !output.isUrl) return "";
-  if (output.modality === "image" || output.modality === "video" || output.modality === "audio") return output.modality;
-  return "";
-});
-
 /**
  * Row-5 text view: a TEXT-modality artifact (e.g. the Save Output passthrough
  * of a Text Generator) renders as clean prose; everything else falls back to
@@ -547,6 +564,127 @@ const outputText = computed(() => {
   if (output !== undefined && output.modality === "text" && output.artifact !== "") return output.artifact;
   return outputSummary.value || translate("尚无输出，运行工作流后查看");
 });
+
+/** One browsable Preview bundle: a frame artifact plus its optional caption. */
+interface PreviewBundle {
+  artifact: string;
+  text: string;
+  isUrl: boolean;
+}
+
+/** Resolve one raw artifact string: the per-URI blob for `mxc://`, the
+ *  workspace Range-stream URL for `artifacts/...` paths, anything else
+ *  verbatim. Never falls back to the node-level blob — that one belongs to
+ *  the primary contentRef only, and reusing it made every fan-out frame
+ *  render the first image. */
+function resolvePreviewArtifact(raw: string): string {
+  let artifact = raw.startsWith("mxc://") ? (mediaBlobByUri.value.get(raw) ?? raw) : raw;
+  if (WORKSPACE_ARTIFACT_RE.test(artifact)) {
+    const streamed = workspaceMediaUrl(artifact);
+    if (streamed !== "") artifact = streamed;
+  }
+  return artifact;
+}
+
+/**
+ * Raw bundles (artifact + caption) of ONE executed output record. Fan-out
+ * nodes (Storyboard / Character Sheet) deliver N of them (`outputs[0]` = the
+ * frame artifacts, `bundleTexts` = their captions); every other node delivers
+ * exactly one. An empty caption is the image-only case, so ONE renderer covers
+ * both the captioned and the text-less shapes.
+ */
+function rawBundlesOfRecord(record: Record<string, unknown>): { raw: string; text: string }[] {
+  const texts = Array.isArray(record.bundleTexts) ? record.bundleTexts : [];
+  const slots = Array.isArray(record.outputs) ? record.outputs : [];
+  const first = slots[0];
+  const fan = Array.isArray(first)
+    ? first.map((entry): string => (typeof entry === "string" ? entry : "")).filter((entry): boolean => entry !== "")
+    : [];
+  const list = fan.length > 0 ? fan : [typeof record.artifact === "string" ? record.artifact : ""];
+  return list
+    .map((entry, index): { raw: string; text: string } => ({
+      raw: entry,
+      text: typeof texts[index] === "string" ? (texts[index] as string) : "",
+    }))
+    .filter((bundle): boolean => bundle.raw !== "");
+}
+
+/**
+ * Every node's last-run raw bundles, keyed by canvas node id. Shared by the
+ * editor Preview and the canvas cards (CANVAS_RUNTIME_KEY) so both surfaces
+ * browse the very same frames.
+ */
+const canvasRawBundlesById = computed<Map<number, { raw: string; text: string }[]>>(() => {
+  const out = new Map<number, { raw: string; text: string }[]>();
+  for (const [id, output] of execStatus.outputById.value) {
+    if (typeof output !== "object" || output === null) continue;
+    const bundles = rawBundlesOfRecord(output as Record<string, unknown>);
+    if (bundles.length > 0) out.set(id, bundles);
+  }
+  return out;
+});
+// Kick off a blob fetch for EVERY frame of EVERY node's run (not just the
+// primary contentRef), so neither the editor switcher nor a canvas card ever
+// lands on an unresolved `mxc://` URI.
+watch(
+  canvasRawBundlesById,
+  (byId) => {
+    for (const bundles of byId.values()) for (const bundle of bundles) ensureMediaBlob(bundle.raw);
+  },
+  { immediate: true },
+);
+/** The resolved form of {@link canvasRawBundlesById}, handed to the canvas. */
+const canvasBundlesById = computed<CanvasRuntimeBundles>(() => {
+  const out = new Map<number, readonly PreviewBundle[]>();
+  for (const [id, bundles] of canvasRawBundlesById.value) {
+    out.set(id, bundles.map((bundle): PreviewBundle => {
+      const artifact = resolvePreviewArtifact(bundle.raw);
+      return { artifact, text: bundle.text, isUrl: /^(https?:|data:|blob:)/i.test(artifact) };
+    }));
+  }
+  return out;
+});
+provide(CANVAS_RUNTIME_KEY, canvasBundlesById);
+
+/** The selected node's last-run bundles, in shot/view order (editor Preview). */
+const previewRawBundles = computed<{ raw: string; text: string }[]>(() => {
+  const id = editingNodeId.value;
+  if (id === null) return [];
+  return canvasRawBundlesById.value.get(id) ?? [];
+});
+const previewBundles = computed<PreviewBundle[]>(() =>
+  previewRawBundles.value.map((bundle): PreviewBundle => {
+    const artifact = resolvePreviewArtifact(bundle.raw);
+    return { artifact, text: bundle.text, isUrl: /^(https?:|data:|blob:)/i.test(artifact) };
+  }),
+);
+
+/** Which bundle the Preview shows (0-based); reset on node change / new count. */
+const previewIndex = ref(0);
+watch(
+  () => `${editingNodeId.value}:${previewBundles.value.length}`,
+  () => {
+    previewIndex.value = 0;
+  },
+);
+/** The clamped index actually on screen (safe against a shrinking run). */
+const previewShownIndex = computed(() => Math.min(previewIndex.value, Math.max(0, previewBundles.value.length - 1)));
+/** The bundle currently on screen. */
+const previewBundle = computed<PreviewBundle | undefined>(() => previewBundles.value[previewShownIndex.value]);
+/** Media element kind for the bundle on screen ("" = fall back to text). */
+const previewMediaKind = computed<"image" | "video" | "audio" | "">(() => {
+  const bundle = previewBundle.value;
+  if (bundle === undefined || !bundle.isUrl) return "";
+  const modality = selectedOutput.value?.modality ?? "";
+  if (modality === "image" || modality === "video" || modality === "audio") return modality;
+  return "";
+});
+/** Move the Preview switcher by `delta` bundles, wrapping at both ends. */
+function stepPreview(delta: number): void {
+  const count = previewBundles.value.length;
+  if (count === 0) return;
+  previewIndex.value = (previewIndex.value + delta + count) % count;
+}
 
 function statusTagType(status: NodeRunStatus): "success" | "danger" | "warning" | "info" {
   if (status === "success") return "success";
@@ -758,7 +896,7 @@ function setDraftDescription(value: string): void {
  *  chip/empty-hint panel below it): the generators' craft comes from their
  *  linked references + pinned model, not imported craft skills. Already-imported
  *  refs stay in `properties.importedSkills` and keep applying at run time. */
-const SKILL_IMPORT_HIDDEN: readonly string[] = ["ImageGenerator", "TextGenerator", "VideoGenerator", "AudioGenerator"];
+const SKILL_IMPORT_HIDDEN: readonly string[] = ["ImageGenerator", "TextGenerator", "VideoGenerator", "AudioGenerator", "Storyboard", "CharacterSheet"];
 
 /** True when the edited node's schema opts into skill imports (D7/D11). */
 const editorCanImport = computed(() =>
@@ -911,6 +1049,13 @@ const HIDDEN_PARAM_WIDGETS: Record<string, readonly string[]> = {
   // `stylePick` is the raw Phase-9 lexicon JSON — the dedicated per-axis style
   // picker below is its only editor surface (same rule as the Video Generator).
   ImageGenerator: ["mode", "variant", "stylePick"],
+  // The two fan-out image generators mirror the Image Generator exactly: `mode`
+  // auto-derives from the linked reference, `variant` is superseded by the model
+  // selector, and `stylePick` rides the per-axis Visual Style picker below. The
+  // visible rows are the model selector, `maxItems` (the fan-out budget knob),
+  // `ratio` and `resolution`.
+  Storyboard: ["mode", "variant", "stylePick"],
+  CharacterSheet: ["mode", "variant", "stylePick"],
   // NOTE: the Text Generator's `prompt` is intentionally NOT hidden — it is the
   // visible 指令 instruction row (the INSTRUCTION slot of buildTextPrompt),
   // which is distinct from the linked `context` CONTEXT slot, so the two never
@@ -1066,7 +1211,7 @@ function inboundTextInputTags(): string[] {
  *  Legacy per-axis tags supersede ONE axis only, so they do NOT lock. */
 const editorStyleLocked = computed<boolean>(() => {
   const cls = editorClassType.value;
-  if (cls !== "ImageGenerator" && cls !== "VideoGenerator") return false;
+  if (cls !== "ImageGenerator" && cls !== "VideoGenerator" && cls !== "Storyboard" && cls !== "CharacterSheet") return false;
   return inboundTextInputTags().some((tag) => tag === PROMPT_TAG);
 });
 
@@ -1232,6 +1377,9 @@ const WIDGET_LABEL_KEYS: Readonly<Record<string, string>> = {
   kind: "类型",
   language: "语言",
   prompt: "指令",
+  // English-only for now (design may still iterate); translate() falls back to
+  // the raw key, so every locale shows "Frames" until the catalogs are filled.
+  maxItems: "Frames",
 };
 function widgetLabelOf(widget: NodeWidgetView): string {
   return translate(WIDGET_LABEL_KEYS[widget.name] ?? widget.name);
@@ -1303,6 +1451,9 @@ const editorStylePick = computed<StylePick>(() => {
     a still image cannot express, so the Image editor offers four axes. */
 const HIDDEN_STYLE_AXES: Readonly<Record<string, readonly StyleAxis[]>> = {
   ImageGenerator: ["rhythm"],
+  // Fan-out stills cannot express the temporal `rhythm` axis either.
+  Storyboard: ["rhythm"],
+  CharacterSheet: ["rhythm"],
 };
 
 /** Per-axis picker rows: translated axis label + the axis's option list. */
@@ -2256,10 +2407,11 @@ const editorNodeName = computed(() => {
  * when the artifact is a URL and inlined when it is literal text.
  */
 async function openOutputViewer(): Promise<void> {
-  const output = selectedOutput.value;
+  const output = previewBundle.value;
   if (output === undefined || output.artifact === "") return;
-  const kind = outputMediaKind.value;
+  const kind = previewMediaKind.value;
   const name = editorNodeName.value;
+  const modality = selectedOutput.value?.modality ?? "";
   if (kind !== "") {
     openViewerUrl(kind, output.artifact, name);
     return;
@@ -2276,7 +2428,7 @@ async function openOutputViewer(): Promise<void> {
     viewerKind.value = "text";
     viewerUrl.value = output.artifact;
     viewerName.value = name;
-    viewerTextKind.value = previewKind(name, output.modality) ?? "text";
+    viewerTextKind.value = previewKind(name, modality) ?? "text";
     viewerVisible.value = true;
     return;
   }
@@ -3086,21 +3238,30 @@ function goLogin() {
                  image/video/audio render their native element (audio = a player);
                  text and canned placeholders fall back to the raw text view. -->
             <img
-              v-if="outputMediaKind === 'image'"
+              v-if="previewMediaKind === 'image'"
               class="outputMedia"
-              :src="selectedOutput?.artifact"
+              :src="previewBundle?.artifact"
               :alt="translate('图像产物')" />
             <video
-              v-else-if="outputMediaKind === 'video'"
+              v-else-if="previewMediaKind === 'video'"
               class="outputMedia"
-              :src="selectedOutput?.artifact"
+              :src="previewBundle?.artifact"
               controls />
             <audio
-              v-else-if="outputMediaKind === 'audio'"
+              v-else-if="previewMediaKind === 'audio'"
               class="outputAudio"
-              :src="selectedOutput?.artifact"
+              :src="previewBundle?.artifact"
               controls />
             <pre v-else class="outputPre">{{ outputText }}</pre>
+            <!-- Bundle caption: the frame's own shot/view text. An empty
+                 caption is the image-only shape, so one renderer covers both. -->
+            <pre v-if="previewBundle?.text" class="outputPre outputCaption">{{ previewBundle.text }}</pre>
+            <!-- One bundle on screen at a time; left/right browses the run's bundles. -->
+            <div v-if="previewBundles.length > 1" class="previewSwitcher">
+              <el-button class="previewStep" size="small" text @click="stepPreview(-1)">◀</el-button>
+              <span class="previewCounter">{{ previewShownIndex + 1 }} / {{ previewBundles.length }}</span>
+              <el-button class="previewStep" size="small" text @click="stepPreview(1)">▶</el-button>
+            </div>
           </div>
           <div v-if="selectedMovieStep?.artifact" class="outputBlock">
             <div class="outputLabel">
@@ -4578,6 +4739,29 @@ function goLogin() {
 
 .outputAudio {
   width: 100%;
+}
+
+// Preview bundle caption + the one-bundle-at-a-time up/down switcher.
+.outputCaption {
+  margin-top: 6px;
+  max-height: 120px;
+  background: var(--el-fill-color-light);
+  border-radius: var(--ui-radius, 8px);
+}
+.previewSwitcher {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.previewStep {
+  padding: 2px 6px;
+}
+.previewCounter {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 // vidsay：4px 命中区居中常显 1px 竖直分割线；悬停/拖拽亮主色。

@@ -55,14 +55,17 @@ const pickRoomId = computed(() => pending.value?.roomId ?? activeRoomId.value ??
 // 由 query.category 区分两种往返；pendingModel 非空 = 正在为某节点挑选模型。
 const pendingModel = computed(() => modelPickStore.pending);
 const modelPickMode = computed(() => pickMode.value && pendingModel.value !== null);
-// ACT: pick-mode 的目标模态由发起节点类型决定：ImageGenerator 挑图像模型，
-// VideoGenerator 挑视频模型，AudioGenerator 挑音频模型，文本节点（TextGenerator）挑文本模型；候选过滤与顶部条文案共用该值。
-const pickModality = computed<"text" | "image" | "video" | "audio">(() =>
-  pendingModel.value?.classType === "ImageGenerator" ? "image"
-  : pendingModel.value?.classType === "VideoGenerator" ? "video"
-  : pendingModel.value?.classType === "AudioGenerator" ? "audio"
-  : "text",
-);
+// ACT: pick-mode 的目标模态由发起节点类型决定：ImageGenerator / Storyboard /
+// CharacterSheet 挑图像模型，VideoGenerator 挑视频模型，AudioGenerator 挑音频模型，
+// 文本节点（TextGenerator）挑文本模型；候选过滤与顶部条文案共用该值。
+const IMAGE_PICK_CLASSES: readonly string[] = ["ImageGenerator", "Storyboard", "CharacterSheet"];
+const pickModality = computed(() => {
+  const cls = pendingModel.value?.classType ?? "";
+  if (IMAGE_PICK_CLASSES.includes(cls)) return "image";
+  if (cls === "VideoGenerator") return "video";
+  if (cls === "AudioGenerator") return "audio";
+  return "text";
+});
 
 // ACT: 左栏分类（Phase-9 §4 顺序：模型→工具→技能→资产）；初值来自路由 query.category
 // （编辑器 Import 跳转时带 category=skills，模型选择器跳转时带 category=models）；

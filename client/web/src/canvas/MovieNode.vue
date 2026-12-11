@@ -5,8 +5,9 @@
  * Three rows only, top to bottom:
  *   1. modality icon + localized node type, in the family accent hue;
  *   2. the node name (displayed here, edited only in the editor card);
- *   3. a read-only content stub: image thumbnail, video first frame
- *      (`#t=0.5`), audio glyph + file name, or two clamped text lines
+ *   3. a read-only content stub: last-run image frames with a ◀ ▶ switcher
+ *      (fan-out) else the stored thumbnail, a playable video (play/pause +
+ *      stop), a native audio player + file name, or two clamped text lines
  *      (user description, else the first paragraph of the text payload).
  *
  * Running status is carried by the border color plus one corner dot (D13) —
@@ -20,13 +21,20 @@
  * This component never writes: it reads {@link MovieNodeData} produced by the
  * {@link graphMapper} and renders it. Handles stay because edges need them.
  */
-import { computed, inject } from "vue";
+import { computed, inject, ref, watch } from "vue";
 import { Handle, Position, useVueFlow, type NodeProps } from "@vue-flow/core";
-import { IconCircleDashed, IconCircleDot, IconVolume2 } from "@tabler/icons-vue";
+import {
+  IconCircleDashed,
+  IconCircleDot,
+  IconPlayerPause,
+  IconPlayerPlay,
+  IconPlayerStop,
+} from "@tabler/icons-vue";
 import { translate } from "@dsh-movie/i18n/vue";
 import { mergesInputs, mergesOutputs, schemaFor, type MovieNodeData } from "@/canvas/graphMapper";
 import { nodeSkin } from "@/canvas/nodeSkin";
 import { CANVAS_TOOL_KEY } from "@/canvas/toolContext";
+import { CANVAS_RUNTIME_KEY, type CanvasBundle } from "@/canvas/runtimeContext";
 
 const props = defineProps<NodeProps<MovieNodeData>>();
 const { edges } = useVueFlow();
@@ -183,6 +191,50 @@ const mediaName = computed(() => {
   const path = mediaRef.value.split(/[?#]/)[0] ?? mediaRef.value;
   return path.split("/").pop() ?? "";
 });
+
+// ── Canvas runtime bundles: the Studio page provides each node's resolved
+//    last-run frames; an image-modality card browses them with ◀ ▶ so a
+//    Character Sheet / Storyboard shows its sheet ON the canvas, no editor.
+const runtime = inject(CANVAS_RUNTIME_KEY, null);
+const runtimeBundles = computed<readonly CanvasBundle[]>(() => {
+  if (modality.value !== "image" || runtime === null) return [];
+  return runtime.value.get(Number(props.id)) ?? [];
+});
+const runtimeIndex = ref(0);
+watch(
+  () => `${props.id}:${runtimeBundles.value.length}`,
+  () => {
+    runtimeIndex.value = 0;
+  },
+);
+/** The clamped index on the card (safe against a shrinking re-run). */
+const runtimeShownIndex = computed(() => Math.min(runtimeIndex.value, Math.max(0, runtimeBundles.value.length - 1)));
+/** The frame currently on the card. */
+const runtimeBundle = computed<CanvasBundle | undefined>(() => runtimeBundles.value[runtimeShownIndex.value]);
+function stepRuntime(delta: number): void {
+  const count = runtimeBundles.value.length;
+  if (count === 0) return;
+  runtimeIndex.value = (runtimeIndex.value + delta + count) % count;
+}
+
+// ── Playable video stub: play/pause + stop over the card's <video> element.
+//    The poster (`preload="metadata"`) stays until the user hits play.
+const videoEl = ref<HTMLVideoElement | null>(null);
+const videoPlaying = ref(false);
+function toggleVideo(): void {
+  const el = videoEl.value;
+  if (el === null) return;
+  if (el.paused) void el.play().catch(() => {
+    videoPlaying.value = false;
+  });
+  else el.pause();
+}
+function stopVideo(): void {
+  const el = videoEl.value;
+  if (el === null) return;
+  el.pause();
+  el.currentTime = 0;
+}
 </script>
 
 <template>
@@ -201,25 +253,59 @@ const mediaName = computed(() => {
         <!-- Row 2: node name (read here, edited in the editor card). -->
         <div class="nameRow" :title="nodeName">{{ nodeName }}</div>
 
-        <!-- Row 3: read-only content stub (D11). -->
+        <!-- Row 3: read-only content stub (D11). Image cards prefer the
+             last-run bundles (fan-out frames) and browse them with ◀ ▶. -->
+        <template v-if="modality === 'image' && runtimeBundle !== undefined && runtimeBundle.isUrl">
+          <img
+            class="stubMedia nodrag nowheel"
+            :src="runtimeBundle.artifact"
+            :alt="nodeName" />
+          <div v-if="runtimeBundles.length > 1" class="stubSwitcher nodrag">
+            <button
+              class="stubStep nodrag"
+              type="button"
+              aria-label="previous frame"
+              @click.stop="stepRuntime(-1)">◀</button>
+            <span class="stubCounter">{{ runtimeShownIndex + 1 }} / {{ runtimeBundles.length }}</span>
+            <button
+              class="stubStep nodrag"
+              type="button"
+              aria-label="next frame"
+              @click.stop="stepRuntime(1)">▶</button>
+          </div>
+        </template>
         <img
-          v-if="modality === 'image' && mediaRef"
+          v-else-if="modality === 'image' && mediaRef"
           class="stubMedia nodrag nowheel"
           :src="mediaRef"
           :alt="nodeName" />
-        <video
-          v-else-if="modality === 'video' && mediaRef"
-          class="stubMedia nodrag nowheel"
-          :src="`${mediaRef}#t=0.5`"
-          preload="metadata"
-          muted
-          playsinline
-          tabindex="-1"
-          aria-hidden="true" />
-        <div v-else-if="modality === 'audio' && mediaRef" class="stubAudio nodrag" :title="mediaName">
-          <IconVolume2 :size="14" aria-hidden="true" />
-          <span class="stubAudioName">{{ mediaName }}</span>
-        </div>
+        <template v-else-if="modality === 'video' && mediaRef">
+          <video
+            ref="videoEl"
+            class="stubVideo nodrag nowheel"
+            :src="mediaRef"
+            preload="metadata"
+            playsinline
+            @play="videoPlaying = true"
+            @pause="videoPlaying = false"
+            @ended="videoPlaying = false" />
+          <div class="stubControls nodrag">
+            <button
+              class="stubStep nodrag"
+              type="button"
+              :aria-label="videoPlaying ? 'pause' : 'play'"
+              @click.stop="toggleVideo">
+              <component :is="videoPlaying ? IconPlayerPause : IconPlayerPlay" :size="14" aria-hidden="true" />
+            </button>
+            <button class="stubStep nodrag" type="button" aria-label="stop" @click.stop="stopVideo">
+              <IconPlayerStop :size="14" aria-hidden="true" />
+            </button>
+          </div>
+        </template>
+        <template v-else-if="modality === 'audio' && mediaRef">
+          <audio class="stubAudioPlayer nodrag nowheel" :src="mediaRef" controls preload="metadata" />
+          <div class="stubAudioName nodrag" :title="mediaName">{{ mediaName }}</div>
+        </template>
         <p v-else-if="modality === 'text' && stubText" class="stubText nodrag">{{ stubText }}</p>
         <div v-else class="stubEmpty" aria-hidden="true">
           <component :is="typeIcon" :size="14" />
@@ -445,26 +531,69 @@ const mediaName = computed(() => {
   background: var(--el-fill-color-light);
 }
 
-.stubAudio {
+.stubVideo {
+  display: block;
+  width: calc(100% - 16px);
+  height: 96px;
+  margin: 0 8px;
+  border-radius: var(--el-border-radius-small, 4px);
+  object-fit: contain;
+  background: #000;
+}
+
+// Playable-video controls and the image frame switcher share one row layout.
+.stubControls,
+.stubSwitcher {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 48px;
-  margin: 0 8px;
-  padding: 0 8px;
-  border: 1px dashed var(--el-border-color);
-  border-radius: var(--el-border-radius-small, 4px);
-  background: var(--el-fill-color-light);
-  color: var(--node-accent);
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 8px 0;
+}
 
-  .stubAudioName {
-    min-width: 0;
-    color: var(--el-text-color-regular);
-    font-size: 11px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+.stubStep {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--el-text-color-regular);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--el-fill-color);
+    color: var(--el-color-primary);
   }
+}
+
+.stubCounter {
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stubAudioPlayer {
+  display: block;
+  width: calc(100% - 16px);
+  height: 32px;
+  margin: 4px 8px 0;
+}
+
+.stubAudioName {
+  margin: 2px 8px 0;
+  overflow: hidden;
+  color: var(--el-text-color-regular);
+  font-size: 11px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stubText {

@@ -265,6 +265,32 @@ export interface NodeHandlerOutput {
    * frame so the Studio editor shows a non-blocking warning.
    */
   styleWarnings?: readonly string[] | undefined
+  /**
+   * Model-B fan-out (Storyboard / Character Sheet): one generated item per
+   * entry, in shot/view order. When present, the dataflow core emits ONE
+   * single-piece token per item (so every downstream node fires per frame)
+   * and posts each item's bytes to the room separately; `outputs`/`artifact`
+   * degrade to a summary for the executed frame and the legacy batch walk.
+   */
+  fanout?: ReadonlyArray<NodeFanoutItem> | undefined
+}
+
+/** One fan-out item produced by a batch generator (frame or character view). */
+export interface NodeFanoutItem {
+  /** The generated artifact (backend URL or, once room-posted, its uri). */
+  artifact: string
+  /** Raw bytes from a real backend (room echo path); absent for canned runs. */
+  bytes?: Uint8Array | undefined
+  /** Suggested file name for the bytes. */
+  filename?: string | undefined
+  /** MIME type of the bytes. */
+  mime?: string | undefined
+  /**
+   * The item's own source text (the shot line / view prompt). Rides the
+   * executed frame as `bundleTexts` so the Studio Preview can caption each
+   * browsed bundle; absent = an image-only bundle.
+   */
+  text?: string | undefined
 }
 
 /** Executes one node class (D4: one adapter per family/modality). */

@@ -378,6 +378,75 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       { name: 'stylePick', type: 'STRING', default: '' },
     ],
   },
+  // ── fan-out generators: one firing → N image emissions (Model B token
+  //    emission). Each generated frame exits as its OWN single-piece token,
+  //    so every downstream node (SaveOutput, VideoGenerator, Cache) fires
+  //    once per frame — per-shot review in the chatroom and per-shot clips
+  //    need no new downstream semantics. The executor calls the media seam
+  //    per item as `ImageGenerator` (reusing its whole routing/pin/mode
+  //    machinery); a failing item fails the run loudly (v1 decision). ──
+  {
+    classType: 'Storyboard',
+    displayName: 'Storyboard',
+    description: 'Fan out a shot plan into one storyboard frame per shot; each frame is emitted as its own token for per-shot review and clipping.',
+    category: 'movie/generator',
+    family: 'generator',
+    modality: 'image',
+    supportsSkillImport: true,
+    mergeInputs: true,
+    // Same slot layout as the Image Generator: the linked TEXT is split into
+    // shot items (numbered lines first, then plain non-empty lines); an
+    // optional linked reference image anchors EVERY frame (shared identity).
+    inputs: [
+      { name: 'prompt', type: 'TEXT', optional: true, variadic: true },
+      { name: 'image', type: 'IMAGE', optional: true, variadic: true },
+      { name: 'skill', type: 'TEXT', optional: true, variadic: true },
+    ],
+    outputs: [{ name: 'image', type: 'IMAGE' }],
+    widgets: [
+      // `mode`/`variant` are hidden in the editor exactly like the Image
+      // Generator's (mode auto-derives from the linked reference; the model
+      // selector supersedes variant). Kept in the schema so the per-item
+      // media call carries the same input keys as a plain ImageGenerator run.
+      { name: 'mode', type: 'COMBO', options: ['text_to_image', 'image_to_image'], default: 'text_to_image' },
+      { name: 'variant', type: 'COMBO', options: ['sdxl', 'qwen', 'instantid'], default: 'qwen' },
+      { name: 'model', type: 'STRING', default: '' },
+      { name: 'ratio', type: 'COMBO', options: ['16:9', '21:9', '4:3', '1:1', '3:4', '9:16'], default: '16:9' },
+      { name: 'resolution', type: 'COMBO', options: ['480p', '720p'], default: '720p' },
+      { name: 'stylePick', type: 'STRING', default: '' },
+      // The run-budget knob: how many shot items the split may emit. Shots
+      // beyond the cap are dropped (the split keeps the FIRST `maxItems`).
+      { name: 'maxItems', type: 'INT', default: 8, min: 1, max: 32 },
+    ],
+  },
+  {
+    classType: 'CharacterSheet',
+    displayName: 'Character Sheet',
+    description: 'Generate standard views of one character description (front, three-quarter, side, back, expression, full body) for identity consistency; each view is emitted as its own token.',
+    category: 'movie/generator',
+    family: 'generator',
+    modality: 'image',
+    supportsSkillImport: true,
+    mergeInputs: true,
+    inputs: [
+      { name: 'prompt', type: 'TEXT', optional: true, variadic: true },
+      { name: 'image', type: 'IMAGE', optional: true, variadic: true },
+      { name: 'skill', type: 'TEXT', optional: true, variadic: true },
+    ],
+    outputs: [{ name: 'image', type: 'IMAGE' }],
+    widgets: [
+      { name: 'mode', type: 'COMBO', options: ['text_to_image', 'image_to_image'], default: 'text_to_image' },
+      { name: 'variant', type: 'COMBO', options: ['sdxl', 'qwen', 'instantid'], default: 'instantid' },
+      { name: 'model', type: 'STRING', default: '' },
+      // Portrait-friendly defaults: sheets are reviewed as identity cards.
+      { name: 'ratio', type: 'COMBO', options: ['16:9', '21:9', '4:3', '1:1', '3:4', '9:16'], default: '3:4' },
+      { name: 'resolution', type: 'COMBO', options: ['480p', '720p'], default: '720p' },
+      { name: 'stylePick', type: 'STRING', default: '' },
+      // K views = the first `maxItems` entries of the craft-standard view
+      // list (front / three-quarter / side / back / expression / full body).
+      { name: 'maxItems', type: 'INT', default: 4, min: 1, max: 6 },
+    ],
+  },
   {
     classType: 'VideoGenerator',
     displayName: 'Video Generator',

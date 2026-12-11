@@ -190,6 +190,7 @@ export async function runDataflowPrompt(
         artifact: result.artifact ?? '',
         media: result.media ?? 'canned',
         outputs: result.outputs ?? [],
+        ...(result.bundleTexts === undefined ? {} : { bundleTexts: result.bundleTexts }),
         ...(result.modality === undefined ? {} : { modality: result.modality }),
         ...(result.contentRef === undefined ? {} : { contentRef: result.contentRef }),
         // Phase-9 style lexicon: the run's Layer-0 supersedence + Layer-1

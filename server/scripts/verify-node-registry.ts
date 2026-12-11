@@ -8,10 +8,12 @@
  * protocol constants. Pure registry checks — no host required.
  *
  * Asserts:
- *  - FUNCTIONAL_NODES: exactly 16 entries, each with a family and no step
+ *  - FUNCTIONAL_NODES: exactly 18 entries, each with a family and no step
  *    (modality on every non-control class), covering the role × modality grid
- *    (4 sources / 4 generators / 5 combiners / 3 control routers; the df16
- *    Tool node lives in the combiner family, palette "Utilities");
+ *    (4 sources / 6 generators / 5 combiners / 3 control routers; the df16
+ *    Tool node lives in the combiner family, palette "Utilities"; the two
+ *    Model-B fan-out image generators — Storyboard + Character Sheet — join
+ *    the generator family beside Image/Video/Audio/Text);
  *  - MOVIE_NODES: the six legacy step nodes keep step 1..6, are all
  *    `deprecated: true`, and carry no family/modality;
  *  - slot system: SUBTYPE_OF is acyclic with base values in MEDIA_SLOT_TYPES,
@@ -55,9 +57,9 @@ function check(label: string, ok: boolean, detail = ''): void {
 const ALL_NODES: readonly MovieNodeSchema[] = [...MOVIE_NODES, ...FUNCTIONAL_NODES]
 const byClassType = new Map<string, MovieNodeSchema>(ALL_NODES.map((node): [string, MovieNodeSchema] => [node.classType, node]))
 
-// ── 1. functional catalog: the 16-class role × modality grid (D3) ──
+// ── 1. functional catalog: the 18-class role × modality grid (D3) ──
 
-check('FUNCTIONAL_NODES has exactly 16 entries', FUNCTIONAL_NODES.length === 16, `got ${FUNCTIONAL_NODES.length}`)
+check('FUNCTIONAL_NODES has exactly 18 entries', FUNCTIONAL_NODES.length === 18, `got ${FUNCTIONAL_NODES.length}`)
 check(
   'every functional node declares a family and no step (modality on every non-control class)',
   FUNCTIONAL_NODES.every((node): boolean =>
@@ -69,7 +71,7 @@ check(
   new Set(ALL_NODES.map((node): string => node.classType)).size === ALL_NODES.length,
 )
 
-const GRID: Readonly<Record<string, number>> = { source: 4, generator: 4, combiner: 5, control: 3 }
+const GRID: Readonly<Record<string, number>> = { source: 4, generator: 6, combiner: 5, control: 3 }
 for (const [family, expected] of Object.entries(GRID)) {
   const members = FUNCTIONAL_NODES.filter((node): boolean => node.family === family)
   check(`family "${family}" has ${expected} classes`, members.length === expected, `got ${members.length}`)
@@ -80,6 +82,22 @@ for (const family of ['source', 'generator'] as const) {
     const hit = FUNCTIONAL_NODES.some((node): boolean => node.family === family && node.modality === modality)
     check(`grid cell ${family}/${modality} exists`, hit)
   }
+}
+
+// Model-B fan-out generators: both are image-modality generators with the
+// ImageGenerator slot layout (prompt/image/skill), one IMAGE output, and the
+// `maxItems` INT budget knob (the executor emits one token per item).
+for (const classType of ['Storyboard', 'CharacterSheet'] as const) {
+  const node = byClassType.get(classType)
+  check(
+    `${classType} is an image generator with the ImageGenerator slot layout`,
+    node?.family === 'generator' && node?.modality === 'image'
+      && node?.inputs.map((slot): string => slot.name).join(',') === 'prompt,image,skill'
+      && node?.outputs.length === 1 && node?.outputs[0]!.type === 'IMAGE',
+    (node?.inputs ?? []).map((slot): string => slot.name).join(','),
+  )
+  const maxItems = node?.widgets.find((widget): boolean => widget.name === 'maxItems')
+  check(`${classType} carries an INT maxItems knob`, maxItems?.type === 'INT' && maxItems.min === 1, `got ${maxItems?.type}`)
 }
 
 // ── 2. legacy step nodes: deprecated but still executable aliases (D1) ──

@@ -1837,6 +1837,117 @@ async function main(): Promise<void> {
     )
   }
 
+  // T44 — Model-B fan-out (Storyboard): a shot plan of N lines makes ONE media
+  // call per shot and emits N single-piece tokens, so a single-slot SaveOutput
+  // downstream fires once per frame (per-shot review / clipping, no new
+  // downstream semantics). The Character Sheet variant emits exactly `maxItems`
+  // standard views of one description.
+  {
+    const shotPrompts: string[] = []
+    const graph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: '1. hero enters\n2. close-up\n3. wide shot' } },
+      B: { classType: 'Storyboard', inputs: { prompt: ['A', 0] } },
+      S: { classType: 'SaveOutput', inputs: { media: ['B', 0] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t44',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t44' }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (_step: string, inputs: Record<string, unknown>): Promise<{ artifact: string; media: string }> => {
+            const prompt = String(inputs['prompt'] ?? '')
+            shotPrompts.push(prompt)
+            return { artifact: `https://img/${shotPrompts.length}.png`, media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T44 storyboard fan-out run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check('T44 the media seam was called once per shot (3)', shotPrompts.length === 3, JSON.stringify(shotPrompts))
+    check(
+      'T44 shot markers were stripped, prose kept in order',
+      JSON.stringify(shotPrompts) === JSON.stringify(['hero enters', 'close-up', 'wide shot']),
+      JSON.stringify(shotPrompts),
+    )
+    check(
+      'T44 the single-slot SaveOutput fired once per emitted frame (3)',
+      recorder.executed.filter((node): boolean => node === 'S').length === 3,
+      JSON.stringify(recorder.executed),
+    )
+
+    // Character Sheet: maxItems caps the standard-view list.
+    const viewPrompts: string[] = []
+    const sheet = graphOf({
+      D: { classType: 'TextInput', inputs: { text: 'a red-cloaked knight' } },
+      C: { classType: 'CharacterSheet', inputs: { prompt: ['D', 0], maxItems: 2 } },
+    })
+    const sheetOutcome = await runDataflow({
+      graph: sheet,
+      runId: 'verify-t44-sheet',
+      coreFactory: createMovieCoreFactory({ graph: sheet, cacheStore: makeCardStore(), roomId: '!room:t44s' }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (_step: string, inputs: Record<string, unknown>): Promise<{ artifact: string; media: string }> => {
+            viewPrompts.push(String(inputs['prompt'] ?? ''))
+            return { artifact: `https://img/view${viewPrompts.length}.png`, media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T44 character-sheet run completes', sheetOutcome.status === 'completed', JSON.stringify(sheetOutcome))
+    check(
+      'T44 the character sheet emitted exactly maxItems (2) views, front-first',
+      viewPrompts.length === 2 && viewPrompts[0]!.includes('front view') && viewPrompts[1]!.includes('three-quarter view'),
+      JSON.stringify(viewPrompts),
+    )
+  }
+
+  // T45 — Model-B fan-out fail-loudly: a Storyboard whose linked text carries
+  // no shot lines (whitespace only) rejects the run AT the node rather than
+  // silently emitting zero frames. (A fully empty TextInput emits no token at
+  // all, so the node never fires; whitespace IS delivered and trips the guard.)
+  {
+    let seamCalls = 0
+    const graph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: '   ' } },
+      B: { classType: 'Storyboard', inputs: { prompt: ['A', 0] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t45',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t45' }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://img/x.png', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T45 an empty shot plan fails loudly at the Storyboard node', outcome.status === 'failed' && outcome.nodeId === 'B', JSON.stringify(outcome))
+    check('T45 the failure names the missing shot items', outcome.status === 'failed' && outcome.message.includes('no shot items'), outcome.status === 'failed' ? outcome.message : '')
+    check('T45 the media seam was never called', seamCalls === 0, `seamCalls=${String(seamCalls)}`)
+  }
+
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)
   process.exit(failures === 0 ? 0 : 1)
 }

@@ -203,6 +203,13 @@ export interface CoreResult {
   media?: string | false | undefined
   /** Per-output-slot artifacts, batch-runner style, for the `executed` frame. */
   outputs?: unknown[] | undefined
+  /**
+   * Model-B fan-out: one source text per emitted bundle, aligned with the
+   * `outputs[0]` artifact list. Rides the `executed` frame as `bundleTexts` so
+   * the Studio Preview can caption each browsed bundle; absent/empty entry =
+   * an image-only bundle (the degenerate text-less case).
+   */
+  bundleTexts?: readonly string[] | undefined
   /** Node modality tag for the `executed` frame (`text`/`image`/…). */
   modality?: string | undefined
   /** P8-M3 room-post reference (`{origin, uri, mime?, name?}`) when real media
