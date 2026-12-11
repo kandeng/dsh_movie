@@ -567,12 +567,13 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           throw error
         }
 
-        /* -- Model-B fan-out (Storyboard / Character Sheet): ONE single-piece
-           emission per generated item, in shot/view order, priority `-index`
-           so frame order survives the inbound queues. Each item with real
-           bytes is room-posted individually (P8-M3 fail-closed persistence),
-           so the chatroom reviews the frames one by one as they land; the
-           executed frame carries the summary + the FIRST frame's contentRef
+        /* -- Model-B fan-out (Storyboard / Character Sheet / Text Split): ONE
+           single-piece emission per generated item, in shot/view/piece order,
+           priority `-index` so frame order survives the inbound queues. Each
+           item with real bytes is room-posted individually (P8-M3 fail-closed
+           persistence), so the chatroom reviews the frames one by one as they
+           land; `silent` items (pure-text Text Split pieces) post NOTHING.
+           The executed frame carries the summary + the FIRST frame's contentRef
            for the Studio preview. Downstream nodes (SaveOutput, VideoGenerator,
            Cache) fire once per token — per-shot clips need no new semantics. -- */
         if (result.fanout !== undefined && result.fanout.length > 0) {
@@ -584,7 +585,7 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             const item = result.fanout[index]!
             let piece = item.artifact
             if (piece === '') continue
-            if (item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
+            if (item.silent !== true && item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
               const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream')
               if (posted === undefined || posted.path === undefined) {
                 throw new Error(`${classType}: frame ${index + 1} was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
@@ -596,20 +597,20 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                 ...(item.mime === undefined ? {} : { mime: item.mime }),
                 ...(item.filename === undefined ? {} : { name: item.filename }),
               }
-            } else if (roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
+            } else if (item.silent !== true && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
               // Canned/offline item: keep the D8 artifact echo parity (one per frame).
               await notifier.echoArtifact(roomId, classType, piece, 'media')
             }
             fanArtifacts.push(piece)
             fanTexts.push(item.text ?? '')
-            fanEmissions.push({ slot: 0, pieces: [{ artifact: piece, type: 'IMAGE' }], priority: -index })
+            fanEmissions.push({ slot: 0, pieces: [{ artifact: piece, type: item.pieceType ?? 'IMAGE' }], priority: -index })
           }
           if (fanEmissions.length === 0) {
             throw new Error(`${classType}: every generated frame came back empty — nothing to emit`)
           }
           return {
             emissions: fanEmissions,
-            artifact: `[${classType}] ${fanArtifacts.length} frame(s)`,
+            artifact: `[${classType}] ${fanArtifacts.length} ${modality === 'text' ? 'piece(s)' : 'frame(s)'}`,
             ...(result.media === undefined ? {} : { media: result.media }),
             outputs: [fanArtifacts],
             bundleTexts: fanTexts,

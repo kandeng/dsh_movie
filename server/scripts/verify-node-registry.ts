@@ -8,18 +8,18 @@
  * protocol constants. Pure registry checks — no host required.
  *
  * Asserts:
- *  - FUNCTIONAL_NODES: exactly 18 entries, each with a family and no step
+ *  - FUNCTIONAL_NODES: exactly 19 entries, each with a family and no step
  *    (modality on every non-control class), covering the role × modality grid
- *    (4 sources / 6 generators / 5 combiners / 3 control routers; the df16
- *    Tool node lives in the combiner family, palette "Utilities"; the two
- *    Model-B fan-out image generators — Storyboard + Character Sheet — join
- *    the generator family beside Image/Video/Audio/Text);
+ *    (4 sources / 6 generators / 6 combiners / 3 control routers; the df16
+ *    Tool node AND the df18 Text Split live in the combiner family, palette
+ *    "Utilities"; the two Model-B fan-out image generators — Storyboard +
+ *    Character Sheet — join the generator family beside Image/Video/Audio/Text);
  *  - MOVIE_NODES: the six legacy step nodes keep step 1..6, are all
  *    `deprecated: true`, and carry no family/modality;
  *  - slot system: SUBTYPE_OF is acyclic with base values in MEDIA_SLOT_TYPES,
  *    and slotCompatible honours subtyping, wildcard, direction rules, and the
  *    mixed-modality REF supertype;
- *  - buildObjectInfo over the merged registry advertises all 22 class types,
+ *  - buildObjectInfo over the merged registry advertises all 25 class types,
  *    routes optional inputs to `input.optional`, and flags deprecated nodes;
  *  - templates: every class type is known, link endpoints exist, slot indices
  *    are in range, widget overrides match schema widgets, every link is
@@ -57,9 +57,9 @@ function check(label: string, ok: boolean, detail = ''): void {
 const ALL_NODES: readonly MovieNodeSchema[] = [...MOVIE_NODES, ...FUNCTIONAL_NODES]
 const byClassType = new Map<string, MovieNodeSchema>(ALL_NODES.map((node): [string, MovieNodeSchema] => [node.classType, node]))
 
-// ── 1. functional catalog: the 18-class role × modality grid (D3) ──
+// ── 1. functional catalog: the 19-class role × modality grid (D3) ──
 
-check('FUNCTIONAL_NODES has exactly 18 entries', FUNCTIONAL_NODES.length === 18, `got ${FUNCTIONAL_NODES.length}`)
+check('FUNCTIONAL_NODES has exactly 19 entries', FUNCTIONAL_NODES.length === 19, `got ${FUNCTIONAL_NODES.length}`)
 check(
   'every functional node declares a family and no step (modality on every non-control class)',
   FUNCTIONAL_NODES.every((node): boolean =>
@@ -71,7 +71,7 @@ check(
   new Set(ALL_NODES.map((node): string => node.classType)).size === ALL_NODES.length,
 )
 
-const GRID: Readonly<Record<string, number>> = { source: 4, generator: 6, combiner: 5, control: 3 }
+const GRID: Readonly<Record<string, number>> = { source: 4, generator: 6, combiner: 6, control: 3 }
 for (const [family, expected] of Object.entries(GRID)) {
   const members = FUNCTIONAL_NODES.filter((node): boolean => node.family === family)
   check(`family "${family}" has ${expected} classes`, members.length === expected, `got ${members.length}`)
@@ -98,6 +98,32 @@ for (const classType of ['Storyboard', 'CharacterSheet'] as const) {
   )
   const maxItems = node?.widgets.find((widget): boolean => widget.name === 'maxItems')
   check(`${classType} carries an INT maxItems knob`, maxItems?.type === 'INT' && maxItems.min === 1, `got ${maxItems?.type}`)
+}
+
+// df18 Text Split: the deterministic text fan-out lives in the combiner family
+// (palette "Utilities") — a pure parser, so NO model call and no gate.
+{
+  const node = byClassType.get('TextSplit')
+  check(
+    'TextSplit is a text combiner with one variadic TEXT input and one TEXT output',
+    node?.family === 'combiner' && node?.modality === 'text'
+      && node?.inputs.length === 1 && node?.inputs[0]!.name === 'in' && node?.inputs[0]!.type === 'TEXT'
+      && node?.inputs[0]!.variadic === true
+      && node?.outputs.length === 1 && node?.outputs[0]!.type === 'TEXT',
+    (node?.inputs ?? []).map((slot): string => `${slot.name}:${slot.type}`).join(','),
+  )
+  const rule = node?.widgets.find((widget): boolean => widget.name === 'rule')
+  check(
+    'TextSplit carries the three-rule COMBO knob (lines / paragraphs / markers)',
+    rule?.type === 'COMBO' && JSON.stringify(rule.options) === JSON.stringify(['lines', 'paragraphs', 'markers']),
+    JSON.stringify(rule?.options),
+  )
+  const cap = node?.widgets.find((widget): boolean => widget.name === 'maxItems')
+  check(
+    'TextSplit maxItems defaults to 0 (no cap) with min 0',
+    cap?.type === 'INT' && cap.default === 0 && cap.min === 0,
+    `got ${cap?.type}/${String(cap?.default)}`,
+  )
 }
 
 // ── 2. legacy step nodes: deprecated but still executable aliases (D1) ──
@@ -145,7 +171,7 @@ check(`slotCompatible: wildcard source ${ANY_SLOT_TYPE} → ${REF_SLOT_TYPE}`, s
 // ── 4. object_info projection (D1/D2) ──
 
 const info = buildObjectInfo(ALL_NODES)
-check('object_info advertises all 22 class types', Object.keys(info).length === ALL_NODES.length, `got ${Object.keys(info).length}`)
+check('object_info advertises all 25 class types', Object.keys(info).length === ALL_NODES.length, `got ${Object.keys(info).length}`)
 check('object_info flags exactly the six legacy nodes deprecated', Object.entries(info).filter(([, entry]): boolean => entry.deprecated).length === 6)
 check(
   'object_info routes optional inputs to input.optional',

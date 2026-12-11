@@ -723,6 +723,25 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
       { name: 'command', type: 'STRING', multiline: true, default: '' },
     ],
   },
+  // ── df18 Text Split: deterministic text fan-out (Utilities palette) ──
+  {
+    classType: 'TextSplit',
+    displayName: 'Text Split',
+    description:
+      'Split the linked text into pieces and emit EACH piece as its own token (Model-B fan-out), so every downstream single-slot node fires once per piece. A pure deterministic parser — NO model call, no availability gate. Rules: `lines` = one piece per non-empty line; `paragraphs` = one piece per blank-line-separated block; `markers` = numbered/marked lines win when at least two carry a marker (markers stripped, exactly the Storyboard shot-plan parse), else plain lines. `maxItems` caps the emission (0 = no cap). An empty split fails the run loudly at this node.',
+    category: 'movie/combiner',
+    family: 'combiner',
+    modality: 'text',
+    // One drop zone: any TEXT-family output feeds the split (Text Input shot
+    // plans, Cache replays, a Text Generator's prose, chat-builder output).
+    inputs: [{ name: 'in', type: 'TEXT', optional: true, variadic: true }],
+    outputs: [{ name: 'text', type: 'TEXT' }],
+    widgets: [
+      { name: 'rule', type: 'COMBO', options: ['lines', 'paragraphs', 'markers'], default: 'lines' },
+      // 0 = emit every piece; >0 keeps the FIRST `maxItems` (run-budget cap).
+      { name: 'maxItems', type: 'INT', default: 0, min: 0, max: 64 },
+    ],
+  },
 ]
 
 /** Base media slot types (Phase-5 D2). */

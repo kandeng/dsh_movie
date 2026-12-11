@@ -1948,6 +1948,134 @@ async function main(): Promise<void> {
     check('T45 the media seam was never called', seamCalls === 0, `seamCalls=${String(seamCalls)}`)
   }
 
+  // T46 — df18 Text Split fan-out: a pure deterministic parser (NO model call,
+  // no availability gate) splits the linked text and emits EACH piece as its own
+  // TEXT token, so a single-slot sink downstream fires once per piece in order.
+  // The `maxItems` knob caps the emission (run-budget guard) and the `paragraphs`
+  // rule splits on blank-line-separated blocks.
+  {
+    // A capture sink: records every popped piece's artifact (content + order).
+    const sinkFor = (log: string[]): NodeCore => ({
+      usesModel: false,
+      usesTool: false,
+      async invoke(input: CoreInput): Promise<CoreResult> {
+        for (const token of input.tokens) {
+          for (const piece of token.pieces) log.push(piece.artifact)
+        }
+        return { emissions: [], artifact: 'saved' }
+      },
+    })
+
+    // (a) lines rule — one piece per non-empty line, in order; no model call.
+    const linesSeen: string[] = []
+    let seamCalls = 0
+    const graph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: 'alpha\nbeta\ngamma' } },
+      T: { classType: 'TextSplit', inputs: { in: ['A', 0] } },
+      S: { classType: 'SaveOutput', inputs: { media: ['T', 0] } },
+    })
+    const base = createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t46' })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t46',
+      coreFactory: (classType: string, nodeId: string): NodeCore => (nodeId === 'S' ? sinkFor(linesSeen) : base(classType, nodeId)),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://img/x.png', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T46 text-split fan-out run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check('T46 the media seam was never called (pure parser, no model)', seamCalls === 0, `seamCalls=${String(seamCalls)}`)
+    check('T46 the single-slot sink fired once per piece (3)', recorder.executed.filter((node): boolean => node === 'S').length === 3, JSON.stringify(recorder.executed))
+    check('T46 each piece carried its own line, in order', JSON.stringify(linesSeen) === JSON.stringify(['alpha', 'beta', 'gamma']), JSON.stringify(linesSeen))
+
+    // (b) maxItems caps the emission to the FIRST N pieces.
+    const cappedSeen: string[] = []
+    const capGraph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: 'one\ntwo\nthree\nfour' } },
+      T: { classType: 'TextSplit', inputs: { in: ['A', 0], maxItems: 2 } },
+      S: { classType: 'SaveOutput', inputs: { media: ['T', 0] } },
+    })
+    const capBase = createMovieCoreFactory({ graph: capGraph, cacheStore: makeCardStore(), roomId: '!room:t46c' })
+    const capOutcome = await runDataflow({
+      graph: capGraph,
+      runId: 'verify-t46-cap',
+      coreFactory: (classType: string, nodeId: string): NodeCore => (nodeId === 'S' ? sinkFor(cappedSeen) : capBase(classType, nodeId)),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T46 the maxItems-capped run completes', capOutcome.status === 'completed', JSON.stringify(capOutcome))
+    check('T46 maxItems=2 emitted only the first two pieces', JSON.stringify(cappedSeen) === JSON.stringify(['one', 'two']), JSON.stringify(cappedSeen))
+
+    // (c) paragraphs rule — one piece per blank-line-separated block.
+    const paraSeen: string[] = []
+    const paraGraph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: 'scene one\n\nscene two\n\nscene three' } },
+      T: { classType: 'TextSplit', inputs: { in: ['A', 0], rule: 'paragraphs' } },
+      S: { classType: 'SaveOutput', inputs: { media: ['T', 0] } },
+    })
+    const paraBase = createMovieCoreFactory({ graph: paraGraph, cacheStore: makeCardStore(), roomId: '!room:t46p' })
+    const paraOutcome = await runDataflow({
+      graph: paraGraph,
+      runId: 'verify-t46-para',
+      coreFactory: (classType: string, nodeId: string): NodeCore => (nodeId === 'S' ? sinkFor(paraSeen) : paraBase(classType, nodeId)),
+      seams: { availability: AVAILABILITY },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('T46 the paragraphs-rule run completes', paraOutcome.status === 'completed', JSON.stringify(paraOutcome))
+    check('T46 the paragraphs rule split on blank lines (3 blocks)', JSON.stringify(paraSeen) === JSON.stringify(['scene one', 'scene two', 'scene three']), JSON.stringify(paraSeen))
+  }
+
+  // T47 — df18 Text Split fail-loudly: a linked text the rule cannot split
+  // (whitespace only) rejects the run AT the node rather than silently emitting
+  // zero tokens. (A fully empty TextInput emits no token at all, so the node
+  // never fires; whitespace IS delivered and trips the guard.)
+  {
+    let seamCalls = 0
+    const graph = graphOf({
+      A: { classType: 'TextInput', inputs: { text: '   ' } },
+      T: { classType: 'TextSplit', inputs: { in: ['A', 0] } },
+    })
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-t47',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: makeCardStore(), roomId: '!room:t47' }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://img/x.png', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T47 an un-splittable text fails loudly at the Text Split node', outcome.status === 'failed' && outcome.nodeId === 'T', JSON.stringify(outcome))
+    check('T47 the failure names the empty split', outcome.status === 'failed' && outcome.message.includes('no pieces'), outcome.status === 'failed' ? outcome.message : '')
+    check('T47 the media seam was never called', seamCalls === 0, `seamCalls=${String(seamCalls)}`)
+  }
+
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)
   process.exit(failures === 0 ? 0 : 1)
 }

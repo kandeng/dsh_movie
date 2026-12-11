@@ -286,6 +286,16 @@ export interface NodeFanoutItem {
   /** MIME type of the bytes. */
   mime?: string | undefined
   /**
+   * The token piece type of this item's emission (`IMAGE` for media fan-out;
+   * `TEXT` for the df18 Text Split, whose pieces are prose, not media).
+   */
+  pieceType?: 'IMAGE' | 'TEXT' | undefined
+  /**
+   * Skip the per-item room echo entirely (df18 Text Split): pure-text pieces
+   * ride their tokens downstream and post NOTHING to the chatroom.
+   */
+  silent?: boolean | undefined
+  /**
    * The item's own source text (the shot line / view prompt). Rides the
    * executed frame as `bundleTexts` so the Studio Preview can caption each
    * browsed bundle; absent = an image-only bundle.

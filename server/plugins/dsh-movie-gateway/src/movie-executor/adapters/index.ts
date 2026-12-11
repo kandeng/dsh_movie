@@ -175,21 +175,34 @@ const CHARACTER_VIEWS: readonly string[] = [
 ]
 
 /**
- * Split a shot plan into one item per shot: when at least two lines carry a
- * shot marker the marked lines win (their markers stripped — the frame prompt
- * is the shot's prose, not its numbering); otherwise every non-empty line is
- * a shot. The FIRST `maxItems` items are kept (the run-budget cap).
+ * The shared df18 split primitive (Text Split node AND the Storyboard
+ * shot-plan parse): cut `text` into pieces under a named rule.
+ *  - `lines`      — one piece per non-empty trimmed line, markers kept;
+ *  - `paragraphs` — one piece per blank-line-separated block;
+ *  - `markers`    — when at least two lines carry a shot marker the marked
+ *                   lines win (markers stripped — the piece is the prose, not
+ *                   its numbering); otherwise every non-empty line is a piece.
+ * `maxItems` > 0 keeps the FIRST cap pieces; 0 = no cap.
  */
-function splitShotPlan(text: string, maxItems: number): string[] {
+export function splitText(text: string, rule: string, maxItems: number): string[] {
   const lines = text
     .split(/\r?\n/)
     .map((line): string => line.trim())
     .filter((line): boolean => line !== '')
-  const numbered = lines.filter((line): boolean => SHOT_MARKER.test(line))
-  const chosen = numbered.length >= 2 ? numbered : lines
-  return chosen
-    .map((line): string => line.replace(SHOT_MARKER, '').trim() || line)
-    .slice(0, maxItems)
+  let pieces: string[]
+  if (rule === 'paragraphs') {
+    pieces = text
+      .split(/\r?\n[ \t]*\r?\n/)
+      .map((block): string => block.trim())
+      .filter((block): boolean => block !== '')
+  } else if (rule === 'markers') {
+    const numbered = lines.filter((line): boolean => SHOT_MARKER.test(line))
+    const chosen = numbered.length >= 2 ? numbered : lines
+    pieces = chosen.map((line): string => line.replace(SHOT_MARKER, '').trim() || line)
+  } else {
+    pieces = lines
+  }
+  return maxItems > 0 ? pieces.slice(0, maxItems) : pieces
 }
 
 /** The `maxItems` widget value, clamped to the schema's INT bounds. */
@@ -223,7 +236,7 @@ function fanoutItems(schema: MovieNodeSchema, inputs: Record<string, unknown>): 
       (view): string => `${material}\n[${view} — same character; identical face, costume and palette across the sheet]`,
     )
   }
-  const items = splitShotPlan(material, cap)
+  const items = splitText(material, 'markers', cap)
   if (items.length === 0) {
     throw new Error('Storyboard: no shot items found in the linked text — provide a shot plan with one shot per line')
   }
@@ -539,6 +552,7 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
   return {
     async run(ctx: NodeHandlerContext): Promise<NodeHandlerOutput> {
       if (schema.classType === 'Cache') return runCache(ctx)
+      if (schema.classType === 'TextSplit') return runTextSplit(schema, ctx)
       // One flat parts list: single-link slots resolve alone, and an array
       // artifact from a variadic-output source (Cache) splices into the list.
       const parts = schema.inputs.flatMap((slot): unknown[] => resolveSlotValues(ctx, ctx.inputs[slot.name]))
@@ -569,6 +583,42 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
         ...(modality === undefined ? {} : { modality }),
       }
     },
+  }
+}
+
+/**
+ * df18 Text Split: deterministic fan-out of the linked text into TEXT tokens.
+ * No model call, no availability gate, no room echo — each piece rides its own
+ * single-piece token downstream (Model-B, priority `-index`) so every
+ * single-slot node fires once per piece. An unlinked or un-splittable text
+ * fails the run loudly HERE rather than emitting zero tokens silently.
+ */
+function runTextSplit(schema: MovieNodeSchema, ctx: NodeHandlerContext): NodeHandlerOutput {
+  const parts = resolveSlotValues(ctx, ctx.inputs['in'])
+  const material = parts
+    .map((part): string => display(part))
+    .filter((text): boolean => text !== '')
+    .join('\n\n')
+  if (material === '') {
+    throw new Error(
+      'Text Split: no text linked — connect a TEXT output (Text Input, Text Generator, Cache…) to the `in` slot',
+    )
+  }
+  const ruleWidget = schema.widgets.find((widget): boolean => widget.name === 'rule')
+  const rawRule = String(ctx.inputs['rule'] ?? ruleWidget?.default ?? 'lines')
+  const rule = rawRule === 'paragraphs' || rawRule === 'markers' ? rawRule : 'lines'
+  const pieces = splitText(material, rule, fanoutCap(schema, ctx.inputs))
+  if (pieces.length === 0) {
+    throw new Error(`Text Split: the '${rule}' rule found no pieces in the linked text — check the rule against the text shape`)
+  }
+  return {
+    // Legacy batch-walk parity: the piece list as the slot-0 array (the
+    // dataflow core ignores this and emits one token per `fanout` item).
+    outputs: [pieces],
+    artifact: `[Text Split] ${String(pieces.length)} piece(s)`,
+    fanout: pieces.map(
+      (piece): NodeFanoutItem => ({ artifact: piece, text: piece, pieceType: 'TEXT', silent: true }),
+    ),
   }
 }
 
