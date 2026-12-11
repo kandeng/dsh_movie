@@ -1500,6 +1500,33 @@ function comboOptionsOf(widget: NodeWidgetView): readonly string[] {
   return value !== "" && !options.includes(value) ? [...options, value] : options;
 }
 
+/**
+ * Element Plus renders an EMPTY-STRING single-select model value as the bare
+ * `Select` placeholder (it treats `''` as “no selection”), even when an option
+ * with `value=""` exists and is the current pick. The Text Input `axis` widget
+ * uses `''` for its Source-material default, so that default — and any explicit
+ * re-pick of it — displayed as `Select` instead of `Source material`. Route the
+ * empty option through a non-empty sentinel for the select's model + option
+ * values (so it matches and shows its label) and map it back to `''` on update.
+ */
+const COMBO_EMPTY_SENTINEL = "\u0000combo-empty";
+
+/** The select-facing model value: the raw widget value, `''` → sentinel. */
+function comboSelectValue(widget: NodeWidgetView): string {
+  const value = asString(widget.value);
+  return value === "" ? COMBO_EMPTY_SENTINEL : value;
+}
+
+/** The select-facing option value: the raw option, `''` → sentinel. */
+function comboOptionValue(option: string): string {
+  return option === "" ? COMBO_EMPTY_SENTINEL : option;
+}
+
+/** Persist a select pick, mapping the sentinel back to the real `''`. */
+function comboUpdateValue(index: number, value: string): void {
+  setDraftWidget(index, value === COMBO_EMPTY_SENTINEL ? "" : value);
+}
+
 function axisLabelOf(axis: string): string {
   if (axis === "") return translate("素材原文");
   if (axis === "prompt") return translate("提示词");
@@ -2953,10 +2980,10 @@ function goLogin() {
                 @update:model-value="(value) => setDraftWidget(index, value)" />
               <el-select
                 v-else-if="widget.type === 'COMBO'"
-                :model-value="asString(widget.value)"
+                :model-value="comboSelectValue(widget)"
                 :disabled="editorReadonly"
-                @update:model-value="(value) => setDraftWidget(index, value)">
-                <el-option v-for="option in comboOptionsOf(widget)" :key="option" :label="widgetOptionLabel(widget, option)" :value="option" />
+                @update:model-value="(value) => comboUpdateValue(index, String(value))">
+                <el-option v-for="option in comboOptionsOf(widget)" :key="option" :label="widgetOptionLabel(widget, option)" :value="comboOptionValue(option)" />
               </el-select>
               <el-input-number
                 v-else-if="widget.type === 'INT' || widget.type === 'FLOAT'"
