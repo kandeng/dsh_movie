@@ -625,7 +625,7 @@ export async function syncMatrixProfile(
       if (upload.ok) {
         const { content_uri: contentUri } = await upload.json() as { content_uri?: string }
         if (contentUri) {
-          const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/avatar_url`, {
+          const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/avatar_url`, {
             method: 'PUT', headers, body: JSON.stringify({ avatar_url: contentUri }),
           })
           if (!response.ok) logger.warn(`[matrix] syncProfile avatar ${mxid} -> HTTP ${response.status}`)
