@@ -153,8 +153,12 @@ export interface WorkspaceStore {
   deleteCacheCard(roomId: string, nodeId: string, seq: number): CacheCard[]
 }
 
-/** Turn a room id into a stable, filesystem-safe directory name. */
-function sanitizeRoom(roomId: string): string {
+/**
+ * Turn a room id into a stable, filesystem-safe directory name. Exported so the
+ * sibling `workspace-memory.ts` store resolves the SAME `room-<id>` directory
+ * (its `memory/` sidecar lives inside it) without duplicating the sanitization.
+ */
+export function sanitizeRoom(roomId: string): string {
   const safe = roomId.replace(/[^a-zA-Z0-9._-]/g, '_')
   return `room-${safe}`
 }

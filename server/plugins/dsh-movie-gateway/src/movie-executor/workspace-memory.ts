@@ -1,0 +1,369 @@
+/**
+ * The host-authoritative, file-backed per-room SESSION MEMORY manager (slice 2).
+ *
+ * Lives beside {@link createWorkspaceStore}: for each room it owns a `memory/`
+ * sidecar inside the SAME `room-<id>` directory (so memory and graph share one
+ * workspace root and one `sanitizeRoom` naming). Where the workspace store is
+ * the authority for GRAPH STRUCTURE and Matrix is the authority for RAW CHAT,
+ * this store is the curated narrative/decision layer that the conversational
+ * director reads to ground its silent/answer/ask/act routing and writes to
+ * remember what happened.
+ *
+ * Files under `<root>/room-<id>/memory/`:
+ *  - `log.jsonl`          - append-only write-ahead of inbound/outbound/exec events.
+ *  - `state.json`         - the structured, living project state.
+ *  - `summary.json`       - compressed key points (+ the log count they cover).
+ *  - `conclusions.json`   - internal stage conclusions (remembered, not narrated).
+ *  - `artifact-index.json`- manifest binding artifacts to stage/intent/rev/ref.
+ *  - `questions.json`     - open questions awaiting the user's answer.
+ *
+ * Writes are crash-tolerant (write-temp-then-rename, mirroring workspace-store).
+ * Every read degrades to a safe default rather than throwing, so a filesystem
+ * hiccup never takes the gateway down.
+ *
+ * @module dsh-movie-gateway/movie-executor/workspace-memory
+ */
+
+import { randomUUID } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { sanitizeRoom } from '../workspace-store.ts'
+
+/** The kind of one write-ahead log entry. */
+export type MemoryLogKind = 'inbound' | 'outbound' | 'exec'
+
+/** A draft log entry the caller supplies (`at` is stamped on append). */
+export interface MemoryLogDraft {
+  /** inbound = human message; outbound = bot reply; exec = run terminal/stage. */
+  kind: MemoryLogKind
+  /** The message body (inbound/outbound) or a short exec description. */
+  text: string
+  /** Sender id (inbound) or `'bot'` (outbound); omitted for exec. */
+  by?: string
+  /** Exec-only tag (e.g. the terminal frame type or stage name). */
+  tag?: string
+}
+
+/** A stored write-ahead log entry. */
+export interface MemoryLogEntry extends MemoryLogDraft {
+  /** Epoch millis when the entry was appended. */
+  at: number
+}
+
+/** The structured, living project state the director reasons over. */
+export interface ProjectState {
+  /** The story/logline the user is building. */
+  story: string
+  /** The requested visual style. */
+  style: string
+  /** Desired shot count (0 = unknown). */
+  shotCount: number
+  /** Pipeline stages already completed (e.g. `'script'`, `'storyboard'`). */
+  stagesDone: string[]
+  /** The workflow graph revision this state was last reconciled against. */
+  graphRev: number
+  /** Named entities to keep consistent (characters, places, props). */
+  entities: string[]
+}
+
+/** The compressed summary + how much of the log it covers. */
+export interface MemorySummary {
+  /** Compressed key points to remember. */
+  text: string
+  /** Number of log entries folded into this summary. */
+  upto: number
+}
+
+/** One indexed intermediate artifact (a manifest entry; bytes stay in artifacts/). */
+export interface ArtifactRef {
+  /** The producing stage/node (e.g. `'Storyboard'`). */
+  stage: string
+  /** The intent that produced it. */
+  intent: string
+  /** The graph revision in effect when it was produced. */
+  rev: number
+  /** The room-relative content ref (`artifacts/<file>`). */
+  ref: string
+  /** Epoch millis when indexed. */
+  at: number
+}
+
+/** One open question awaiting the user's answer. */
+export interface OpenQuestion {
+  /** Stable id used to resolve it later. */
+  id: string
+  /** The question posted to the room. */
+  question: string
+  /** Epoch millis when asked. */
+  at: number
+}
+
+/** The host-owned, file-backed per-room session memory. */
+export interface WorkspaceMemory {
+  /** Append one write-ahead log entry; returns it with `at` stamped. */
+  append(roomId: string, draft: MemoryLogDraft): MemoryLogEntry
+  /** Read the last `n` log entries (oldest first; empty when none). */
+  readWindow(roomId: string, n: number): MemoryLogEntry[]
+  /** Total number of log entries (cheap count for summarization triggers). */
+  countEntries(roomId: string): number
+  /** Read the project state (a zeroed default when absent). */
+  getState(roomId: string): ProjectState
+  /** Merge a partial update into the project state; returns the stored state. */
+  putState(roomId: string, patch: Partial<ProjectState>): ProjectState
+  /** Read the compressed summary (empty default when absent). */
+  getSummary(roomId: string): MemorySummary
+  /** Store a compressed summary covering the first `upto` log entries. */
+  putSummary(roomId: string, text: string, upto: number): MemorySummary
+  /** Append one internal stage conclusion (remembered, not narrated). */
+  appendConclusion(roomId: string, text: string): void
+  /** Read all stage conclusions, oldest first. */
+  getConclusions(roomId: string): string[]
+  /** Index one produced artifact; returns the stored manifest entry. */
+  indexArtifact(roomId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef
+  /** Read the artifact manifest, oldest first. */
+  getArtifacts(roomId: string): ArtifactRef[]
+  /** Record an open question; returns it with a stable id. */
+  openQuestion(roomId: string, question: string): OpenQuestion
+  /** Resolve (drop) one open question by id (no-op when unknown). */
+  resolveQuestion(roomId: string, id: string): void
+  /** Read the still-open questions, oldest first. */
+  getOpenQuestions(roomId: string): OpenQuestion[]
+  /**
+   * Assemble ONE bounded context blob for the router prompt: project state +
+   * summary + recent conclusions + artifact refs + open questions + a recent
+   * message window, trimmed to `budgetChars`. Lower-priority sections (the
+   * recent window) are dropped first so the head always fits the budget.
+   */
+  assemble(roomId: string, budgetChars: number): string
+}
+
+/** The zeroed project state used when a room has none yet. */
+function emptyState(): ProjectState {
+  return { story: '', style: '', shotCount: 0, stagesDone: [], graphRev: 0, entities: [] }
+}
+
+/** Maximum recent log lines rendered into the assembled context window. */
+const ASSEMBLE_WINDOW = 12
+/** Maximum conclusions/artifacts rendered into the assembled context. */
+const ASSEMBLE_LIST_CAP = 6
+
+/**
+ * Create a file-backed session-memory store rooted at `root` (the SAME workspace
+ * root the graph store uses; each room's memory lives in `room-<id>/memory/`).
+ * @param root - absolute directory holding one sub-directory per room.
+ * @returns the {@link WorkspaceMemory}.
+ */
+export function createWorkspaceMemory(root: string): WorkspaceMemory {
+  /** Resolve (and lazily create) a room's `memory/` directory. */
+  function memoryDir(roomId: string): string {
+    const dir = join(root, sanitizeRoom(roomId), 'memory')
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /** Crash-tolerant JSON write: temp file then atomic rename. */
+  function writeJson(file: string, value: unknown): void {
+    const tmp = `${file}.tmp`
+    writeFileSync(tmp, JSON.stringify(value), 'utf8')
+    renameSync(tmp, file)
+  }
+
+  /** Read + parse a JSON file, degrading to `null` on any failure. */
+  function readJson<T>(file: string): T | null {
+    try {
+      if (!existsSync(file)) return null
+      return JSON.parse(readFileSync(file, 'utf8')) as T
+    } catch {
+      return null
+    }
+  }
+
+  /** Read the whole write-ahead log, skipping malformed lines. */
+  function readLog(roomId: string): MemoryLogEntry[] {
+    const file = join(memoryDir(roomId), 'log.jsonl')
+    try {
+      if (!existsSync(file)) return []
+      const lines = readFileSync(file, 'utf8').split('\n')
+      const entries: MemoryLogEntry[] = []
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (trimmed === '') continue
+        try {
+          entries.push(JSON.parse(trimmed) as MemoryLogEntry)
+        } catch {
+          // A torn/partial trailing line never aborts the read.
+        }
+      }
+      return entries
+    } catch {
+      return []
+    }
+  }
+
+  /** The last `n` log entries (oldest first); shared by readWindow + assemble. */
+  function lastEntries(roomId: string, n: number): MemoryLogEntry[] {
+    if (n <= 0) return []
+    const log = readLog(roomId)
+    return log.slice(Math.max(0, log.length - n))
+  }
+
+  function readState(roomId: string): ProjectState {
+    return { ...emptyState(), ...(readJson<Partial<ProjectState>>(join(memoryDir(roomId), 'state.json')) ?? {}) }
+  }
+
+  function readSummary(roomId: string): MemorySummary {
+    return readJson<MemorySummary>(join(memoryDir(roomId), 'summary.json')) ?? { text: '', upto: 0 }
+  }
+
+  function readConclusions(roomId: string): string[] {
+    const list = readJson<string[]>(join(memoryDir(roomId), 'conclusions.json'))
+    return Array.isArray(list) ? list : []
+  }
+
+  function readArtifacts(roomId: string): ArtifactRef[] {
+    const list = readJson<ArtifactRef[]>(join(memoryDir(roomId), 'artifact-index.json'))
+    return Array.isArray(list) ? list : []
+  }
+
+  function readQuestions(roomId: string): OpenQuestion[] {
+    const list = readJson<OpenQuestion[]>(join(memoryDir(roomId), 'questions.json'))
+    return Array.isArray(list) ? list : []
+  }
+
+  return {
+    append(roomId: string, draft: MemoryLogDraft): MemoryLogEntry {
+      const entry: MemoryLogEntry = { ...draft, at: Date.now() }
+      const file = join(memoryDir(roomId), 'log.jsonl')
+      try {
+        appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8')
+      } catch {
+        // Degrade-safe: a failed append never throws into the relay path.
+      }
+      return entry
+    },
+
+    readWindow(roomId: string, n: number): MemoryLogEntry[] {
+      return lastEntries(roomId, n)
+    },
+
+    countEntries(roomId: string): number {
+      return readLog(roomId).length
+    },
+
+    getState(roomId: string): ProjectState {
+      return readState(roomId)
+    },
+
+    putState(roomId: string, patch: Partial<ProjectState>): ProjectState {
+      const next: ProjectState = { ...readState(roomId), ...patch }
+      writeJson(join(memoryDir(roomId), 'state.json'), next)
+      return next
+    },
+
+    getSummary(roomId: string): MemorySummary {
+      return readSummary(roomId)
+    },
+
+    putSummary(roomId: string, text: string, upto: number): MemorySummary {
+      const next: MemorySummary = { text, upto }
+      writeJson(join(memoryDir(roomId), 'summary.json'), next)
+      return next
+    },
+
+    appendConclusion(roomId: string, text: string): void {
+      if (text.trim() === '') return
+      const list = readConclusions(roomId)
+      list.push(text.trim())
+      writeJson(join(memoryDir(roomId), 'conclusions.json'), list)
+    },
+
+    getConclusions(roomId: string): string[] {
+      return readConclusions(roomId)
+    },
+
+    indexArtifact(roomId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef {
+      const entry: ArtifactRef = { ...ref, at: Date.now() }
+      const list = readArtifacts(roomId)
+      list.push(entry)
+      writeJson(join(memoryDir(roomId), 'artifact-index.json'), list)
+      return entry
+    },
+
+    getArtifacts(roomId: string): ArtifactRef[] {
+      return readArtifacts(roomId)
+    },
+
+    openQuestion(roomId: string, question: string): OpenQuestion {
+      const entry: OpenQuestion = { id: randomUUID(), question, at: Date.now() }
+      const list = readQuestions(roomId)
+      list.push(entry)
+      writeJson(join(memoryDir(roomId), 'questions.json'), list)
+      return entry
+    },
+
+    resolveQuestion(roomId: string, id: string): void {
+      const list = readQuestions(roomId).filter((entry): boolean => entry.id !== id)
+      writeJson(join(memoryDir(roomId), 'questions.json'), list)
+    },
+
+    getOpenQuestions(roomId: string): OpenQuestion[] {
+      return readQuestions(roomId)
+    },
+
+    assemble(roomId: string, budgetChars: number): string {
+      const budget = budgetChars > 0 ? budgetChars : 0
+      const state = readState(roomId)
+      const summary = readSummary(roomId)
+      const conclusions = readConclusions(roomId).slice(-ASSEMBLE_LIST_CAP)
+      const artifacts = readArtifacts(roomId).slice(-ASSEMBLE_LIST_CAP)
+      const questions = readQuestions(roomId)
+      const window = lastEntries(roomId, ASSEMBLE_WINDOW)
+
+      // Sections in PRIORITY order: the head (state/summary) is always kept and
+      // the tail (recent window) is trimmed first when the budget is tight.
+      const sections: string[] = []
+      const stateBits: string[] = []
+      if (state.story !== '') stateBits.push(`story: ${state.story}`)
+      if (state.style !== '') stateBits.push(`style: ${state.style}`)
+      if (state.shotCount > 0) stateBits.push(`shots: ${state.shotCount}`)
+      if (state.stagesDone.length > 0) stateBits.push(`done: ${state.stagesDone.join(', ')}`)
+      if (state.entities.length > 0) stateBits.push(`entities: ${state.entities.join(', ')}`)
+      stateBits.push(`graphRev: ${state.graphRev}`)
+      sections.push(`PROJECT STATE\n${stateBits.join('\n')}`)
+
+      if (summary.text !== '') sections.push(`SUMMARY\n${summary.text}`)
+      if (conclusions.length > 0) sections.push(`CONCLUSIONS\n${conclusions.map((c): string => `- ${c}`).join('\n')}`)
+      if (artifacts.length > 0) {
+        sections.push(`ARTIFACTS\n${artifacts.map((a): string => `- ${a.stage} (rev ${a.rev}): ${a.ref}`).join('\n')}`)
+      }
+      if (questions.length > 0) {
+        sections.push(`OPEN QUESTIONS (awaiting the user)\n${questions.map((q): string => `- ${q.question}`).join('\n')}`)
+      }
+      if (window.length > 0) {
+        const lines = window.map((entry: MemoryLogEntry): string => {
+          const who = entry.kind === 'inbound' ? (entry.by ?? 'user') : entry.kind === 'outbound' ? 'bot' : `exec${entry.tag !== undefined ? `:${entry.tag}` : ''}`
+          return `- ${who}: ${entry.text}`
+        })
+        sections.push(`RECENT MESSAGES\n${lines.join('\n')}`)
+      }
+
+      // Greedily include whole sections while they fit; a section that would
+      // overflow is cut at the remaining budget so the head is never lost.
+      const kept: string[] = []
+      let used = 0
+      for (const section of sections) {
+        const sep = kept.length > 0 ? '\n\n' : ''
+        const cost = sep.length + section.length
+        if (used + cost <= budget) {
+          kept.push(section)
+          used += cost
+          continue
+        }
+        const remaining = budget - used - sep.length
+        if (remaining > 16) kept.push(`${sep}${section.slice(0, remaining - 1)}…`)
+        break
+      }
+      return kept.join('\n\n')
+    },
+  }
+}

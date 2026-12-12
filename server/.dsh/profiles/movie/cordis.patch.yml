@@ -23,7 +23,13 @@
         botUserId: '@dsh_bot:localhost'
         autoJoinRooms: []
         initialSyncLimit: 30
-        agentEnabled: true
+        # The conversational director (MOVIE_DIRECTOR) is the movie profile's
+        # single room "voice": it reads each turn and routes to silent/answer/
+        # ask/act. The generic matrix-chat agent auto-reply is therefore OFF so
+        # the room never gets a double voice. matrix-chat STILL emits
+        # matrix/room-message (the director + /drama listeners consume it) and
+        # still handles mentions; only the every-message agent reply is disabled.
+        agentEnabled: false
         replyWithMentions: true
         maxReconnectDelayMs: 30000
     - id: movie-market

@@ -11,6 +11,9 @@
  * @module @dsh-movie/protocol/templates
  */
 
+import { FUNCTIONAL_NODES, type MovieNodeSchema } from './nodes.ts'
+import type { PromptGraph, PromptGraphNode, WorkflowGraph, WorkflowLinkTuple, WorkflowNode } from './leg-b.ts'
+
 /** One node of a template, keyed locally; expansion assigns real graph ids. */
 export interface TemplateNodeSpec {
   /** Template-local key referenced by {@link TemplateLinkSpec}. */
@@ -230,4 +233,129 @@ export const WORKFLOW_TEMPLATES: readonly WorkflowTemplate[] = [
  */
 export function templateById(id: string): WorkflowTemplate | undefined {
   return WORKFLOW_TEMPLATES.find((template): boolean => template.id === id)
+}
+
+/* -------------------------------------------------------------------------- */
+/* Chat-driven drama materialization (slice 1)                                 */
+/* -------------------------------------------------------------------------- */
+
+/** Schema lookup by class_type for expansion (the functional catalog). */
+const SCHEMA_BY_TYPE: ReadonlyMap<string, MovieNodeSchema> = new Map(
+  FUNCTIONAL_NODES.map((schema): [string, MovieNodeSchema] => [schema.classType, schema]),
+)
+
+/** The script leg's instruction widget (the story rides in on `context`). */
+const SCRIPT_INSTRUCTION =
+  'Write a short-drama script (~1 minute of screen time) from the linked story: scenes, dialogue and action beats.'
+/** The shot-plan leg's instruction widget (the script rides in on `context`). */
+const SHOTPLAN_INSTRUCTION =
+  'Break the linked script into a numbered shot plan, one shot per line (1. , 2. , …); each line is a single visual shot.'
+
+/** Seed a node's widget values: overrides, then schema defaults/COMBO first. */
+function seedWidgets(schema: MovieNodeSchema, overrides: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const values: Record<string, unknown> = {}
+  for (const widget of schema.widgets) {
+    const override = overrides[widget.name]
+    if (override !== undefined) values[widget.name] = override
+    else if (widget.default !== undefined) values[widget.name] = widget.default
+    else if (widget.type === 'COMBO') values[widget.name] = widget.options?.[0] ?? ''
+    else values[widget.name] = ''
+  }
+  return values
+}
+
+/** The two artifacts of materializing the chat-driven drama graph. */
+export interface MaterializedDrama {
+  /** The flattened execution graph fed to the run admission path. */
+  prompt: PromptGraph
+  /** The editor graph committed to the room workspace (canvas-visible). */
+  workflow: WorkflowGraph
+}
+
+/**
+ * Materialize the chat-driven short-drama graph (slice 1) from a story seed.
+ *
+ * A fan-out pipeline, NOT the legacy six-step template: the drafted shot plan
+ * drives `Storyboard`, whose Model-B fan-out emits one frame per shot; each
+ * frame then drives one `VideoGenerator` i2v clip, so a single `/drama`
+ * command yields N frames + N clips that echo into the room for review.
+ * `TextInput` carries the story+style prose; the two `TextGenerator` legs turn
+ * it into a script then a numbered shot plan; `MediaConcat` + `SaveOutput`
+ * close the reel (final assembly is a later increment).
+ *
+ * Both representations are produced together so they agree by construction:
+ * the `prompt` named widget/slot inputs and the `workflow` positional
+ * `widgets_values` + ComfyUI link tuples come from the same seeded values.
+ *
+ * @param seed - the story+style prose and an optional shot cap (default 6).
+ * @returns the runnable PromptGraph and the canvas-visible WorkflowGraph.
+ */
+export function materializeMoviePipeline(seed: { story: string; maxShots?: number }): MaterializedDrama {
+  const maxShots = seed.maxShots ?? 6
+  const specs: ReadonlyArray<{
+    id: number
+    classType: string
+    pos: [number, number]
+    title: string
+    widgets: Readonly<Record<string, unknown>>
+  }> = [
+    { id: 1, classType: 'TextInput', pos: [0, 70], title: 'Story', widgets: { text: seed.story, axis: '' } },
+    { id: 2, classType: 'TextGenerator', pos: [260, 70], title: 'Script', widgets: { prompt: SCRIPT_INSTRUCTION } },
+    { id: 3, classType: 'TextGenerator', pos: [520, 70], title: 'Shot plan', widgets: { prompt: SHOTPLAN_INSTRUCTION } },
+    { id: 4, classType: 'Storyboard', pos: [780, 70], title: 'Storyboard', widgets: { maxItems: maxShots } },
+    { id: 5, classType: 'VideoGenerator', pos: [1040, 70], title: 'Clips', widgets: {} },
+    { id: 6, classType: 'MediaConcat', pos: [1300, 70], title: 'Montage', widgets: {} },
+    { id: 7, classType: 'SaveOutput', pos: [1560, 70], title: 'Save', widgets: {} },
+  ]
+  const links: ReadonlyArray<{ id: number; from: number; fromSlot: number; to: number; toSlot: number }> = [
+    { id: 1, from: 1, fromSlot: 0, to: 2, toSlot: 0 },
+    { id: 2, from: 2, fromSlot: 0, to: 3, toSlot: 0 },
+    { id: 3, from: 3, fromSlot: 0, to: 4, toSlot: 0 },
+    { id: 4, from: 4, fromSlot: 0, to: 5, toSlot: 0 },
+    { id: 5, from: 5, fromSlot: 0, to: 6, toSlot: 0 },
+    { id: 6, from: 6, fromSlot: 0, to: 7, toSlot: 0 },
+  ]
+
+  const prompt: PromptGraph = {}
+  const nodes: WorkflowNode[] = []
+  for (const spec of specs) {
+    const schema = SCHEMA_BY_TYPE.get(spec.classType)
+    if (schema === undefined) throw new Error(`chat-drama graph references unknown class_type ${spec.classType}`)
+    const widgets = seedWidgets(schema, spec.widgets)
+    prompt[String(spec.id)] = {
+      class_type: spec.classType,
+      inputs: { ...widgets },
+      _meta: { title: spec.title },
+    }
+    nodes.push({
+      id: spec.id,
+      type: spec.classType,
+      pos: spec.pos,
+      size: [220, 120],
+      flags: 0,
+      order: 0,
+      mode: 0,
+      title: spec.title,
+      widgets_values: schema.widgets.map((widget): unknown => widgets[widget.name]),
+    })
+  }
+  for (const link of links) {
+    const target = prompt[String(link.to)] as PromptGraphNode
+    const schema = SCHEMA_BY_TYPE.get(target.class_type) as MovieNodeSchema
+    const slot = schema.inputs[link.toSlot]
+    if (slot === undefined) {
+      throw new Error(`chat-drama link ${link.id} targets an out-of-range slot on ${schema.classType}`)
+    }
+    target.inputs[slot.name] = [String(link.from), link.fromSlot]
+  }
+
+  const workflow: WorkflowGraph = {
+    last_node_id: specs.length,
+    last_link_id: links.length,
+    nodes,
+    links: links.map((link): WorkflowLinkTuple => [link.id, link.from, link.fromSlot, link.to, link.toSlot]),
+    groups: [],
+    version: 0.4,
+  }
+  return { prompt, workflow }
 }

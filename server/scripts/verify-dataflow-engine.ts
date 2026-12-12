@@ -12,7 +12,7 @@
  *   node --experimental-strip-types scripts/verify-dataflow-engine.ts
  */
 
-import { PIECE_ROLE, isStoryboardBundleToken, stampBundleRoles, validateI2vBundle, type CacheCard, type ExecMessage, type ExecToken, type PromptGraph, type TokenPiece } from '@dsh-movie/protocol'
+import { PIECE_ROLE, isStoryboardBundleToken, stampBundleRoles, validateI2vBundle, materializeMoviePipeline, type CacheCard, type ExecMessage, type ExecToken, type PromptGraph, type TokenPiece } from '@dsh-movie/protocol'
 import {
   runDataflow,
   type DataflowEventSink,
@@ -23,6 +23,8 @@ import { SpawnToolStep, TOOL_ALLOWED_ENV, scrubEnv, tokenizeCommand } from '../p
 import { runDataflowPrompt, execRuntimeFromEnv, type DataflowJobHooks, type RunDataflowPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/runner.ts'
 import { createBadgeTracker } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/badges.ts'
 import { topoSort, topoSortGuarded } from '../plugins/dsh-movie-gateway/src/movie-executor/topo.ts'
+import { validatePromptGraph } from '../plugins/dsh-movie-gateway/src/movie-executor/validate.ts'
+import { parseDramaCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-drama.ts'
 import { compileSubroutine, checkSubroutineArity, type Subroutine } from '../plugins/dsh-movie-gateway/src/movie-executor/subroutine.ts'
 import { createSubroutineRunner } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/subroutine-runner.ts'
 // Side-effect import: registers the built-in D4 handlers (TextInput, Cache, …).
@@ -2074,6 +2076,76 @@ async function main(): Promise<void> {
     check('T47 an un-splittable text fails loudly at the Text Split node', outcome.status === 'failed' && outcome.nodeId === 'T', JSON.stringify(outcome))
     check('T47 the failure names the empty split', outcome.status === 'failed' && outcome.message.includes('no pieces'), outcome.status === 'failed' ? outcome.message : '')
     check('T47 the media seam was never called', seamCalls === 0, `seamCalls=${String(seamCalls)}`)
+  }
+
+  // T48 — slice-1 chat-driven drama: the materialized `/drama` graph is a valid
+  // PromptGraph, topo-sorts under the guarded sort, and runs end-to-end on canned
+  // seams — the two TextGenerator legs each make ONE model call, Storyboard fans
+  // the numbered shot plan into N frames, VideoGenerator renders one clip per
+  // fanned frame, and the single-slot MediaConcat/SaveOutput fire once per clip.
+  {
+    const { prompt, workflow } = materializeMoviePipeline({ story: 'a knight rescues a dragon, style: watercolor' })
+    const validation = validatePromptGraph(prompt)
+    check('T48 the materialized drama graph validates as a PromptGraph', validation.ok, validation.ok ? `${Object.keys(prompt).length} nodes` : JSON.stringify(validation.nodeErrors))
+    const sorted = topoSortGuarded(prompt)
+    check('T48 the materialized drama graph topo-sorts (acyclic, 7 nodes)', sorted.ok && sorted.order.length === 7, sorted.ok ? sorted.order.join(' -> ') : `cycle: ${sorted.cycle.join(',')}`)
+    check(
+      'T48 the canvas workflow mirrors the prompt graph (7 nodes, 6 links)',
+      workflow.nodes.length === 7 && (workflow.links?.length ?? 0) === 6 && workflow.last_node_id === 7 && workflow.last_link_id === 6,
+      `${workflow.nodes.length} nodes / ${String(workflow.links?.length ?? 0)} links`,
+    )
+
+    let textCalls = 0
+    let imageCalls = 0
+    let videoCalls = 0
+    const recorder = makeRecorder()
+    const outcome = await runDataflow({
+      graph: prompt,
+      runId: 'verify-t48',
+      coreFactory: createMovieCoreFactory({ graph: prompt, cacheStore: makeCardStore(), roomId: '!room:t48' }),
+      seams: {
+        availability: AVAILABILITY,
+        text: async (): Promise<string> => {
+          textCalls++
+          return '1. hero enters\n2. close-up\n3. wide shot'
+        },
+        media: {
+          generate: async (step: string): Promise<{ artifact: string; media: string }> => {
+            if (step === 'VideoGenerator') {
+              videoCalls++
+              return { artifact: `https://v/clip${String(videoCalls)}.mp4`, media: 'video' }
+            }
+            imageCalls++
+            return { artifact: `https://img/frame${String(imageCalls)}.png`, media: 'image' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder,
+      concurrency: 1,
+    })
+    check('T48 the drama run completes end-to-end', outcome.status === 'completed', JSON.stringify(outcome))
+    check('T48 exactly two model calls fired (script + shot-plan legs)', textCalls === 2, `textCalls=${String(textCalls)}`)
+    check('T48 Storyboard fanned the 3-line shot plan into 3 frames', imageCalls === 3, `imageCalls=${String(imageCalls)}`)
+    check('T48 VideoGenerator rendered one clip per frame (3)', videoCalls === 3, `videoCalls=${String(videoCalls)}`)
+    check('T48 the single-slot SaveOutput fired once per clip (3)', recorder.executed.filter((node): boolean => node === '7').length === 3, JSON.stringify(recorder.executed))
+  }
+
+  // T48b — the pure `/drama` command parser: an explicit leading prefix (case-
+  // insensitive, whitespace-trimmed) with a word boundary; ordinary chat and
+  // look-alike prefixes never misfire (the whole point of an explicit trigger).
+  {
+    const knight = parseDramaCommand('/drama a knight rescues a dragon, style: watercolor')
+    check('T48b a leading /drama prefix parses the story prose', knight !== null && knight.story === 'a knight rescues a dragon, style: watercolor', JSON.stringify(knight))
+    const padded = parseDramaCommand('   /DRAMA    watercolor test   ')
+    check('T48b the prefix is case-insensitive and the prose is trimmed', padded !== null && padded.story === 'watercolor test', JSON.stringify(padded))
+    const bare = parseDramaCommand('/drama')
+    check('T48b a bare /drama prefix parses with an empty story', bare !== null && bare.story === '', JSON.stringify(bare))
+    check('T48b a look-alike prefix (/dramatic) is not a command', parseDramaCommand('/dramatic story') === null)
+    check('T48b a mid-message /drama is not a command', parseDramaCommand('hello /drama world') === null)
+    check('T48b ordinary chat is not a command', parseDramaCommand('just talking about a film') === null)
+    check('T48b an empty body is not a command', parseDramaCommand('   ') === null)
   }
 
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)

@@ -59,7 +59,7 @@ import type {
   MatrixUserId,
   RoomRole,
 } from '@dsh-movie/protocol'
-import { IMPLEMENTED_METHODS, methodFromApiPath, initialPipelineStatus, parseTxnNarration } from '@dsh-movie/protocol'
+import { IMPLEMENTED_METHODS, methodFromApiPath, initialPipelineStatus, parseTxnNarration, materializeMoviePipeline } from '@dsh-movie/protocol'
 import type { MatrixIdentity, MatrixPrincipal } from 'dsh-matrix-identity/types'
 import {
   CANNED_ASSETS,
@@ -80,7 +80,10 @@ import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dat
 import { SpawnToolStep } from './movie-executor/tool-step.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
+import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
+import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
+import type { DirectorDecision } from './movie-executor/llm-text.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
 import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
@@ -206,6 +209,29 @@ export interface GatewayServerDeps {
    * Loopback-trusted like `/prompt` (no bearer gate).
    */
   audition?: ((params: Record<string, unknown>) => Promise<{ bytes: Uint8Array; mime: string }>) | undefined
+  /**
+   * Optional slice-1 chat-driven drama switch (`MOVIE_CHAT_DRAMA`, default ON).
+   * When true the gateway registers a SECOND `matrix/room-message` listener that
+   * turns an explicit `/drama <story>` command into a materialized graph, commits
+   * it to the room workspace (open canvases redraw), executes it, and narrates
+   * start + done/failed back to the room. Independent of D7 (needs no
+   * canvasAgent/intentMiner); absent/false → the listener never registers.
+   */
+  chatDrama?: boolean | undefined
+  /**
+   * Optional slice-2 conversational director switch (`MOVIE_DIRECTOR`, default
+   * OFF). When true the gateway registers a UNIFIED `matrix/room-message`
+   * listener that routes each message to silent/answer/ask/act using the
+   * per-room session memory + the router seam, and REPLACES the D7 miner and
+   * chat-drama listeners (mutually exclusive, so a message is never handled
+   * twice). Requires {@link GatewayServerDeps.memory} and
+   * {@link GatewayServerDeps.router}; absent/false → today's behavior is unchanged.
+   */
+  conversationalDirector?: boolean | undefined
+  /** Optional slice-2 per-room session memory store (`room-<id>/memory/`). */
+  memory?: WorkspaceMemory | undefined
+  /** Optional slice-2 director router + memory summarizer seam. */
+  router?: DirectorRouter | undefined
 }
 
 /**
@@ -278,6 +304,28 @@ export interface RoomMessageLike {
  * `(handler) => ctx.on('matrix/room-message', handler)` satisfies this.
  */
 export type RoomMessageSubscribe = (handler: (message: RoomMessageLike) => void) => () => void
+
+/**
+ * The slice-2 conversational director router + memory-summarizer seam. `LlmTextAgent`
+ * satisfies it structurally (`routeTurn` + `summarize`); kept as a minimal
+ * interface so the gateway never depends on the concrete Bailian class.
+ */
+export interface DirectorRouter {
+  /** Route one inbound message to a silent/answer/ask/act decision. */
+  routeTurn(utterance: string, memoryContext: string): Promise<DirectorDecision>
+  /** Compress a recent conversation window into the running summary. */
+  summarize(windowText: string, priorSummary: string): Promise<string>
+}
+
+/**
+ * The outcome of admitting one prompt run (slice-1 Task 2). On success it
+ * carries the assigned `{ promptId, number }`; on rejection it carries the HTTP
+ * status + body {@link handlePromptPost} would have sent, so a non-HTTP caller
+ * (the chat-drama path) can narrate the failure without an HTTP surface.
+ */
+export type AdmitRunResult =
+  | { ok: true; promptId: string; number: number }
+  | { ok: false; status: number; body: Record<string, unknown> }
 
 /** One live movie pipeline run (P3-M4): its evolving status and mux subscribers. */
 interface MovieRunRecord {
@@ -472,7 +520,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, memory, router } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -599,7 +647,25 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // otherwise completely silent, so trace the mine decision on stdout.
     console.log('[movie-gateway] D7 mine room=%s intent=%s', message.roomId, intent === null ? 'NONE' : JSON.stringify(intent))
     if (intent === null) return
-    const roomId = message.roomId
+    const result = await runActForRoom(message.roomId, message.senderId, intent, 'D7')
+    if (result.committed) {
+      console.log('[movie-gateway] D7 applied room=%s rev=%s intent="%s"', message.roomId, String(result.rev), intent)
+    }
+  }
+
+  /**
+   * The shared ACT path: plan an intent into a validated op-script, apply it to
+   * the committed HEAD graph, commit, fan the new HEAD out to watchers, and
+   * narrate once (D9). Reused by D7 (label `'D7'`) and the slice-2 conversational
+   * director (label `'director'`) so both share ONE txn/commit/fanout pipeline.
+   * @param roomId - the room whose canvas is edited.
+   * @param senderId - the acting author (commit attribution).
+   * @param intent - the distilled imperative instruction for the planner.
+   * @param label - commit-message/log label (`'D7'` or `'director'`).
+   * @returns whether the edit committed, and the new revision when it did.
+   */
+  async function runActForRoom(roomId: string, senderId: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }> {
+    if (canvasAgent === undefined) return { committed: false, rev: undefined }
     // Snapshot HEAD right before the (slow) planner turn so the ops are generated
     // against the graph we will apply to and commit over; a concurrent commit then
     // surfaces as a baseRev conflict and is dropped rather than clobbered (R5).
@@ -607,28 +673,27 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const baseGraph: WorkflowGraph = head?.graph
       ?? { last_node_id: 0, last_link_id: 0, nodes: [], links: [], groups: [], version: 0.4 }
     const baseRev = head?.rev
-    console.log('[movie-gateway] D7 plan start room=%s headRev=%s', roomId, String(baseRev))
+    console.log('[movie-gateway] %s plan start room=%s headRev=%s', label, roomId, String(baseRev))
     const plan = await canvasAgent.generate(roomId, intent, head?.graph ?? null)
-    console.log('[movie-gateway] D7 plan done room=%s ok=%s %s', roomId, String(plan.ok), plan.ok ? '' : `code=${plan.code} msg=${plan.message}`)
+    console.log('[movie-gateway] %s plan done room=%s ok=%s %s', label, roomId, String(plan.ok), plan.ok ? '' : `code=${plan.code} msg=${plan.message}`)
     if (!plan.ok) {
-      logger.warn('[movie-gateway] D7 plan rejected room=%s: %s (%s)', roomId, plan.message, plan.code)
-      return
+      logger.warn('[movie-gateway] %s plan rejected room=%s: %s (%s)', label, roomId, plan.message, plan.code)
+      return { committed: false, rev: undefined }
     }
     const outcome = applyOpsToGraph(baseGraph, plan.script.ops)
     if (!outcome.committed) {
       const failed = outcome.results.find((entry): boolean => !entry.ok)
-      logger.warn('[movie-gateway] D7 txn rolled back room=%s at op[%d]: %s', roomId, failed?.index ?? -1, failed?.error ?? 'unknown')
-      return
+      logger.warn('[movie-gateway] %s txn rolled back room=%s at op[%d]: %s', label, roomId, failed?.index ?? -1, failed?.error ?? 'unknown')
+      return { committed: false, rev: undefined }
     }
-    const author: MatrixUserId = message.senderId
-    const commit = workflowStore.putGraph(roomId, outcome.graph, author, baseRev, `D7: ${intent}`)
+    const commit = workflowStore.putGraph(roomId, outcome.graph, senderId, baseRev, `${label}: ${intent}`)
     if (!commit.ok) {
-      logger.warn('[movie-gateway] D7 commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
-      return
+      logger.warn('[movie-gateway] %s commit conflict room=%s (head rev %d)', label, roomId, commit.current.rev)
+      return { committed: false, rev: undefined }
     }
-    broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
+    broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: senderId })
     await notifier.narrateTxn(roomId, outcome.summary)
-    console.log('[movie-gateway] D7 applied room=%s rev=%d ops=%d intent="%s"', roomId, commit.record.rev, plan.script.ops.length, intent)
+    return { committed: true, rev: commit.record.rev }
   }
 
   /** Enqueue one D7 pass behind the room's prior pass (never interleave). */
@@ -650,10 +715,265 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   // Register the D7 listener only when the full seam is wired (planner + miner +
-  // event source); the unsubscribe runs in `stop()` so a host reload never leaks.
+  // event source) AND the slice-2 director is off (the director subsumes D7, so
+  // both never run); the unsubscribe runs in `stop()` so a host reload never leaks.
   const unsubscribeRoomMessages =
-    canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
+    conversationalDirector !== true && canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleRoomMessage)
+      : undefined
+
+  // ── Slice 1: chat-driven drama run ──
+  // A deterministic `/drama <story>` command materializes the short-drama graph,
+  // commits it to the room workspace (open Studio canvases redraw from the
+  // broadcast), executes it, and narrates start + done/failed back to the room.
+  // Independent of D7's intent miner: an explicit prefix has no misclassification
+  // surface, so ordinary chat can never trigger a run.
+  /** Per-room serialization so concurrent commands never interleave commits. */
+  const dramaQueues = new Map<string, Promise<void>>()
+  /** Terminal-frame taps: promptId → the room to narrate done/failed into. */
+  const dramaRuns = new Map<string, string>()
+  /** Slice-2 memory capture: promptId → the director run's room/intent/artifacts. */
+  const memoryRuns = new Map<string, { roomId: string; intent: string; artifacts: { stage: string; ref: string }[] }>()
+
+  /** Run one `/drama` command for a room: materialize → commit → run → narrate. */
+  async function runDramaForRoom(message: RoomMessageLike, command: DramaCommand): Promise<void> {
+    const roomId = message.roomId
+    if (command.story === '') {
+      await notifier.postText(roomId, 'Usage: /drama <story and style> — e.g. "/drama a knight rescues a dragon, style: watercolor".')
+      return
+    }
+    const { prompt, workflow } = materializeMoviePipeline({ story: command.story })
+    // Commit the graph so any open Studio canvas redraws from the broadcast; the
+    // canvas stays hidden for phone users, but the run becomes inspectable.
+    const head = workflowStore.getHead(roomId)
+    const author: MatrixUserId = message.senderId
+    const commit = workflowStore.putGraph(roomId, workflow, author, head?.rev, 'chat-drama')
+    if (commit.ok) {
+      broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
+    } else {
+      logger.warn('[movie-gateway] chat-drama commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+    }
+    await notifier.postText(roomId, `Drafting your short drama — "${command.story}". Script → shot plan → storyboard → clips…`)
+    const result = await admitPromptRun(prompt, roomId, '')
+    if (!result.ok) {
+      const reason = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
+      await notifier.postText(roomId, `Could not start the drama run: ${reason}`)
+      return
+    }
+    // Arm the terminal-frame tap so a done/failed summary posts once the run ends.
+    dramaRuns.set(result.promptId, roomId)
+    // Slice-2: arm the memory capture so the run's artifacts + outcome are remembered.
+    if (memory !== undefined) memoryRuns.set(result.promptId, { roomId, intent: command.story, artifacts: [] })
+    console.log('[movie-gateway] chat-drama started room=%s prompt=%s nodes=%d', roomId, result.promptId, workflow.nodes.length)
+  }
+
+  /** Enqueue one `/drama` pass behind the room's prior pass (never interleave). */
+  function handleDramaMessage(message: RoomMessageLike): void {
+    const command = parseDramaCommand(message.body)
+    // Never enqueue ordinary chat: only an explicit `/drama` prefix qualifies.
+    if (command === null) return
+    const roomId = message.roomId
+    const prior = dramaQueues.get(roomId) ?? Promise.resolve()
+    const next = prior.then(
+      (): Promise<void> => runDramaForRoom(message, command),
+      (): Promise<void> => runDramaForRoom(message, command),
+    )
+    dramaQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    void next.catch((error: unknown): void => {
+      console.log('[movie-gateway] chat-drama handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] chat-drama handler failed room=%s: %s', roomId, String(error))
+    })
+  }
+
+  /** Narrate a drama run's terminal frame into its room (done/failed summary). */
+  function tapDramaTerminal(messages: readonly ExecMessage[]): void {
+    if (dramaRuns.size === 0) return
+    for (const message of messages) {
+      const promptId = (message.data as { prompt_id?: string }).prompt_id
+      if (promptId === undefined) continue
+      const roomId = dramaRuns.get(promptId)
+      if (roomId === undefined) continue
+      if (message.type === 'execution_success') {
+        dramaRuns.delete(promptId)
+        const cost = message.data.cost
+        void notifier.postText(roomId, cost !== undefined
+          ? `Drama complete — ${cost.executed} step(s), ${cost.modelCalls} model call(s). Your script, storyboard frames and clips are posted above.`
+          : 'Drama complete — your script, storyboard frames and clips are posted above.')
+      } else if (message.type === 'execution_error') {
+        dramaRuns.delete(promptId)
+        void notifier.postText(roomId, `Drama run failed at ${message.data.node_type} (${message.data.node_id}): ${message.data.exception_message}`)
+      } else if (message.type === 'execution_interrupted') {
+        dramaRuns.delete(promptId)
+        void notifier.postText(roomId, 'Drama run was interrupted before completing.')
+      }
+    }
+  }
+
+  // Register the slice-1 chat-drama listener when the switch is on and the room
+  // event source is wired; the unsubscribe runs in `stop()` so a reload never leaks.
+  // Slice-2 director subsumes `/drama`, so this is suppressed while the director is on.
+  const unsubscribeDramaMessages =
+    conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
+      ? onRoomMessage(handleDramaMessage)
+      : undefined
+
+  // ── Slice 2: conversational collaborative director ──
+  // One unified `matrix/room-message` listener that grounds each inbound message
+  // in the per-room session memory and routes it to silent/answer/ask/act. ACT
+  // reuses the shared `runActForRoom` graph pipeline; `/drama` stays a
+  // deterministic (no-model) fast-path. Registered INSTEAD of the D7 + chat-drama
+  // listeners so a message is never handled twice.
+  /** Character budget for the assembled memory context fed to the router. */
+  const MEMORY_ASSEMBLE_BUDGET = 4000
+  /** Fold the log into the summary once this many new entries accumulate. */
+  const MEMORY_SUMMARY_EVERY = 24
+  /** Per-room serialization so concurrent messages never interleave memory writes. */
+  const directorQueues = new Map<string, Promise<void>>()
+
+  /** Collect `artifacts/<file>` refs from one executed frame's output values. */
+  function artifactRefsOf(output: Record<string, unknown>): string[] {
+    const refs: string[] = []
+    const walk = (value: unknown): void => {
+      if (typeof value === 'string') {
+        if (value.startsWith('artifacts/')) refs.push(value)
+        return
+      }
+      if (Array.isArray(value)) {
+        for (const entry of value) walk(entry)
+        return
+      }
+      if (value !== null && typeof value === 'object') {
+        for (const entry of Object.values(value as Record<string, unknown>)) walk(entry)
+      }
+    }
+    walk(output)
+    return refs
+  }
+
+  /** Capture a director-initiated run's artifacts + terminal outcome into memory. */
+  function tapDirectorMemory(messages: readonly ExecMessage[]): void {
+    if (memory === undefined || memoryRuns.size === 0) return
+    for (const message of messages) {
+      const promptId = (message.data as { prompt_id?: string }).prompt_id
+      if (promptId === undefined) continue
+      const run = memoryRuns.get(promptId)
+      if (run === undefined) continue
+      if (message.type === 'executed') {
+        for (const ref of artifactRefsOf(message.data.output)) run.artifacts.push({ stage: message.data.node, ref })
+        continue
+      }
+      if (message.type === 'execution_success') {
+        memoryRuns.delete(promptId)
+        const cost = message.data.cost
+        const text = cost !== undefined ? `run complete: ${cost.executed} step(s), ${cost.modelCalls} model call(s)` : 'run complete'
+        memory.append(run.roomId, { kind: 'exec', text, tag: 'execution_success' })
+        const rev = workflowStore.getHead(run.roomId)?.rev ?? 0
+        for (const artifact of run.artifacts) {
+          memory.indexArtifact(run.roomId, { stage: artifact.stage, intent: run.intent, rev, ref: artifact.ref })
+        }
+        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" ${text}; ${run.artifacts.length} artifact(s) produced.`)
+        memory.putState(run.roomId, { graphRev: rev, story: run.intent })
+      } else if (message.type === 'execution_error') {
+        memoryRuns.delete(promptId)
+        const text = `run failed at ${message.data.node_type} (${message.data.node_id}): ${message.data.exception_message}`
+        memory.append(run.roomId, { kind: 'exec', text, tag: 'execution_error' })
+        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" failed: ${message.data.exception_message}`)
+      } else if (message.type === 'execution_interrupted') {
+        memoryRuns.delete(promptId)
+        memory.append(run.roomId, { kind: 'exec', text: 'run interrupted', tag: 'execution_interrupted' })
+        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" was interrupted.`)
+      }
+    }
+  }
+
+  /** Fold the log into the running summary once enough new entries accumulate. */
+  async function maybeSummarize(roomId: string): Promise<void> {
+    if (memory === undefined || router === undefined) return
+    const total = memory.countEntries(roomId)
+    const summary = memory.getSummary(roomId)
+    const pending = total - summary.upto
+    if (pending < MEMORY_SUMMARY_EVERY) return
+    const windowText = memory.readWindow(roomId, pending)
+      .map((entry): string => `${entry.kind}${entry.by !== undefined ? `(${entry.by})` : ''}: ${entry.text}`)
+      .join('\n')
+    const next = await router.summarize(windowText, summary.text)
+    memory.putSummary(roomId, next, total)
+    console.log('[movie-gateway] director summarized room=%s entries=%d', roomId, total)
+  }
+
+  /** Resolve every open question (the user has answered / moved on). */
+  function resolveOpenQuestions(roomId: string): void {
+    if (memory === undefined) return
+    for (const question of memory.getOpenQuestions(roomId)) memory.resolveQuestion(roomId, question.id)
+  }
+
+  /** Run one director routing pass for a room: ingest → assemble → route → dispatch. */
+  async function runDirectorForRoom(message: RoomMessageLike): Promise<void> {
+    if (memory === undefined || router === undefined) return
+    const roomId = message.roomId
+    const body = message.body.trim()
+    // Never route our own narration (defensive; the bot is already filtered out).
+    if (body === '' || parseTxnNarration(body) !== null) return
+
+    memory.append(roomId, { kind: 'inbound', text: body, by: message.senderId })
+    // Deterministic fast-path: an explicit /drama command bypasses the model.
+    const command = parseDramaCommand(body)
+    if (command !== null) {
+      await runDramaForRoom(message, command)
+      await maybeSummarize(roomId)
+      return
+    }
+
+    const context = memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET)
+    const decision = await router.routeTurn(body, context)
+    console.log('[movie-gateway] director route room=%s action=%s', roomId, decision.action)
+    switch (decision.action) {
+      case 'silent':
+        break
+      case 'answer':
+        resolveOpenQuestions(roomId)
+        await notifier.postText(roomId, decision.reply)
+        memory.append(roomId, { kind: 'outbound', text: decision.reply, by: 'bot' })
+        break
+      case 'ask':
+        await notifier.postText(roomId, decision.question)
+        memory.openQuestion(roomId, decision.question)
+        memory.append(roomId, { kind: 'outbound', text: decision.question, by: 'bot' })
+        break
+      case 'act': {
+        resolveOpenQuestions(roomId)
+        const result = await runActForRoom(roomId, message.senderId, decision.intent, 'director')
+        if (result.committed) {
+          memory.appendConclusion(roomId, `Applied canvas edit: ${decision.intent} (rev ${result.rev}).`)
+          memory.putState(roomId, { graphRev: result.rev ?? 0 })
+        }
+        break
+      }
+    }
+    await maybeSummarize(roomId)
+  }
+
+  /** Enqueue one director pass behind the room's prior pass (never interleave). */
+  function handleDirectorMessage(message: RoomMessageLike): void {
+    if (memory === undefined || router === undefined || onRoomMessage === undefined) return
+    const roomId = message.roomId
+    const prior = directorQueues.get(roomId) ?? Promise.resolve()
+    const next = prior.then(
+      (): Promise<void> => runDirectorForRoom(message),
+      (): Promise<void> => runDirectorForRoom(message),
+    )
+    directorQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    void next.catch((error: unknown): void => {
+      console.log('[movie-gateway] director handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] director handler failed room=%s: %s', roomId, String(error))
+    })
+  }
+
+  // Register the slice-2 director listener INSTEAD of D7 + chat-drama when the
+  // switch is on and the full seam (memory + router + event source) is wired.
+  const unsubscribeDirectorMessages =
+    conversationalDirector === true && memory !== undefined && router !== undefined && onRoomMessage !== undefined
+      ? onRoomMessage(handleDirectorMessage)
       : undefined
 
   /** Send one lifecycle message to a socket when it is open. */
@@ -666,6 +986,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     for (const client of execClients) {
       for (const message of messages) sendExec(client, message)
     }
+    // Slice 1: narrate a chat-drama run's terminal frame back to its room.
+    tapDramaTerminal(messages)
+    // Slice 2: capture a director-initiated run's artifacts + outcome into memory.
+    tapDirectorMemory(messages)
   }
 
   /** Send one mux frame to a socket when it is open. */
@@ -1775,44 +2099,22 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
-   * Shared `POST /prompt` handler for both the Leg B surface (`/prompt`) and the
-   * ComfyUI frontend (`/comfy/api/prompt`): parse -> validate (400 with
-   * `node_errors`) -> topo-sort (400 on a cycle) -> schedule. When the executor
-   * deps are present (`deps.jobs`) the graph runs as a `movie-exec` background
-   * job that broadcasts the lifecycle in dependency order; otherwise — or if job
-   * admission throws — it falls back to the canned lifecycle so
-   * `verify-comfy-bridge` stays green. Always answers `{ prompt_id, number }`.
-   * @param req - the POST request carrying `{ prompt }`.
-   * @param res - the response to settle.
+   * Admit one prompt run: validate (400 with `node_errors`) → resolve the exec
+   * runtime → topo-sort (400 on a cycle) → pre-run gate (503 on refusal) → build
+   * the executor deps → schedule the `movie-exec` job. When `deps.jobs` is absent
+   * — or job admission throws — it falls back to the canned lifecycle so
+   * `verify-comfy-bridge` stays green. Extracted verbatim from
+   * {@link handlePromptPost} (slice-1 Task 2) so the chat-drama path can trigger
+   * a run without an HTTP surface; the HTTP handler now just maps this result to
+   * a response, so its 400/503/200 behavior is unchanged.
+   * @param prompt - the flattened execution graph to run.
+   * @param roomId - the room to thread notices/echoes into (`''` = none).
+   * @param clientId - the submitting exec client id (cancel-on-disconnect).
    */
-  async function handlePromptPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    let prompt: PromptGraph
-    // The Leg B `/prompt` surface is room-agnostic; the client may optionally
-    // thread the active room so D15 notices / D8 echoes land somewhere.
-    let roomId = ''
-    // P8-M6: the submitting exec client's id (matches its `/ws?clientId=`),
-    // used to cancel this job if that client disconnects before it settles.
-    let clientId = ''
-    try {
-      const params = await readParams(req)
-      const raw = params['prompt']
-      if (typeof raw !== 'object' || raw === null) {
-        sendRaw(res, 400, { error: 'bad-request', message: 'prompt graph is required' })
-        return
-      }
-      prompt = raw as PromptGraph
-      roomId = stringParam(params, 'room_id') ?? stringParam(params, 'roomId') ?? ''
-      clientId = stringParam(params, 'client_id') ?? stringParam(params, 'clientId') ?? ''
-    } catch (error) {
-      logger.warn('[movie-gateway] /prompt bad body: %s', String(error))
-      sendRaw(res, 400, { error: 'bad-request', message: 'invalid JSON body' })
-      return
-    }
-
+  async function admitPromptRun(prompt: PromptGraph, roomId: string, clientId: string): Promise<AdmitRunResult> {
     const validation = validatePromptGraph(prompt)
     if (!validation.ok) {
-      sendRaw(res, 400, { error: 'invalid_prompt', message: 'prompt graph failed validation', node_errors: validation.nodeErrors })
-      return
+      return { ok: false, status: 400, body: { error: 'invalid_prompt', message: 'prompt graph failed validation', node_errors: validation.nodeErrors } }
     }
     // df12 cutover: the token dataflow runtime (Phase 3 §7) is the DEFAULT;
     // DSH_EXEC_RUNTIME=batch opts a host back onto the legacy walk. The runtime
@@ -1826,14 +2128,17 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // UNGUARDED cycle fails the guarded sort too and is rejected on both.
     const sorted = runtime === 'dataflow' ? topoSortGuarded(prompt) : topoSort(prompt)
     if (!sorted.ok) {
-      sendRaw(res, 400, {
-        error: 'invalid_prompt',
-        message: runtime === 'dataflow'
-          ? 'prompt graph has an unguarded cycle (a recurrence must thread a Loop guard)'
-          : 'prompt graph has a cycle',
-        node_errors: { '': { class_type: '', errors: [`cycle detected among nodes: ${sorted.cycle.join(', ')}`] } },
-      })
-      return
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: 'invalid_prompt',
+          message: runtime === 'dataflow'
+            ? 'prompt graph has an unguarded cycle (a recurrence must thread a Loop guard)'
+            : 'prompt graph has a cycle',
+          node_errors: { '': { class_type: '', errors: [`cycle detected among nodes: ${sorted.cycle.join(', ')}`] } },
+        },
+      }
     }
 
     const promptId = randomUUID()
@@ -1849,8 +2154,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         logger.warn('[movie-gateway] /prompt refused by pre-run gate: %s', message)
-        sendRaw(res, 503, { error: 'backend-unready', message })
-        return
+        return { ok: false, status: 503, body: { error: 'backend-unready', message } }
       }
     }
 
@@ -1914,8 +2218,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           : startPromptJob(execDeps, prompt, sorted.order)
         // P8-M6: bind the job to its submitting client so a disconnect cancels it.
         trackClientJob(clientId, jobId)
-        sendRaw(res, 200, { prompt_id: promptId, number })
-        return
+        return { ok: true, promptId, number }
       } catch (error) {
         // Job admission can refuse (e.g. no attached controller); degrade to the
         // canned lifecycle rather than failing the submit.
@@ -1924,7 +2227,50 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
 
     broadcastExec(cannedLifecycle(promptId, number, nodeIdsOf(prompt)))
-    sendRaw(res, 200, { prompt_id: promptId, number })
+    return { ok: true, promptId, number }
+  }
+
+  /**
+   * Shared `POST /prompt` handler for both the Leg B surface (`/prompt`) and the
+   * ComfyUI frontend (`/comfy/api/prompt`): parse -> validate (400 with
+   * `node_errors`) -> topo-sort (400 on a cycle) -> schedule. When the executor
+   * deps are present (`deps.jobs`) the graph runs as a `movie-exec` background
+   * job that broadcasts the lifecycle in dependency order; otherwise — or if job
+   * admission throws — it falls back to the canned lifecycle so
+   * `verify-comfy-bridge` stays green. Always answers `{ prompt_id, number }`.
+   * @param req - the POST request carrying `{ prompt }`.
+   * @param res - the response to settle.
+   */
+  async function handlePromptPost(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let prompt: PromptGraph
+    // The Leg B `/prompt` surface is room-agnostic; the client may optionally
+    // thread the active room so D15 notices / D8 echoes land somewhere.
+    let roomId = ''
+    // P8-M6: the submitting exec client's id (matches its `/ws?clientId=`),
+    // used to cancel this job if that client disconnects before it settles.
+    let clientId = ''
+    try {
+      const params = await readParams(req)
+      const raw = params['prompt']
+      if (typeof raw !== 'object' || raw === null) {
+        sendRaw(res, 400, { error: 'bad-request', message: 'prompt graph is required' })
+        return
+      }
+      prompt = raw as PromptGraph
+      roomId = stringParam(params, 'room_id') ?? stringParam(params, 'roomId') ?? ''
+      clientId = stringParam(params, 'client_id') ?? stringParam(params, 'clientId') ?? ''
+    } catch (error) {
+      logger.warn('[movie-gateway] /prompt bad body: %s', String(error))
+      sendRaw(res, 400, { error: 'bad-request', message: 'invalid JSON body' })
+      return
+    }
+
+    const result = await admitPromptRun(prompt, roomId, clientId)
+    if (!result.ok) {
+      sendRaw(res, result.status, result.body)
+      return
+    }
+    sendRaw(res, 200, { prompt_id: result.promptId, number: result.number })
   }
 
   /** Stream a file from disk with a MIME type, or 404 when absent. */
@@ -2293,6 +2639,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     },
     async stop(): Promise<void> {
       unsubscribeRoomMessages?.()
+      unsubscribeDramaMessages?.()
+      unsubscribeDirectorMessages?.()
       for (const client of execWs.clients) client.terminate()
       for (const client of muxWs.clients) client.terminate()
       execClients.clear()

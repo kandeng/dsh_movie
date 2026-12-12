@@ -280,6 +280,120 @@ function parseIntentRouterReply(reply: string): string | null {
 }
 
 /**
+ * The conversational director's decision for ONE inbound room message (slice 2).
+ * Exactly one `action` is chosen; the matching optional field carries its
+ * payload. `act` reuses the D7 canvas planner via `intent`; `answer`/`ask` post
+ * `reply`/`question` back to the room; `silent` posts nothing.
+ */
+export type DirectorDecision =
+  | { action: 'silent' }
+  | { action: 'answer'; reply: string }
+  | { action: 'ask'; question: string }
+  | { action: 'act'; intent: string }
+
+/**
+ * Compose the slice-2 director-router prompt: a CHEAP classification turn that
+ * picks one of silent/answer/ask/act for a message, grounded in the assembled
+ * per-room memory context. Degrades to `silent` on any parse failure (see
+ * {@link parseDirectorRouterReply}) so routing never throws into the relay path.
+ * @param utterance - the inbound human message body.
+ * @param memoryContext - the bounded blob from `WorkspaceMemory.assemble`.
+ * @returns the router instruction prompt.
+ */
+export function buildDirectorRouterPrompt(utterance: string, memoryContext: string): string {
+  return [
+    'You are the dsh_movie conversational director. Decide the SINGLE next action',
+    'for one inbound room message, using the memory context below.',
+    '',
+    'Choose exactly one action:',
+    '- "silent": no bot response is needed (small talk, users talking among themselves, thinking aloud).',
+    '- "answer": the message asks something you can answer or give feedback on directly. Provide "reply".',
+    '- "ask": you need clarification or confirmation before acting (ambiguous intent, missing detail, or an action needing permission). Provide "question".',
+    '- "act": the message asks to build or edit the movie (create/modify the workflow graph, generate a drama, change shots/style). Provide "intent": one concise imperative instruction for the canvas planner.',
+    '',
+    'RULES:',
+    '1. Prefer "ask" over "act" when the request is ambiguous or destructive; prefer "silent" over "answer" for chatter not aimed at the bot.',
+    '2. Do not re-ask something the memory context already answers; do not re-run a stage already marked done.',
+    '3. Keep reply/question short and in the user language.',
+    '4. Reply with EXACTLY one JSON object and nothing else (no prose, no markdown fences):',
+    '   {"action":"silent"} | {"action":"answer","reply":"..."} | {"action":"ask","question":"..."} | {"action":"act","intent":"..."}',
+    '',
+    'MEMORY CONTEXT:',
+    memoryContext.trim() === '' ? '(none)' : memoryContext.trim(),
+    '',
+    'MESSAGE:',
+    utterance,
+  ].join('\n')
+}
+
+/**
+ * Parse the director-router reply into a {@link DirectorDecision}. Tolerates code
+ * fences and surrounding prose; ANY malformed/empty/unknown reply, or a payload
+ * action missing its text (an `act` with no intent, an `answer` with no reply),
+ * degrades to `{ action: 'silent' }` so the director stays quiet rather than
+ * posting a broken turn.
+ * @param text - the raw router model output.
+ * @returns the parsed decision.
+ */
+export function parseDirectorRouterReply(text: string): DirectorDecision {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const body = fenced?.[1] ?? text
+  const start = body.indexOf('{')
+  const end = body.lastIndexOf('}')
+  if (start === -1 || end === -1 || end < start) return { action: 'silent' }
+  let raw: unknown
+  try {
+    raw = JSON.parse(body.slice(start, end + 1))
+  } catch {
+    return { action: 'silent' }
+  }
+  if (typeof raw !== 'object' || raw === null) return { action: 'silent' }
+  const obj = raw as Record<string, unknown>
+  const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  switch (obj['action']) {
+    case 'silent':
+      return { action: 'silent' }
+    case 'answer': {
+      const reply = str(obj['reply'])
+      return reply === '' ? { action: 'silent' } : { action: 'answer', reply }
+    }
+    case 'ask': {
+      const question = str(obj['question'])
+      return question === '' ? { action: 'silent' } : { action: 'ask', question }
+    }
+    case 'act': {
+      const intent = str(obj['intent'])
+      return intent === '' ? { action: 'silent' } : { action: 'act', intent }
+    }
+    default:
+      return { action: 'silent' }
+  }
+}
+
+/**
+ * Compose the memory-summarizer prompt: fold a recent conversation window into
+ * concise key points, merging the prior summary (keep still-relevant facts,
+ * supersede anything contradicted).
+ * @param windowText - the recent log lines to compress.
+ * @param priorSummary - the existing summary text (may be empty).
+ * @returns the summarizer instruction prompt.
+ */
+function buildSummaryPrompt(windowText: string, priorSummary: string): string {
+  return [
+    'You are the dsh_movie memory summarizer. Compress the conversation window below',
+    'into concise key points to remember for directing a short movie. Fold in the',
+    'PRIOR SUMMARY: keep still-relevant facts and supersede anything contradicted.',
+    'Reply with ONLY the compressed bullet points - no prose, no markdown fences.',
+    '',
+    'PRIOR SUMMARY:',
+    priorSummary.trim() === '' ? '(none)' : priorSummary.trim(),
+    '',
+    'NEW MESSAGES:',
+    windowText.trim() === '' ? '(none)' : windowText.trim(),
+  ].join('\n')
+}
+
+/**
  * Read the final assistant text produced since `firstSeq` on a session log.
  * Only the last `assistant/message` after the most recent `turn/start` counts.
  * @param session - the agent's durable session.
@@ -379,6 +493,44 @@ export class LlmTextAgent {
         return parseIntentRouterReply(reply)
       } catch {
         return null
+      }
+    })
+  }
+
+  /**
+   * Slice-2 conversational director router: decide silent/answer/ask/act for one
+   * inbound room message, grounded in the assembled per-room memory context. A
+   * model failure or empty turn degrades to `{ action: 'silent' }` so routing
+   * never throws into the chat relay path.
+   * @param utterance - the inbound human message body.
+   * @param memoryContext - the bounded blob from `WorkspaceMemory.assemble`.
+   * @returns the director decision.
+   */
+  routeTurn(utterance: string, memoryContext: string): Promise<DirectorDecision> {
+    return this.enqueue(async (): Promise<DirectorDecision> => {
+      try {
+        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext), 'director-router')
+        return parseDirectorRouterReply(reply)
+      } catch {
+        return { action: 'silent' }
+      }
+    })
+  }
+
+  /**
+   * Slice-2 memory compression: fold a recent conversation window into concise
+   * key points, merging the prior summary. On failure the prior summary is
+   * returned unchanged so compression never loses what was already remembered.
+   * @param windowText - the recent log lines to compress.
+   * @param priorSummary - the existing summary text (may be empty).
+   * @returns the compressed summary text.
+   */
+  summarize(windowText: string, priorSummary: string): Promise<string> {
+    return this.enqueue(async (): Promise<string> => {
+      try {
+        return await this.runTurn(buildSummaryPrompt(windowText, priorSummary), 'memory-summary')
+      } catch {
+        return priorSummary
       }
     })
   }

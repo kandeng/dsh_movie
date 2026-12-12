@@ -30,6 +30,7 @@ import { CanvasScriptAgent } from './canvas-agent.ts'
 import { MovieDirector } from './movie-team/director.ts'
 import { cannedMediaProvider, createRoutingMediaProvider } from './movie-executor/media-provider.ts'
 import { LlmTextAgent } from './movie-executor/llm-text.ts'
+import { createWorkspaceMemory } from './movie-executor/workspace-memory.ts'
 import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-provider.ts'
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
 import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
@@ -137,6 +138,54 @@ function resolveBailianBaseUrl(serverRoot: string): string {
  */
 export function canvasD7Enabled(serverRoot: string): boolean {
   const raw = readEnvVar(serverRoot, 'MOVIE_CANVAS_D7').toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
+}
+
+/**
+ * Slice-1 chat-driven drama switch, ON by default.
+ *
+ * A deterministic `/drama <story>` command materializes the short-drama graph,
+ * commits it to the room workspace, executes it, and narrates results back to the
+ * room. Unlike D7's free-form intent miner it has NO misclassification surface
+ * (ordinary chat never starts with `/drama`), so it is safe to leave on. Set
+ * `MOVIE_CHAT_DRAMA=0` (live env or `server/.env`) to disable the listener.
+ *
+ * The name deliberately avoids the `DSH_` prefix for the same reason as
+ * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
+ * a `DSH_*` var, so a `DSH_`-prefixed switch documented as a `server/.env` entry
+ * would stop the gateway from booting at all.
+ *
+ * @param serverRoot - absolute path to the `server/` directory.
+ * @returns true unless the switch is explicitly disabled.
+ */
+export function chatDramaEnabled(serverRoot: string): boolean {
+  const raw = readEnvVar(serverRoot, 'MOVIE_CHAT_DRAMA').toLowerCase()
+  if (raw === '') return true
+  return !(raw === '0' || raw === 'false' || raw === 'no' || raw === 'off')
+}
+
+/**
+ * Slice-2 conversational director switch, OFF by default.
+ *
+ * Generalizes the binary D7 intent miner into a single room "voice" that reads
+ * each turn and routes it to one of four actions — stay silent, answer, ask a
+ * clarifying question, or act on the canvas graph — backed by the per-room
+ * session memory sidecar. Because it OWNS the room reply (the matrix-chat
+ * generic auto-reply must be off to avoid a double voice) and drives the graph
+ * from free-form chatter, it is opt-in: set `MOVIE_DIRECTOR=1` (live env or
+ * `server/.env`) to arm it. It is mutually exclusive with the D7 miner and the
+ * slice-1 `/drama` listener — the gateway suppresses both while it is armed.
+ *
+ * The name deliberately avoids the `DSH_` prefix for the same reason as
+ * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
+ * a `DSH_*` var, so a `DSH_`-prefixed switch documented as a `server/.env` entry
+ * would stop the gateway from booting at all.
+ *
+ * @param serverRoot - absolute path to the `server/` directory.
+ * @returns true only when the switch is explicitly enabled.
+ */
+export function directorEnabled(serverRoot: string): boolean {
+  const raw = readEnvVar(serverRoot, 'MOVIE_DIRECTOR').toLowerCase()
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
 }
 
@@ -302,6 +351,24 @@ export function apply(ctx: Context, config: Config): void {
       bailianKey === '' ? 'missing' : 'set',
       subagents === undefined ? 'missing' : 'present',
     )
+    // Slice-1 chat-driven drama: an explicit `/drama <story>` command builds +
+    // runs the short-drama graph and narrates back to the room. Default ON (an
+    // explicit prefix has no misclassification surface); state the decision once
+    // at boot on stdout for operability.
+    const chatDramaSwitch = chatDramaEnabled(serverRoot)
+    console.log(
+      '[movie-gateway] chat-drama /drama command %s (switch=%s)',
+      chatDramaSwitch ? 'armed' : 'OFF',
+      chatDramaSwitch ? 'on' : 'off',
+    )
+    // Slice-2 conversational director: a single room "voice" routing each turn
+    // to silent/answer/ask/act, backed by the per-room session memory sidecar
+    // (`<workspace>/room-<id>/memory`). OFF by default; mutually exclusive with
+    // D7 + slice-1 /drama (both suppressed while it is armed). The memory store
+    // is cheap to build, so it is constructed unconditionally and only injected
+    // when the director is fully armed below.
+    const directorSwitch = directorEnabled(serverRoot)
+    const memory = createWorkspaceMemory(workspaceRoot)
     // The real text seam activates only with BOTH the subagent runtime and
     // a Bailian key; without either the adapters fall back to their honest canned
     // text (mirroring the director's key-free degrade), so the key-free verifier
@@ -321,6 +388,18 @@ export function apply(ctx: Context, config: Config): void {
         cwd: process.cwd(),
         logger: ctx.logger,
       })
+    // The director owns the room reply, so it needs BOTH the switch on and the
+    // real text seam (subagents + Bailian key) present to route turns; state the
+    // arm decision once at boot on stdout for operability.
+    console.log(
+      '[movie-gateway] conversational director %s (switch=%s, router=%s)',
+      !directorSwitch || llmText === undefined ? 'OFF' : 'armed',
+      directorSwitch ? 'on' : 'off',
+      llmText === undefined ? 'missing' : 'present',
+    )
+    if (directorSwitch && llmText !== undefined) {
+      ctx.logger.warn('[movie-gateway] conversational director OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice')
+    }
     const videoConfig = videoConfigFromEnv(bailianEnv)
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
     // Server-side `mxc://` media resolver (the reference-image seam). The Studio
@@ -507,6 +586,15 @@ export function apply(ctx: Context, config: Config): void {
         ...(llmText === undefined || !d7Switch ? {} : { intentMiner: llmText }),
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
+        // Slice-1 chat-driven drama listener gate (independent of D7 above; an
+        // explicit `/drama` prefix has no misclassification surface, default ON).
+        chatDrama: chatDramaSwitch,
+        // Slice-2 conversational director gate: inject the memory sidecar + the
+        // text seam as the 4-way router ONLY when the switch is on AND the real
+        // router exists. With any piece absent nothing is injected, so the
+        // gateway never registers the director listener and D7 + /drama keep
+        // their own behavior (the director never silently mutes the room).
+        ...(directorSwitch && llmText !== undefined ? { conversationalDirector: true, memory, router: llmText } : {}),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
         // Audio Generator editor 试听: wire the audition seam only when a
         // Bailian TTS key is configured (ttsConfig present); otherwise the

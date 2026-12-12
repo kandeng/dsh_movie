@@ -165,6 +165,14 @@ export interface RoomNotifier {
    * @param summary - the one-line op summary produced by the op applier.
    */
   narrateTxn(roomId: string, summary: string): Promise<void>
+  /**
+   * Post a plain narration line into the room (slice-1 chat-drama). Unlike
+   * {@link narrateTxn} this carries NO system sentinel, so it renders as an
+   * ordinary bot message the user reads as progress / result chatter.
+   * @param roomId - the room to post into (empty → log-only degrade).
+   * @param body - the message text (empty → no-op).
+   */
+  postText(roomId: string, body: string): Promise<void>
 }
 
 /**
@@ -365,6 +373,10 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     async narrateTxn(roomId: string, summary: string): Promise<void> {
       if (summary === '') return
       await post(roomId, txnNarrationBody(summary), 'txn narration (D9)')
+    },
+    async postText(roomId: string, body: string): Promise<void> {
+      if (body === '') return
+      await post(roomId, body, 'chat-drama narration (slice 1)')
     },
   }
 }
