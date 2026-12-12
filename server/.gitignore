@@ -12,6 +12,7 @@ plugins/*/lib/
 .dsh/sessions/
 .dsh/storages/
 .dsh/workspaces/
+.dsh/matrix-chat/
 .dsh/profiles/*/node_modules/
 
 # Scratch logs

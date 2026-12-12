@@ -172,7 +172,7 @@ export function chatDramaEnabled(serverRoot: string): boolean {
  * clarifying question, or act on the canvas graph — backed by the per-room
  * session memory sidecar. Because it OWNS the room reply (the matrix-chat
  * generic auto-reply must be off to avoid a double voice) and drives the graph
- * from free-form chatter, it is opt-in: set `MOVIE_DIRECTOR=1` (live env or
+ * from free-form chatter, it is opt-in: set `MOVIE_DIRECTOR=ON` (live env or
  * `server/.env`) to arm it. It is mutually exclusive with the D7 miner and the
  * slice-1 `/drama` listener — the gateway suppresses both while it is armed.
  *
@@ -526,6 +526,93 @@ export function apply(ctx: Context, config: Config): void {
     // dsh-movie-market plugin -> the `plugins/*` namespace answers
     // `unimplemented` and runs proceed skill-less.
     const movieMarket = ctx.get('movieMarket')
+    /**
+     * Slice-2 director AI-connection status — REACTIVE, no polling. The shared
+     * text/router connection's state is tracked and reported INTO a room only
+     * when a human message arrives there (or when a routing turn reveals the
+     * provider is down). `routerState` starts 'warming' until the boot warm-up
+     * resolves, then becomes 'ready' (warm) or 'down' (a real routing turn could
+     * not reach Bailian). Each room hears the status once per state CHANGE
+     * (`lastStatus`), so a burst of messages during one warm-up/outage yields a
+     * single line, not spam. Backend legs (image/video/speech) are reported by
+     * config presence and ComfyUI by its cached readiness probe.
+     */
+    type RouterState = 'warming' | 'ready' | 'down'
+    const statusRooms = new Set<string>()
+    const lastStatus = new Map<string, RouterState>()
+    let routerState: RouterState = 'warming'
+    /** One terse line reporting the router state + every generation backend. */
+    function aiStatusLine(state: RouterState): string {
+      const router = state === 'ready' ? 'text/router: ready'
+        : state === 'warming' ? 'text/router: warming up'
+          : 'text/router: unreachable'
+      const parts: string[] = [router]
+      parts.push(bailianImageProvider !== undefined ? 'image: available' : 'image: off')
+      parts.push(videoProvider !== undefined ? 'video: available' : 'video: off')
+      parts.push(ttsProvider !== undefined ? 'speech: available' : 'speech: off')
+      if (comfyProvider === undefined) {
+        parts.push('ComfyUI: off')
+      } else {
+        const readiness = comfyProvider.readiness()
+        parts.push(readiness.image || readiness.video || readiness.audio ? 'ComfyUI: online' : 'ComfyUI: starting')
+      }
+      return `AI status — ${parts.join(' · ')}.`
+    }
+    /** Post the status line to a room, deduped so one state = one line per room. */
+    function postAiStatus(roomId: string, state: RouterState): void {
+      if (lastStatus.get(roomId) === state) return
+      lastStatus.set(roomId, state)
+      const chat = ctx.get('matrixChat')
+      if (chat === undefined) return
+      const tail = state === 'ready'
+        ? ' Tell me a story idea to begin.'
+        : state === 'warming'
+          ? ' I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.'
+          : ' I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.'
+      void chat.postText(roomId, `${aiStatusLine(state)}${tail}`)
+    }
+    /**
+     * React to an inbound room message. A room always hears its AI status the
+     * first time it is alive; afterwards it stays quiet while healthy, but is
+     * re-told whenever the router is degraded (warming/unreachable) so the user
+     * knows why there is no normal reply. Deduped per state inside postAiStatus.
+     */
+    function onRoomMessageStatus(roomId: string): void {
+      const firstAlive = !statusRooms.has(roomId)
+      if (firstAlive) statusRooms.add(roomId)
+      if (routerState === 'ready' && !firstAlive) return
+      postAiStatus(roomId, routerState)
+    }
+    /**
+     * Gateway hook: called after every routing turn with whether Bailian was
+     * reachable. Reactive down/recovery detection (no polling): a failed turn
+     * marks the router down and reports it to that room; a successful turn marks
+     * it ready WITHOUT an extra line (the director already posted the real reply)
+     * and re-arms reporting so a later outage is announced again.
+     */
+    function reportRouterReachability(roomId: string, reachable: boolean): void {
+      statusRooms.add(roomId)
+      if (reachable) {
+        routerState = 'ready'
+        lastStatus.set(roomId, 'ready')
+        return
+      }
+      routerState = 'down'
+      postAiStatus(roomId, 'down')
+    }
+    /**
+     * Absorb the shared text/router cold start at boot, then set `routerState`:
+     * 'ready' on success (and give already-alive rooms the ready line) or 'down'
+     * if Bailian was unreachable at boot (the next message there reports it).
+     * Best-effort and non-blocking.
+     */
+    async function warmUpRouter(llm: NonNullable<typeof llmText>): Promise<void> {
+      const ok = await llm.warmUp()
+      routerState = ok ? 'ready' : 'down'
+      console.log('[movie-gateway] director router warm-up %s', ok ? 'complete' : 'FAILED (provider unreachable)')
+      if (!ok) return
+      for (const roomId of statusRooms) postAiStatus(roomId, 'ready')
+    }
     ctx.effect(() => {
       // P8-M5: probe the ComfyUI backend once at activation so the availability
       // gate reflects reality from the first run (fail-closed until it passes).
@@ -539,6 +626,8 @@ export function apply(ctx: Context, config: Config): void {
       // (here, unowned) job, so attach one for the gateway's lifetime and detach
       // it on teardown (P3-M4 Task 0 finding).
       const detachController = ctx.jobs === undefined ? undefined : ctx.jobs.attachController('movie-gateway')
+      // Dispose handle for the per-room director status listener (armed only).
+      let offStatus: (() => void) | undefined
       handle = startGatewayServer({
         port: config.port,
         identity: ctx.matrixIdentity,
@@ -594,7 +683,7 @@ export function apply(ctx: Context, config: Config): void {
         // router exists. With any piece absent nothing is injected, so the
         // gateway never registers the director listener and D7 + /drama keep
         // their own behavior (the director never silently mutes the room).
-        ...(directorSwitch && llmText !== undefined ? { conversationalDirector: true, memory, router: llmText } : {}),
+        ...(directorSwitch && llmText !== undefined ? { conversationalDirector: true, memory, router: llmText, reportRouterReachability } : {}),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
         // Audio Generator editor 试听: wire the audition seam only when a
         // Bailian TTS key is configured (ttsConfig present); otherwise the
@@ -606,10 +695,23 @@ export function apply(ctx: Context, config: Config): void {
         }),
       })
       ctx.logger.info('[movie-gateway] Leg B/C gateway active on port %d', config.port)
+      // Slice-2 director: warm the shared text/router agent at boot, and report a
+      // SHORT AI-connection status line into a room REACTIVELY — on its first alive
+      // message, and whenever a message arrives while the router is still warming
+      // or is unreachable (the gateway feeds reachability back through
+      // reportRouterReachability). Event-driven, no polling and no boot broadcast,
+      // so idle rooms stay quiet. Only when armed.
+      if (directorSwitch && llmText !== undefined) {
+        offStatus = ctx.on('matrix/room-message', (message): void => { onRoomMessageStatus(message.roomId) })
+        void warmUpRouter(llmText).catch((error: unknown): void => {
+          console.warn('[movie-gateway] director router warm-up failed: %s', String(error))
+        })
+      }
       return async () => {
         const current = handle
         handle = null
         if (current !== null) await current.stop()
+        offStatus?.()
         detachController?.()
         llmText?.dispose()
         director.dispose()

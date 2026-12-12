@@ -83,7 +83,7 @@ import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notif
 import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
-import type { DirectorDecision } from './movie-executor/llm-text.ts'
+import type { DirectorRouteResult } from './movie-executor/llm-text.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
 import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
@@ -232,6 +232,13 @@ export interface GatewayServerDeps {
   memory?: WorkspaceMemory | undefined
   /** Optional slice-2 director router + memory summarizer seam. */
   router?: DirectorRouter | undefined
+  /**
+   * Optional slice-2 reactive AI-connection status hook. The gateway calls it
+   * after EVERY routing turn with whether the model was reachable, so the host
+   * can report a down/warming status INTO the room (no polling — the signal is
+   * the turn the human message itself triggered). Absent → no status reporting.
+   */
+  reportRouterReachability?: ((roomId: string, reachable: boolean) => void) | undefined
 }
 
 /**
@@ -311,8 +318,8 @@ export type RoomMessageSubscribe = (handler: (message: RoomMessageLike) => void)
  * interface so the gateway never depends on the concrete Bailian class.
  */
 export interface DirectorRouter {
-  /** Route one inbound message to a silent/answer/ask/act decision. */
-  routeTurn(utterance: string, memoryContext: string): Promise<DirectorDecision>
+  /** Route one inbound message; reports the decision + whether the model was reachable. */
+  routeTurn(utterance: string, memoryContext: string): Promise<DirectorRouteResult>
   /** Compress a recent conversation window into the running summary. */
   summarize(windowText: string, priorSummary: string): Promise<string>
 }
@@ -520,7 +527,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, memory, router } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, memory, router, reportRouterReachability } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -925,7 +932,18 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
 
     const context = memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET)
-    const decision = await router.routeTurn(body, context)
+    const { decision, reachable } = await router.routeTurn(body, context)
+    // Reactive AI-connection status: tell the host whether the model was reached
+    // so it can report a down/warming line into THIS room (no polling).
+    reportRouterReachability?.(roomId, reachable)
+    if (!reachable) {
+      // The model could not be reached (provider down / turn timed out). The
+      // reachability hook above already reported the AI-connection status to the
+      // room, so stay otherwise silent rather than mis-firing an action.
+      console.log('[movie-gateway] director route room=%s unreachable (AI provider down/timeout)', roomId)
+      await maybeSummarize(roomId)
+      return
+    }
     console.log('[movie-gateway] director route room=%s action=%s', roomId, decision.action)
     switch (decision.action) {
       case 'silent':

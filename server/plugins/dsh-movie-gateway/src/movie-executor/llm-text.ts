@@ -292,6 +292,18 @@ export type DirectorDecision =
   | { action: 'act'; intent: string }
 
 /**
+ * Result of one director routing turn. `reachable` is false when the model could
+ * NOT be reached (provider down, or the turn hit `ROUTER_TURN_TIMEOUT_MS`) — this
+ * is distinct from a genuine `silent` decision, and lets the gateway reactively
+ * report the AI-connection status to the room instead of staying silently
+ * unresponsive. No polling: the signal comes from the turn the message triggered.
+ */
+export interface DirectorRouteResult {
+  decision: DirectorDecision
+  reachable: boolean
+}
+
+/**
  * Compose the slice-2 director-router prompt: a CHEAP classification turn that
  * picks one of silent/answer/ask/act for a message, grounded in the assembled
  * per-room memory context. Degrades to `silent` on any parse failure (see
@@ -427,6 +439,15 @@ function finalAssistantText(session: Session, firstSeq: number): string {
 }
 
 /**
+ * Bound for the CHEAP router/summarizer turns (silent/answer/ask/act routing and
+ * memory compression). These are single-JSON-object classification calls, so a
+ * turn that has not settled in this long is treated as hung and rejected — the
+ * callers degrade (route → silent, summarize → prior summary) instead of wedging
+ * the serialized queue forever. Long text-GENERATION turns stay unbounded.
+ */
+const ROUTER_TURN_TIMEOUT_MS = 120_000
+
+/**
  * The shared executor LLM agent: one lazily-created Bailian agent driving
  * serialized text-generation turns for the Leg B `/prompt` path.
  */
@@ -500,19 +521,20 @@ export class LlmTextAgent {
   /**
    * Slice-2 conversational director router: decide silent/answer/ask/act for one
    * inbound room message, grounded in the assembled per-room memory context. A
-   * model failure or empty turn degrades to `{ action: 'silent' }` so routing
-   * never throws into the chat relay path.
+   * model failure or timeout returns `{ decision: { action: 'silent' },
+   * reachable: false }` so routing never throws into the chat relay path AND the
+   * caller can tell "the model chose silence" apart from "the model is down".
    * @param utterance - the inbound human message body.
    * @param memoryContext - the bounded blob from `WorkspaceMemory.assemble`.
-   * @returns the director decision.
+   * @returns the decision plus whether the model was reachable.
    */
-  routeTurn(utterance: string, memoryContext: string): Promise<DirectorDecision> {
-    return this.enqueue(async (): Promise<DirectorDecision> => {
+  routeTurn(utterance: string, memoryContext: string): Promise<DirectorRouteResult> {
+    return this.enqueue(async (): Promise<DirectorRouteResult> => {
       try {
-        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext), 'director-router')
-        return parseDirectorRouterReply(reply)
+        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext), 'director-router', '', [], ROUTER_TURN_TIMEOUT_MS)
+        return { decision: parseDirectorRouterReply(reply), reachable: true }
       } catch {
-        return { action: 'silent' }
+        return { decision: { action: 'silent' }, reachable: false }
       }
     })
   }
@@ -528,9 +550,29 @@ export class LlmTextAgent {
   summarize(windowText: string, priorSummary: string): Promise<string> {
     return this.enqueue(async (): Promise<string> => {
       try {
-        return await this.runTurn(buildSummaryPrompt(windowText, priorSummary), 'memory-summary')
+        return await this.runTurn(buildSummaryPrompt(windowText, priorSummary), 'memory-summary', '', [], ROUTER_TURN_TIMEOUT_MS)
       } catch {
         return priorSummary
+      }
+    })
+  }
+
+  /**
+   * Prime the default-model agent + session with one throwaway turn so the first
+   * REAL router turn is warm. The slice-2 director's first chat message would
+   * otherwise pay the full agent/session cold start (observed ~5 min), during
+   * which the serialized room queue makes the bot look dead. Deliberately
+   * un-timed so it can absorb the whole cold start. Never rejects.
+   * @returns true when the warm-up turn succeeded (provider reachable), false on
+   * any failure — the caller reports the connection as down rather than ready.
+   */
+  warmUp(): Promise<boolean> {
+    return this.enqueue(async (): Promise<boolean> => {
+      try {
+        await this.runTurn('Reply with exactly: ok', 'warmup')
+        return true
+      } catch {
+        return false
       }
     })
   }
@@ -589,8 +631,30 @@ export class LlmTextAgent {
     return agent
   }
 
-  /** Drive one turn to quiescence and return its final assistant text. */
-  private async runTurn(prompt: string, label: string, model = '', images: readonly ImageBlock[] = []): Promise<string> {
+  /**
+   * Drive one turn to quiescence and return its final assistant text. When
+   * `timeoutMs` is set, the returned promise rejects if the turn does not settle
+   * in time, so a slow/hung model call cannot wedge the serialized queue forever
+   * (the cheap router turns pass a bound; long text-generation turns do not). The
+   * underlying turn is not cancellable — on timeout it is simply abandoned (the
+   * caller degrades) and may still warm the agent cache in the background.
+   */
+  private runTurn(prompt: string, label: string, model = '', images: readonly ImageBlock[] = [], timeoutMs?: number): Promise<string> {
+    const inner = this.runTurnInner(prompt, label, model, images)
+    if (timeoutMs === undefined || timeoutMs <= 0) return inner
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout((): void => {
+        reject(new Error(`${label} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      inner.then(
+        (value: string): void => { clearTimeout(timer); resolve(value) },
+        (error: unknown): void => { clearTimeout(timer); reject(error) },
+      )
+    })
+  }
+
+  /** The un-timed turn body: create/resume the agent, submit, drive to idle. */
+  private async runTurnInner(prompt: string, label: string, model = '', images: readonly ImageBlock[] = []): Promise<string> {
     if (this.closed) throw new Error('executor text agent disposed')
     const agent = await this.ensureAgent(model)
     const firstSeq = Number(agent.session.seq)

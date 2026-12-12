@@ -17,6 +17,9 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as sdk from 'matrix-js-sdk'
 // Type-only import loads the ctx.matrixIdentity service-key + event merges.
 import type {} from 'dsh-matrix-identity/types'
@@ -63,6 +66,19 @@ export const Config: z<Config> = z.object({
   maxReconnectDelayMs: z.number().min(0).default(30_000),
 })
 
+/** How far back a catch-up scan may look for missed human messages, in ms. */
+const CATCH_UP_WINDOW_MS = 10 * 60_000
+
+/** Cap on messages relayed by a single catch-up scan, to bound replay storms. */
+const CATCH_UP_MAX_MESSAGES = 20
+
+/**
+ * Watermark state file (mirrors the market plugin's `<server>/.dsh/<feature>`
+ * convention). Persisting the last relayed message ts lets a fresh process
+ * recover human messages that arrived while the previous process was down.
+ */
+const catchUpStateFile = resolve(fileURLToPath(import.meta.url), '..', '..', '..', '..', '.dsh', 'matrix-chat', 'catchup.json')
+
 /** Extract the bare localpart from a fully qualified `@local:server` id. */
 function localpartOf(userId: MatrixUserId): string {
   const withoutAt = userId.startsWith('@') ? userId.slice(1) : userId
@@ -85,6 +101,12 @@ export function apply(ctx: Context, config: Config): void {
   let disposed = false
   let reconnectAttempts = 0
   let reconnectTimer: NodeJS.Timeout | null = null
+  /** Event ids already relayed (live or catch-up) so a message is handled once. */
+  const processedEventIds = new Set<string>()
+  /** Watermark: human messages at/after this ts are catch-up candidates. */
+  let catchUpFromTs = 0
+  /** ts of the newest relayed human message, persisted across restarts. */
+  let lastProcessedTs = 0
 
   const inbox = new AgentInbox({
     agents: ctx.agents,
@@ -121,6 +143,86 @@ export function apply(ctx: Context, config: Config): void {
     const ok = await service.postText(message.roomId, replyText, options)
     const reply: RoomReply = { roomId: message.roomId, inReplyTo: message.eventId, body: replyText, ok }
     ctx.emit('matrix/room-reply', reply)
+  }
+
+  /**
+   * Map a timeline event to a relayable human text message, or null when the
+   * event is not an inbound human `m.text` (the bot's own posts, non-text).
+   */
+  function relayableMessage(instance: sdk.MatrixClient, event: sdk.MatrixEvent): RoomMessage | null {
+    const sender = event.getSender()
+    if (sender === config.botUserId) return null
+    if (event.getType() !== 'm.room.message') return null
+    const content = event.getContent<{ msgtype?: string; body?: string }>() ?? {}
+    if (content.msgtype !== 'm.text') return null
+    const body = (content.body ?? '').trim()
+    if (body === '') return null
+    const roomId = event.getRoomId()
+    if (roomId === null || roomId === undefined) return null
+    const senderId = sender ?? ''
+    const senderName = instance.getRoom(roomId)?.getMember(senderId)?.name ?? senderId
+    return { roomId, senderId, senderName, body, eventId: event.getId() ?? null }
+  }
+
+  /** Read the persisted relay watermark; 0 when absent (first boot). */
+  async function readCatchUpWatermark(): Promise<number> {
+    try {
+      const raw = await readFile(catchUpStateFile, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      const ts = typeof parsed === 'object' && parsed !== null
+        ? (parsed as { lastProcessedTs?: unknown }).lastProcessedTs
+        : undefined
+      return typeof ts === 'number' && Number.isFinite(ts) ? ts : 0
+    } catch {
+      return 0
+    }
+  }
+
+  /** Advance and persist the relay watermark so restarts resume after it. */
+  function noteProcessed(ts: number): void {
+    if (ts <= lastProcessedTs) return
+    lastProcessedTs = ts
+    void mkdir(dirname(catchUpStateFile), { recursive: true })
+      .then(() => writeFile(catchUpStateFile, JSON.stringify({ lastProcessedTs: ts }), 'utf8'))
+      .catch((error: unknown) => {
+        ctx.logger.warn('[matrix-chat] catch-up watermark persist failed: %s', String(error))
+      })
+  }
+
+  /**
+   * Relay human messages that landed while the bot was offline or reconnecting.
+   * Such messages arrive inside the next initial sync's timeline, which the
+   * live listener (correctly) treats as history and drops; without this scan a
+   * message sent during a boot/reconnect window would be lost forever. The
+   * scan is bounded by {@link CATCH_UP_WINDOW_MS} and {@link CATCH_UP_MAX_MESSAGES}.
+   */
+  async function relayMissedMessages(instance: sdk.MatrixClient): Promise<void> {
+    const fromTs = Math.max(catchUpFromTs, Date.now() - CATCH_UP_WINDOW_MS)
+    const missed: Array<{ ts: number; message: RoomMessage }> = []
+    for (const room of instance.getRooms()) {
+      if (room.getMyMembership() !== 'join') continue
+      for (const event of room.getLiveTimeline().getEvents()) {
+        const ts = event.getTs()
+        if (ts < fromTs) continue
+        const message = relayableMessage(instance, event)
+        if (message === null || message.eventId === null) continue
+        if (processedEventIds.has(message.eventId)) continue
+        processedEventIds.add(message.eventId)
+        noteProcessed(ts)
+        missed.push({ ts, message })
+      }
+    }
+    if (missed.length === 0) return
+    missed.sort((a, b) => a.ts - b.ts)
+    const batch = missed.slice(0, CATCH_UP_MAX_MESSAGES)
+    // console.log (not ctx.logger.info): the host log surface shows these lines,
+    // matching the [movie-gateway] boot lines operators watch.
+    console.log('[matrix-chat] catch-up: relaying %d missed message(s)', batch.length)
+    for (const { message } of batch) {
+      await handleMessage(message).catch((error: unknown) => {
+        ctx.logger.warn('[matrix-chat] catch-up relay failed in %s: %s', message.roomId, String(error))
+      })
+    }
   }
 
   const service: MatrixChat = {
@@ -226,21 +328,14 @@ export function apply(ctx: Context, config: Config): void {
   /** Attach the timeline + sync listeners to a freshly created client. */
   function attachListeners(instance: sdk.MatrixClient): void {
     instance.on(sdk.RoomEvent.Timeline, (event, _room, toStartOfTimeline) => {
+      // History replayed by an initial sync is handled (windowed) by
+      // relayMissedMessages; the live path only takes events after PREPARED.
       if (!prepared || toStartOfTimeline) return
-      const sender = event.getSender()
-      if (sender === config.botUserId) return
-      if (event.getType() !== 'm.room.message') return
-      const content = event.getContent<{ msgtype?: string; body?: string }>() ?? {}
-      if (content.msgtype !== 'm.text') return
-      const body = (content.body ?? '').trim()
-      if (body === '') return
-      const roomId = event.getRoomId()
-      if (roomId === null || roomId === undefined) return
-      const senderId = sender ?? ''
-      const senderName = instance.getRoom(roomId)?.getMember(senderId)?.name ?? senderId
-      const message: RoomMessage = {
-        roomId, senderId, senderName, body, eventId: event.getId() ?? null,
-      }
+      const message = relayableMessage(instance, event)
+      if (message === null || message.eventId === null) return
+      if (processedEventIds.has(message.eventId)) return
+      processedEventIds.add(message.eventId)
+      noteProcessed(event.getTs())
       void handleMessage(message).catch((error: unknown) => {
         ctx.logger.warn('[matrix-chat] handleMessage failed: %s', String(error))
       })
@@ -251,6 +346,10 @@ export function apply(ctx: Context, config: Config): void {
       if (state === sdk.SyncState.Prepared) {
         prepared = true
         reconnectAttempts = 0
+        // Pick up human messages that arrived while we were offline/reconnecting.
+        void relayMissedMessages(instance).catch((error: unknown) => {
+          ctx.logger.warn('[matrix-chat] catch-up scan failed: %s', String(error))
+        })
       }
       if (state === sdk.SyncState.Error) {
         ctx.logger.warn('[matrix-chat] sync error; the sdk will retry')
@@ -274,6 +373,11 @@ export function apply(ctx: Context, config: Config): void {
   /** Start (or restart) the bot client; degrades to idle when unconfigured. */
   async function start(): Promise<void> {
     if (disposed || running) return
+    // Watermark: human messages after the last relayed one (persisted across
+    // restarts) are catch-up candidates. A first boot has no watermark, so it
+    // looks back one bounded window instead of replaying unbounded history.
+    const watermark = await readCatchUpWatermark()
+    catchUpFromTs = watermark > 0 ? watermark + 1 : Date.now() - CATCH_UP_WINDOW_MS
     if (config.botUserId === '') {
       ctx.logger.warn('[matrix-chat] no botUserId configured; transport idle')
       return
