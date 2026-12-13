@@ -39,7 +39,7 @@ import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import { backendForModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
-import type { PromptGraph } from '@dsh-movie/protocol'
+import type { MatrixUserId, PromptGraph } from '@dsh-movie/protocol'
 // Pulls the optional `ctx.matrixChat` service-key merge used for the D15 room
 // notice + D8 artifact echo (type-only; the poster is fetched with `ctx.get`).
 import type {} from 'dsh-matrix-chat/types'
@@ -518,7 +518,7 @@ export function apply(ctx: Context, config: Config): void {
     // method resolves false/undefined and the notifier degrades) while
     // surviving any activation order.
     const matrixChat: RoomPoster = {
-      postText: (roomId, body) => ctx.get('matrixChat')?.postText(roomId, body) ?? Promise.resolve(false),
+      postText: (roomId, body, options) => ctx.get('matrixChat')?.postText(roomId, body, options === undefined ? undefined : { ...options, ...(options.mentions === undefined ? {} : { mentions: options.mentions as MatrixUserId[] }) }) ?? Promise.resolve(false),
       postMedia: (roomId, bytes, filename, mime) => ctx.get('matrixChat')?.postMedia(roomId, bytes, filename, mime) ?? Promise.resolve(undefined),
       postVideoRef: (roomId, ref) => ctx.get('matrixChat')?.postVideoRef(roomId, ref) ?? Promise.resolve(false),
     }

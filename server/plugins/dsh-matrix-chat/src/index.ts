@@ -128,6 +128,9 @@ export function apply(ctx: Context, config: Config): void {
   async function handleMessage(message: RoomMessage): Promise<void> {
     ctx.emit('matrix/room-message', message)
     if (!config.agentEnabled) return
+    // Media is relayed for the director's envelope routing but never fed to the
+    // text inbox agent (it has no media perception); skip the agent turn.
+    if (message.msgtype !== undefined && message.msgtype !== 'm.text') return
     let replyText: string
     try {
       replyText = await inbox.run(message.roomId, message.body)
@@ -146,22 +149,33 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /**
-   * Map a timeline event to a relayable human text message, or null when the
-   * event is not an inbound human `m.text` (the bot's own posts, non-text).
+   * Map a timeline event to a relayable human message, or null when the event is
+   * not an inbound human message (the bot's own posts, non-message events).
+   * Plain `m.text` is relayed as before; `m.image`/`m.video`/`m.audio`/`m.file`
+   * are relayed with their `msgtype` + `mxc` url so a consumer (the movie
+   * director) can route on a media envelope. A media caption may be empty.
    */
   function relayableMessage(instance: sdk.MatrixClient, event: sdk.MatrixEvent): RoomMessage | null {
     const sender = event.getSender()
     if (sender === config.botUserId) return null
     if (event.getType() !== 'm.room.message') return null
-    const content = event.getContent<{ msgtype?: string; body?: string }>() ?? {}
-    if (content.msgtype !== 'm.text') return null
+    const content = event.getContent<{ msgtype?: string; body?: string; url?: string }>() ?? {}
+    const msgtype = content.msgtype
+    const isMedia = msgtype === 'm.image' || msgtype === 'm.video' || msgtype === 'm.audio' || msgtype === 'm.file'
+    if (msgtype !== 'm.text' && !isMedia) return null
     const body = (content.body ?? '').trim()
-    if (body === '') return null
+    // Text needs a body; media is relayed even with an empty caption.
+    if (msgtype === 'm.text' && body === '') return null
     const roomId = event.getRoomId()
     if (roomId === null || roomId === undefined) return null
     const senderId = sender ?? ''
     const senderName = instance.getRoom(roomId)?.getMember(senderId)?.name ?? senderId
-    return { roomId, senderId, senderName, body, eventId: event.getId() ?? null }
+    const message: RoomMessage = { roomId, senderId, senderName, body, eventId: event.getId() ?? null }
+    if (isMedia) {
+      message.msgtype = msgtype
+      if (typeof content.url === 'string' && content.url !== '') message.mediaUrl = content.url
+    }
+    return message
   }
 
   /** Read the persisted relay watermark; 0 when absent (first boot). */

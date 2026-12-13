@@ -284,12 +284,22 @@ function parseIntentRouterReply(reply: string): string | null {
  * Exactly one `action` is chosen; the matching optional field carries its
  * payload. `act` reuses the D7 canvas planner via `intent`; `answer`/`ask` post
  * `reply`/`question` back to the room; `silent` posts nothing.
+ *
+ * `approve`/`veto` are GATE-ONLY decisions: they are meaningful solely while a
+ * plan suspend point (mode question or per-step approval) is awaiting the host.
+ * When no gate is pending the gateway degrades them to `silent`.
+ * - `approve.choice` picks the execution mode when answering the mode question
+ *   (`auto` = run all remaining steps, `step` = approve each step).
+ * - `approve.restAuto` is set when the host switches a running STEP-mode plan to
+ *   automatic mid-flight ("do the rest automatically").
  */
 export type DirectorDecision =
   | { action: 'silent' }
   | { action: 'answer'; reply: string }
   | { action: 'ask'; question: string }
   | { action: 'act'; intent: string }
+  | { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean }
+  | { action: 'veto' }
 
 /**
  * Result of one director routing turn. `reachable` is false when the model could
@@ -312,7 +322,16 @@ export interface DirectorRouteResult {
  * @param memoryContext - the bounded blob from `WorkspaceMemory.assemble`.
  * @returns the router instruction prompt.
  */
-export function buildDirectorRouterPrompt(utterance: string, memoryContext: string): string {
+export function buildDirectorRouterPrompt(utterance: string, memoryContext: string, gateActive = false): string {
+  const gateLines = gateActive
+    ? [
+        '- "approve": the host is granting permission for the pending plan/step. Optionally provide "choice":"auto"|"step" (answering the execution-mode question) or "restAuto":true (switching a running step-by-step plan to automatic for the remaining steps).',
+        '- "veto": the host is refusing or cancelling the pending plan/step. Provide nothing else.',
+      ]
+    : []
+  const gateSchema = gateActive
+    ? ' | {"action":"approve","choice":"auto"|"step"} | {"action":"approve","restAuto":true} | {"action":"veto"}'
+    : ''
   return [
     'You are the dsh_movie conversational director. Decide the SINGLE next action',
     'for one inbound room message, using the memory context below.',
@@ -322,13 +341,17 @@ export function buildDirectorRouterPrompt(utterance: string, memoryContext: stri
     '- "answer": the message asks something you can answer or give feedback on directly. Provide "reply".',
     '- "ask": you need clarification or confirmation before acting (ambiguous intent, missing detail, or an action needing permission). Provide "question".',
     '- "act": the message asks to build or edit the movie (create/modify the workflow graph, generate a drama, change shots/style). Provide "intent": one concise imperative instruction for the canvas planner.',
+    ...gateLines,
     '',
     'RULES:',
     '1. Prefer "ask" over "act" when the request is ambiguous or destructive; prefer "silent" over "answer" for chatter not aimed at the bot.',
     '2. Do not re-ask something the memory context already answers; do not re-run a stage already marked done.',
     '3. Keep reply/question short and in the user language.',
-    '4. Reply with EXACTLY one JSON object and nothing else (no prose, no markdown fences):',
-    '   {"action":"silent"} | {"action":"answer","reply":"..."} | {"action":"ask","question":"..."} | {"action":"act","intent":"..."}',
+    ...(gateActive
+      ? ['4. A plan gate is PENDING (see PENDING PLAN in memory context). Interpret an affirmative/permission-granting host message as "approve" and a refusal/cancellation as "veto"; anything unrelated stays "silent"/"answer"/"ask"/"act".']
+      : []),
+    `${gateActive ? '5' : '4'}. Reply with EXACTLY one JSON object and nothing else (no prose, no markdown fences):`,
+    `   {"action":"silent"} | {"action":"answer","reply":"..."} | {"action":"ask","question":"..."} | {"action":"act","intent":"..."}${gateSchema}`,
     '',
     'MEMORY CONTEXT:',
     memoryContext.trim() === '' ? '(none)' : memoryContext.trim(),
@@ -377,6 +400,17 @@ export function parseDirectorRouterReply(text: string): DirectorDecision {
       const intent = str(obj['intent'])
       return intent === '' ? { action: 'silent' } : { action: 'act', intent }
     }
+    case 'approve': {
+      const rawChoice = str(obj['choice'])
+      const choice = rawChoice === 'auto' || rawChoice === 'step' ? rawChoice : undefined
+      const restAuto = obj['restAuto'] === true ? true : undefined
+      const decision: DirectorDecision = { action: 'approve' }
+      if (choice !== undefined) decision.choice = choice
+      if (restAuto !== undefined) decision.restAuto = restAuto
+      return decision
+    }
+    case 'veto':
+      return { action: 'veto' }
     default:
       return { action: 'silent' }
   }
@@ -526,12 +560,14 @@ export class LlmTextAgent {
    * caller can tell "the model chose silence" apart from "the model is down".
    * @param utterance - the inbound human message body.
    * @param memoryContext - the bounded blob from `WorkspaceMemory.assemble`.
+   * @param gateActive - whether a plan suspend point is awaiting the host, which
+   *   unlocks the gate-only `approve`/`veto` decisions in the prompt.
    * @returns the decision plus whether the model was reachable.
    */
-  routeTurn(utterance: string, memoryContext: string): Promise<DirectorRouteResult> {
+  routeTurn(utterance: string, memoryContext: string, gateActive = false): Promise<DirectorRouteResult> {
     return this.enqueue(async (): Promise<DirectorRouteResult> => {
       try {
-        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext), 'director-router', '', [], ROUTER_TURN_TIMEOUT_MS)
+        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext, gateActive), 'director-router', '', [], ROUTER_TURN_TIMEOUT_MS)
         return { decision: parseDirectorRouterReply(reply), reachable: true }
       } catch {
         return { decision: { action: 'silent' }, reachable: false }

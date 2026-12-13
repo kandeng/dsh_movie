@@ -21,12 +21,17 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createWorkspaceMemory } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
+import { createWorkspaceMemory, type PlanRecord } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import {
   buildDirectorRouterPrompt,
   parseDirectorRouterReply,
   type DirectorDecision,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/llm-text.ts'
+import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/dsh-movie-gateway/src/canvas-agent.ts'
+import { parsePolicyCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-policy.ts'
+import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
+import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
 import { directorEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
 
 let failures = 0
@@ -41,6 +46,29 @@ function actionOf(decision: DirectorDecision): string {
 }
 
 function main(): void {
+  void run()
+}
+
+/** Build a valid plan record for persistence/gate assertions. */
+function makeRecord(partial: Partial<PlanRecord>): PlanRecord {
+  const now = Date.now()
+  return {
+    rev: 1,
+    goal: 'a test plan',
+    author: '@host:localhost',
+    steps: [],
+    mode: null,
+    gateState: null,
+    gateExpiresAt: 0,
+    stepIndex: 0,
+    state: 'active',
+    createdAt: now,
+    updatedAt: now,
+    ...partial,
+  }
+}
+
+async function run(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'dsh-director-verify-'))
   // A throwaway "server root" with NO .env, so directorEnabled reads only the
   // live process.env we manipulate below.
@@ -184,6 +212,145 @@ function main(): void {
       if (saved === undefined) delete process.env['MOVIE_DIRECTOR']
       else process.env['MOVIE_DIRECTOR'] = saved
     }
+
+    process.stdout.write('\n— router reply parser: gate approve/veto —\n')
+    const approve = parseDirectorRouterReply('{"action":"approve","choice":"step"}')
+    check('parses approve + choice', approve.action === 'approve' && approve.choice === 'step', JSON.stringify(approve))
+    const approveAuto = parseDirectorRouterReply('{"action":"approve","choice":"auto"}')
+    check('parses approve auto', approveAuto.action === 'approve' && approveAuto.choice === 'auto', JSON.stringify(approveAuto))
+    const restAuto = parseDirectorRouterReply('{"action":"approve","restAuto":true}')
+    check('parses approve restAuto', restAuto.action === 'approve' && restAuto.restAuto === true, JSON.stringify(restAuto))
+    const veto = parseDirectorRouterReply('{"action":"veto"}')
+    check('parses veto', veto.action === 'veto', JSON.stringify(veto))
+    const badChoice = parseDirectorRouterReply('{"action":"approve","choice":"nope"}')
+    check('an invalid choice is dropped', badChoice.action === 'approve' && badChoice.choice === undefined, JSON.stringify(badChoice))
+    const gatePrompt = buildDirectorRouterPrompt('yes do it', 'PENDING PLAN', true)
+    check('a gate-active prompt names approve/veto', gatePrompt.includes('"approve"') && gatePrompt.includes('"veto"'))
+    check('a non-gate prompt omits approve/veto', !buildDirectorRouterPrompt('hi', '', false).includes('"veto"'))
+
+    process.stdout.write('\n— /policy command parser —\n')
+    check('parses /policy auto', parsePolicyCommand('/policy auto')?.verb === 'auto')
+    check('parses /policy STEP (case-insensitive)', parsePolicyCommand('  /policy STEP')?.verb === 'step')
+    check('parses /policy ask', parsePolicyCommand('/policy ask')?.verb === 'ask')
+    check('parses /policy status', parsePolicyCommand('/policy status')?.verb === 'status')
+    check('bare /policy has a null verb', parsePolicyCommand('/policy')?.verb === null)
+    check('an unknown verb has a null verb', parsePolicyCommand('/policy turbo')?.verb === null)
+    check('/policyfoo is not a command', parsePolicyCommand('/policyfoo') === null)
+    check('ordinary chat is not a command', parsePolicyCommand('what is the policy?') === null)
+
+    process.stdout.write('\n— planner output validators —\n')
+    const directOut = validatePlannerOutput({ mode: 'direct', ops: [{ op: 'view.fit', payload: {} }] })
+    check('validates a direct op-script', directOut.ok && directOut.output.mode === 'direct', JSON.stringify(directOut).slice(0, 80))
+    const clarifyOut = validatePlannerOutput({ mode: 'clarify', questions: ['how many shots?', 'what style?'] })
+    check('validates clarify questions', clarifyOut.ok && clarifyOut.output.mode === 'clarify', JSON.stringify(clarifyOut).slice(0, 80))
+    check('rejects >3 clarify questions', !validatePlannerOutput({ mode: 'clarify', questions: ['a', 'b', 'c', 'd'] }).ok)
+    check('rejects empty clarify questions', !validatePlannerOutput({ mode: 'clarify', questions: [] }).ok)
+    const planOut = validatePlannerOutput({ mode: 'plan', goal: 'make a drama', steps: [{ kind: 'edit', param: 'add nodes' }, { kind: 'commit', param: 'publish' }, { kind: 'run', param: 'render' }] })
+    check('validates a plan', planOut.ok && planOut.output.mode === 'plan', JSON.stringify(planOut).slice(0, 80))
+    check('rejects an unknown step kind', !validatePlannerOutput({ mode: 'plan', goal: 'g', steps: [{ kind: 'explode', param: 'x' }] }).ok)
+    check('rejects >8 steps', !validatePlannerOutput({ mode: 'plan', goal: 'g', steps: Array.from({ length: 9 }, () => ({ kind: 'report', param: 'x' })) }).ok)
+    check('rejects a bad mode', !validatePlannerOutput({ mode: 'nope' }).ok)
+    check('run needs a prior commit (no HEAD)', validatePlanRunPrecondition([{ kind: 'run', param: 'x' }], false) !== null)
+    check('run is fine with an existing HEAD', validatePlanRunPrecondition([{ kind: 'run', param: 'x' }], true) === null)
+    check('run is fine after a commit step', validatePlanRunPrecondition([{ kind: 'commit', param: 'p' }, { kind: 'run', param: 'x' }], false) === null)
+
+    process.stdout.write('\n— plan record persistence + assemble —\n')
+    const planRoom = '!verify-plan:localhost'
+    check('a fresh room has no plan', memory.readPlan(planRoom) === null)
+    memory.putState(planRoom, { actPolicy: 'step' })
+    check('actPolicy persists in state', memory.getState(planRoom).actPolicy === 'step')
+    check('assemble carries the actPolicy bit', memory.assemble(planRoom, 4000).includes('actPolicy: step'))
+    const rec = makeRecord({ goal: 'build a 3-shot drama', steps: [{ kind: 'edit', param: 'add nodes', status: 'done' }, { kind: 'run', param: 'render', status: 'pending' }], state: 'suspended', gateState: 'awaiting-step', mode: 'step' })
+    memory.writePlan(planRoom, rec)
+    const planBlob = memory.assemble(planRoom, 4000)
+    check('assemble shows the PENDING PLAN section', planBlob.includes('PENDING PLAN') && planBlob.includes('build a 3-shot drama'), planBlob.slice(0, 60))
+    const rereadPlan = createWorkspaceMemory(root).readPlan(planRoom)
+    check('the plan record persists across instances', rereadPlan !== null && rereadPlan.goal === 'build a 3-shot drama' && rereadPlan.steps.length === 2)
+    memory.clearPlan(planRoom)
+    check('clearPlan drops the record', memory.readPlan(planRoom) === null)
+
+    process.stdout.write('\n— plan executor: gates + host authority —\n')
+    const posts: { body: string; mentions: string[] }[] = []
+    const fakeNotifier: RoomNotifier = {
+      notifyModelUnavailable: async () => {},
+      echoArtifact: async () => {},
+      echoMediaFile: async () => undefined,
+      flushMediaEcho: async () => {},
+      narrateTxn: async () => {},
+      postText: async (_roomId, body) => { posts.push({ body, mentions: [] }) },
+      postMention: async (_roomId, body, mxids) => { posts.push({ body, mentions: [...mxids] }) },
+    }
+    const HOST = '@host:localhost'
+    const MEMBER = '@bob:localhost'
+    const executor = new PlanExecutor({
+      memory,
+      notifier: fakeNotifier,
+      store: { getHead: () => null } as unknown as WorkspaceStore,
+      canvasAgent: undefined,
+      logger: { info: () => {}, warn: () => {} },
+      roomHost: async () => HOST,
+      editCanvas: async () => ({ committed: true, rev: 1 }),
+      admitRun: async () => ({ ok: true, promptId: 'p1' }),
+    })
+    const execRoom = '!verify-exec:localhost'
+    // policy 'ask' -> opens the mode gate with an @host mention.
+    await executor.startPlan(execRoom, HOST, { goal: 'two reports', steps: [{ kind: 'report', param: 'first' }, { kind: 'report', param: 'second' }] }, 'ask')
+    check('ask policy opens the awaiting-mode gate', executor.pendingGate(execRoom) === 'awaiting-mode')
+    check('the mode question @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('How should I run this?')))
+    // A non-host cannot grant permission.
+    posts.length = 0
+    await executor.onGateDecision(execRoom, MEMBER, { action: 'approve', choice: 'auto' })
+    check('a non-host approval leaves the gate open', executor.pendingGate(execRoom) === 'awaiting-mode')
+    check('a non-host earns one notice line', posts.some((p): boolean => p.body.includes('Only the room host')))
+    // The host approves automatic -> both report steps run and the plan finalizes.
+    posts.length = 0
+    await executor.onGateDecision(execRoom, HOST, { action: 'approve', choice: 'auto' })
+    check('auto mode ran both report steps', posts.some((p): boolean => p.body === 'first') && posts.some((p): boolean => p.body === 'second'))
+    check('the plan finalized and cleared', executor.pendingGate(execRoom) === null && memory.readPlan(execRoom) === null)
+
+    // policy 'step' -> suspends before EACH step; restAuto flips the rest.
+    const stepRoom = '!verify-step:localhost'
+    posts.length = 0
+    await executor.startPlan(stepRoom, HOST, { goal: 'stepped', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }] }, 'step')
+    check('step policy suspends before step 1', executor.pendingGate(stepRoom) === 'awaiting-step')
+    check('the step approval @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('Step 1/2')))
+    posts.length = 0
+    await executor.onGateDecision(stepRoom, HOST, { action: 'approve' })
+    check('approving ran step 1 only', posts.some((p): boolean => p.body === 'one') && !posts.some((p): boolean => p.body === 'two'))
+    check('step mode re-suspends before step 2', executor.pendingGate(stepRoom) === 'awaiting-step')
+    posts.length = 0
+    await executor.onGateDecision(stepRoom, HOST, { action: 'approve', restAuto: true })
+    check('restAuto ran the remaining step and finalized', posts.some((p): boolean => p.body === 'two') && memory.readPlan(stepRoom) === null)
+
+    // veto cancels the plan.
+    const vetoRoom = '!verify-veto:localhost'
+    await executor.startPlan(vetoRoom, HOST, { goal: 'to cancel', steps: [{ kind: 'report', param: 'never' }] }, 'ask')
+    await executor.onGateDecision(vetoRoom, HOST, { action: 'veto' })
+    check('veto cancels and clears the plan', memory.readPlan(vetoRoom) === null)
+
+    // ask step -> awaiting-answer, any member may answer.
+    const askRoom = '!verify-ask:localhost'
+    posts.length = 0
+    await executor.startPlan(askRoom, HOST, { goal: 'ask then report', steps: [{ kind: 'ask', param: 'how many shots?' }, { kind: 'report', param: 'done' }] }, 'auto')
+    check('an ask step suspends awaiting-answer', executor.pendingGate(askRoom) === 'awaiting-answer')
+    check('the ask step posted its question', posts.some((p): boolean => p.body === 'how many shots?'))
+    posts.length = 0
+    await executor.answerQuestion(askRoom, MEMBER, 'three please')
+    check('a member answer resumes and finishes the plan', posts.some((p): boolean => p.body === 'done') && memory.readPlan(askRoom) === null)
+
+    // supersede cancels a pending gate.
+    const superRoom = '!verify-super:localhost'
+    await executor.startPlan(superRoom, HOST, { goal: 'pending', steps: [{ kind: 'report', param: 'x' }] }, 'ask')
+    executor.supersede(superRoom, 'a new action was requested')
+    check('supersede cancels the pending plan', memory.readPlan(superRoom) === null)
+
+    // lazy expiry sweep.
+    const expireRoom = '!verify-expire:localhost'
+    memory.writePlan(expireRoom, makeRecord({ goal: 'stale', gateState: 'awaiting-mode', gateExpiresAt: Date.now() - 1000, state: 'suspended', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
+    executor.sweepExpired(expireRoom)
+    check('an expired gate is swept and cleared', memory.readPlan(expireRoom) === null)
+
+    executor.dispose()
   } finally {
     rmSync(root, { recursive: true, force: true })
     rmSync(envRoot, { recursive: true, force: true })

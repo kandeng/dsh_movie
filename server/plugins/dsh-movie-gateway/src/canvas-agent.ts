@@ -34,6 +34,7 @@ import {
   type WorkflowGraph,
 } from '@dsh-movie/protocol'
 import { validateOps } from './op-script-validator.ts'
+import type { PlanStepKind } from './movie-executor/workspace-memory.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
 export interface CanvasAgentLogger {
@@ -66,6 +67,152 @@ export type CanvasGenerateCode = 'llm-unavailable' | 'bad-json' | 'bad-ops'
 export type CanvasGenerateResult =
   | { ok: true; script: CanvasScript }
   | { ok: false; code: CanvasGenerateCode; message: string }
+
+/** A single planned step (content only; execution state lives in the plan record). */
+export interface PlannedStep {
+  /** What kind of work the step performs. */
+  kind: PlanStepKind
+  /** Free-form parameter describing the step (edit intent, commit message, ...). */
+  param: string
+}
+
+/**
+ * The validated output of one planner turn: either execute directly (op-script),
+ * ask clarifying questions first, or a multi-step plan for complex intents.
+ */
+export type PlannerOutput =
+  | { mode: 'direct'; script: CanvasScript }
+  | { mode: 'clarify'; questions: string[] }
+  | { mode: 'plan'; goal: string; steps: PlannedStep[] }
+
+/** The result of one planner turn. */
+export type PlannerTurnResult =
+  | { ok: true; output: PlannerOutput }
+  | { ok: false; code: CanvasGenerateCode | 'bad-plan'; message: string }
+
+/** Step kinds the planner may emit, in catalog order. */
+const PLAN_STEP_KINDS: readonly PlanStepKind[] = ['edit', 'commit', 'run', 'verify', 'ask', 'report']
+
+/** Hard caps mirroring the memory-assembler budget discipline. */
+const MAX_PLAN_STEPS = 8
+const MAX_CLARIFY_QUESTIONS = 3
+
+/**
+ * Extract the first JSON value (object or array) from a model reply, tolerating
+ * code fences and surrounding prose.
+ * @param text - the raw assistant text.
+ * @returns the parsed JSON value.
+ * @throws when no bracketed value is present or it is not valid JSON.
+ */
+function extractJsonValue(text: string): unknown {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const body = fenced?.[1] ?? text
+  const objStart = body.indexOf('{')
+  const arrStart = body.indexOf('[')
+  let start: number
+  let end: number
+  if (arrStart !== -1 && (objStart === -1 || arrStart < objStart)) {
+    start = arrStart
+    end = body.lastIndexOf(']')
+  } else {
+    start = objStart
+    end = body.lastIndexOf('}')
+  }
+  if (start === -1 || end === -1 || end < start) {
+    throw new Error('no JSON value found in model output')
+  }
+  return JSON.parse(body.slice(start, end + 1)) as unknown
+}
+
+/**
+ * Validate one planned step object.
+ * @param raw - the candidate step value.
+ * @returns the validated step, or null when malformed.
+ */
+function validatePlannedStep(raw: unknown): PlannedStep | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const step = raw as Record<string, unknown>
+  if (typeof step.kind !== 'string') return null
+  const kind = step.kind as PlanStepKind
+  if (!PLAN_STEP_KINDS.includes(kind)) return null
+  if (typeof step.param !== 'string') return null
+  const param = step.param.trim()
+  if (param === '') return null
+  return { kind, param }
+}
+
+/**
+ * Validate a planner reply object into a {@link PlannerOutput}. Mirrors the
+ * `validateOps` discipline: strict shapes, explicit rejection reasons.
+ * @param raw - the parsed JSON reply from the planner model.
+ * @returns the validated output, or a rejection with a message.
+ */
+export function validatePlannerOutput(raw: unknown): { ok: true; output: PlannerOutput } | { ok: false; message: string } {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return { ok: false, message: 'planner reply must be a JSON object' }
+  }
+  const obj = raw as Record<string, unknown>
+  if (obj.mode !== 'direct' && obj.mode !== 'clarify' && obj.mode !== 'plan') {
+    return { ok: false, message: `planner mode must be direct|clarify|plan, got ${JSON.stringify(obj.mode)}` }
+  }
+
+  if (obj.mode === 'direct') {
+    const opsValidation = validateOps(obj.ops)
+    if (!opsValidation.ok) return { ok: false, message: `direct.ops: ${opsValidation.message}` }
+    return { ok: true, output: { mode: 'direct', script: { txnId: randomUUID(), ops: opsValidation.ops } } }
+  }
+
+  if (obj.mode === 'clarify') {
+    if (!Array.isArray(obj.questions)) return { ok: false, message: 'clarify.questions must be an array' }
+    const questions = obj.questions
+      .filter((question): question is string => typeof question === 'string')
+      .map((question): string => question.trim())
+      .filter((question): boolean => question !== '')
+    if (questions.length === 0) return { ok: false, message: 'clarify.questions must contain at least one question' }
+    if (questions.length > MAX_CLARIFY_QUESTIONS) {
+      return { ok: false, message: `clarify.questions exceeds the cap of ${MAX_CLARIFY_QUESTIONS}` }
+    }
+    return { ok: true, output: { mode: 'clarify', questions } }
+  }
+
+  // mode === 'plan'
+  if (typeof obj.goal !== 'string' || obj.goal.trim() === '') {
+    return { ok: false, message: 'plan.goal must be a non-empty string' }
+  }
+  if (!Array.isArray(obj.steps) || obj.steps.length === 0) {
+    return { ok: false, message: 'plan.steps must be a non-empty array' }
+  }
+  if (obj.steps.length > MAX_PLAN_STEPS) {
+    return { ok: false, message: `plan.steps exceeds the cap of ${MAX_PLAN_STEPS}` }
+  }
+  const steps: PlannedStep[] = []
+  for (const [index, rawStep] of obj.steps.entries()) {
+    const step = validatePlannedStep(rawStep)
+    if (step === null) return { ok: false, message: `plan.steps[${index}] is malformed (need {kind: ${PLAN_STEP_KINDS.join('|')}, param: string})` }
+    steps.push(step)
+  }
+  // A `run` step executes HEAD, so it requires a prior commit step OR an
+  // existing HEAD (checked by the caller via hasHead).
+  return { ok: true, output: { mode: 'plan', goal: obj.goal.trim(), steps } }
+}
+
+/**
+ * Validate that a plan's `run` steps are satisfiable: each must be preceded by a
+ * `commit` step, unless the room already has a committed HEAD.
+ * @param steps - the planned steps.
+ * @param hasHead - whether the room's workflow store already has a HEAD commit.
+ * @returns null when satisfiable, otherwise a rejection message.
+ */
+export function validatePlanRunPrecondition(steps: readonly PlannedStep[], hasHead: boolean): string | null {
+  let committed = hasHead
+  for (const [index, step] of steps.entries()) {
+    if (step.kind === 'commit') committed = true
+    if (step.kind === 'run' && !committed) {
+      return `plan.steps[${index}] is a run step with no prior commit step and no existing HEAD`
+    }
+  }
+  return null
+}
 
 /** Derive a stable, filesystem-safe session id for a room's canvas planner. */
 function sessionForRoom(roomId: MatrixRoomId): SessionId {
@@ -142,6 +289,61 @@ function buildPrompt(intent: string, graph: WorkflowGraph | null | undefined): s
   ].join('\n')
 }
 
+/**
+ * Compose the planner-turn prompt: one turn that decides direct vs clarify vs
+ * plan for an act intent, given the graph projection and assembled memory.
+ * @param intent - the natural-language act intent.
+ * @param graph - the room's current persisted graph.
+ * @param memoryContext - the assembled workspace-memory context blob.
+ * @param hasHead - whether the room already has a committed HEAD workflow.
+ * @returns the planner prompt.
+ */
+function buildPlanTurnPrompt(intent: string, graph: WorkflowGraph | null | undefined, memoryContext: string, hasHead: boolean): string {
+  return [
+    'You are the dsh_movie director planner. Decide how to fulfil the user intent below.',
+    'Choose EXACTLY ONE of three modes and reply with a single JSON object.',
+    '',
+    'MODE "direct" - the intent is a simple canvas edit achievable in one op-script.',
+    '  Reply: {"mode":"direct","ops":[...]} where ops follow the OP CATALOG below.',
+    '',
+    'MODE "clarify" - critical information is missing and you cannot proceed sensibly.',
+    `  Reply: {"mode":"clarify","questions":["...",...]} (at most ${MAX_CLARIFY_QUESTIONS} questions, one message).`,
+    '',
+    'MODE "plan" - the intent is complex (multiple edits, a workflow run, verification,',
+    '  or user-facing reporting). Reply: {"mode":"plan","goal":"...","steps":[{"kind":"...","param":"..."},...]}',
+    `  Step kinds: ${PLAN_STEP_KINDS.join(', ')} (at most ${MAX_PLAN_STEPS} steps):`,
+    '  - edit   param = a self-contained canvas edit intent (executed as one op-script commit).',
+    '  - commit param = publication checkpoint message (verifies the edited graph is committed).',
+    '  - run    param = what to run/execute (runs the committed HEAD workflow; REQUIRES a prior commit step',
+    `           or an existing HEAD${hasHead ? ' - the room HAS a committed HEAD, so a leading run step is allowed' : ' - the room has NO committed HEAD yet'}).`,
+    '  - verify param = what outcome to check after a run (e.g. expected artifacts).',
+    '  - ask    param = the question to post to the room mid-plan (any member may answer).',
+    '  - report param = the summary message to post to the room at the end.',
+    '',
+    'MOVIE NODE TYPES:',
+    nodeCatalogText(),
+    '',
+    'OP CATALOG (for direct mode and edit steps):',
+    opCatalogText(),
+    '',
+    'CURRENT GRAPH:',
+    graphContextText(graph),
+    '',
+    'MEMORY CONTEXT:',
+    memoryContext.trim() === '' ? '(none)' : memoryContext.trim(),
+    '',
+    'RULES:',
+    '1. Prefer "direct" for anything a single minimal op-script can achieve.',
+    '2. Use "clarify" sparingly: only when the intent is genuinely ambiguous or missing a required parameter.',
+    '3. In "plan" mode keep steps coarse (milestones), never one step per op. An edit step may bundle many ops.',
+    '4. A run step must be preceded by a commit step unless the room already has a committed HEAD.',
+    '5. Reuse existing node ids from the current graph; match artifact types on edges; slot indices are 0-based.',
+    '6. Reply with ONLY the raw JSON object. No prose, no markdown fences, no tool calls, no explanations.',
+    '',
+    `USER INTENT: ${intent}`,
+  ].join('\n')
+}
+
 /** Render the failed operations of a rolled-back transaction for the re-plan prompt. */
 function failedOpsText(failedOps: readonly OpResult[]): string {
   if (failedOps.length === 0) return '  (the transaction rolled back; no per-op detail was reported)'
@@ -188,21 +390,48 @@ function buildReplanPrompt(intent: string, failedOps: readonly OpResult[], graph
 }
 
 /**
- * Extract the first JSON array from a model reply, tolerating code fences and
- * surrounding prose.
+ * Parse a raw op-script reply (generate/replan turns) into a
+ * {@link CanvasGenerateResult}. An empty reply means the agent was unavailable.
  * @param text - the raw assistant text.
- * @returns the parsed array value.
- * @throws when no bracketed array is present or it is not valid JSON.
+ * @returns the parsed and validated result.
  */
-function extractOpsArray(text: string): unknown {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
-  const body = fenced?.[1] ?? text
-  const start = body.indexOf('[')
-  const end = body.lastIndexOf(']')
-  if (start === -1 || end === -1 || end < start) {
-    throw new Error('no JSON array found in model output')
+function parseGenerateReply(text: string): CanvasGenerateResult {
+  if (text === '') return { ok: false, code: 'llm-unavailable', message: 'canvas planner unavailable or disposed' }
+  let raw: unknown
+  try {
+    raw = extractJsonValue(text)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, code: 'bad-json', message: `${message}; raw: ${text.slice(0, 200)}` }
   }
-  return JSON.parse(body.slice(start, end + 1)) as unknown
+  const validation = validateOps(raw)
+  if (!validation.ok) return { ok: false, code: 'bad-ops', message: validation.message }
+  return { ok: true, script: { txnId: randomUUID(), ops: validation.ops } }
+}
+
+/**
+ * Parse a raw planner-turn reply into a {@link PlannerTurnResult}, enforcing the
+ * run-after-commit precondition against the room's HEAD state.
+ * @param text - the raw assistant text.
+ * @param hasHead - whether the room already has a committed HEAD workflow.
+ * @returns the parsed and validated planner output.
+ */
+function parsePlannerReply(text: string, hasHead: boolean): PlannerTurnResult {
+  if (text === '') return { ok: false, code: 'llm-unavailable', message: 'canvas planner unavailable or disposed' }
+  let raw: unknown
+  try {
+    raw = extractJsonValue(text)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, code: 'bad-json', message: `${message}; raw: ${text.slice(0, 200)}` }
+  }
+  const validation = validatePlannerOutput(raw)
+  if (!validation.ok) return { ok: false, code: 'bad-plan', message: `${validation.message}; raw: ${text.slice(0, 200)}` }
+  if (validation.output.mode === 'plan') {
+    const precondition = validatePlanRunPrecondition(validation.output.steps, hasHead)
+    if (precondition !== null) return { ok: false, code: 'bad-plan', message: precondition }
+  }
+  return { ok: true, output: validation.output }
 }
 
 /**
@@ -266,7 +495,7 @@ export class CanvasScriptAgent {
    * @returns the generated script, or a typed failure.
    */
   generate(roomId: MatrixRoomId, intent: string, graph: WorkflowGraph | null): Promise<CanvasGenerateResult> {
-    return this.enqueue(roomId, buildPrompt(intent, graph))
+    return this.enqueue(roomId, buildPrompt(intent, graph), parseGenerateReply)
   }
 
   /**
@@ -281,13 +510,27 @@ export class CanvasScriptAgent {
    * @returns the corrective script, or a typed failure.
    */
   replan(roomId: MatrixRoomId, intent: string, failedOps: readonly OpResult[], graph: WorkflowGraph | null): Promise<CanvasGenerateResult> {
-    return this.enqueue(roomId, buildReplanPrompt(intent, failedOps, graph))
+    return this.enqueue(roomId, buildReplanPrompt(intent, failedOps, graph), parseGenerateReply)
+  }
+
+  /**
+   * Run one planner turn deciding direct vs clarify vs plan for an act intent.
+   * Serialized behind the room's prior turns exactly like {@link generate}.
+   * @param roomId - the room whose canvas is being planned against.
+   * @param intent - the natural-language act intent.
+   * @param graph - the room's current persisted graph.
+   * @param memoryContext - the assembled workspace-memory context blob.
+   * @param hasHead - whether the room's workflow store already has a HEAD commit.
+   * @returns the validated planner output, or a typed failure.
+   */
+  planTurn(roomId: MatrixRoomId, intent: string, graph: WorkflowGraph | null, memoryContext: string, hasHead: boolean): Promise<PlannerTurnResult> {
+    return this.enqueue(roomId, buildPlanTurnPrompt(intent, graph, memoryContext, hasHead), (text): PlannerTurnResult => parsePlannerReply(text, hasHead))
   }
 
   /** Serialize one planner turn behind the room's prior turn. */
-  private enqueue(roomId: MatrixRoomId, prompt: string): Promise<CanvasGenerateResult> {
+  private enqueue<T>(roomId: MatrixRoomId, prompt: string, parse: (text: string) => T): Promise<T> {
     const previous = this.queues.get(roomId) ?? Promise.resolve()
-    const turn = previous.then(() => this.runTurn(roomId, prompt), () => this.runTurn(roomId, prompt))
+    const turn = previous.then(() => this.runTurn(roomId, prompt, parse), () => this.runTurn(roomId, prompt, parse))
     // The queue tracks completion only; the caller receives the turn's result.
     this.queues.set(roomId, turn.then(() => undefined, () => undefined))
     return turn
@@ -337,8 +580,8 @@ export class CanvasScriptAgent {
   }
 
   /** Drive one planner turn to quiescence and parse/validate its JSON output. */
-  private async runTurn(roomId: MatrixRoomId, prompt: string): Promise<CanvasGenerateResult> {
-    if (this.closed) return { ok: false, code: 'llm-unavailable', message: 'canvas planner disposed' }
+  private async runTurn<T>(roomId: MatrixRoomId, prompt: string, parse: (text: string) => T): Promise<T> {
+    if (this.closed) return parse('')
     let text: string
     try {
       const agent = await this.ensureAgent(roomId)
@@ -359,20 +602,9 @@ export class CanvasScriptAgent {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       this.deps.logger.warn('[movie-gateway] canvas planner turn failed in %s: %s', roomId, message)
-      return { ok: false, code: 'llm-unavailable', message }
+      return parse('')
     }
-
-    let raw: unknown
-    try {
-      raw = extractOpsArray(text)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      return { ok: false, code: 'bad-json', message: `${message}; raw: ${text.slice(0, 200)}` }
-    }
-
-    const validation = validateOps(raw)
-    if (!validation.ok) return { ok: false, code: 'bad-ops', message: validation.message }
-    return { ok: true, script: { txnId: randomUUID(), ops: validation.ops } }
+    return parse(text)
   }
 
   /** Drop all live agents and reject further work (plugin disposal). */

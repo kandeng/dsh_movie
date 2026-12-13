@@ -16,6 +16,7 @@
  *  - `conclusions.json`   - internal stage conclusions (remembered, not narrated).
  *  - `artifact-index.json`- manifest binding artifacts to stage/intent/rev/ref.
  *  - `questions.json`     - open questions awaiting the user's answer.
+ *  - `plan.json`          - the director's live plan + todo record (plan/todo layer).
  *
  * Writes are crash-tolerant (write-temp-then-rename, mirroring workspace-store).
  * Every read degrades to a safe default rather than throwing, so a filesystem
@@ -25,7 +26,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { sanitizeRoom } from '../workspace-store.ts'
 
@@ -50,6 +51,9 @@ export interface MemoryLogEntry extends MemoryLogDraft {
   at: number
 }
 
+/** How the room wants the director to gate plan execution (G5 policy). */
+export type ActPolicy = 'ask' | 'auto' | 'step'
+
 /** The structured, living project state the director reasons over. */
 export interface ProjectState {
   /** The story/logline the user is building. */
@@ -64,6 +68,72 @@ export interface ProjectState {
   graphRev: number
   /** Named entities to keep consistent (characters, places, props). */
   entities: string[]
+  /**
+   * Plan-execution gate policy (host-only via `/policy`): `'ask'` (default,
+   * absent) posts the checklist + mode question per plan; `'auto'` executes
+   * immediately; `'step'` executes with per-step host approval.
+   */
+  actPolicy?: ActPolicy
+}
+
+/** The kind of one planned step in the plan/todo layer. */
+export type PlanStepKind = 'edit' | 'commit' | 'run' | 'verify' | 'ask' | 'report'
+
+/** The live todo status of one plan step. */
+export type PlanStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'
+
+/** One planned step; `status` is the live todo state over the plan content. */
+export interface PlanStep {
+  /** What the step does (see the plan/todo layer design). */
+  kind: PlanStepKind
+  /**
+   * Step parameter: edit intent / commit message / verify expectation /
+   * ask question / report text. Unused by `run`.
+   */
+  param: string
+  /** Live todo status. */
+  status: PlanStepStatus
+  /** Short outcome note (failure reason, verify result). */
+  note?: string
+}
+
+/** Execution mode: run every step, or suspend for host approval per step. */
+export type PlanMode = 'auto' | 'step'
+
+/** The suspend point a plan record is currently waiting on, if any. */
+export type PlanGateState = 'awaiting-mode' | 'awaiting-step' | 'awaiting-answer' | null
+
+/** The whole-plan lifecycle state of one plan record. */
+export type PlanState = 'active' | 'suspended' | 'done' | 'failed' | 'cancelled' | 'expired'
+
+/**
+ * The persisted plan + todo record (`plan.json`): the plan CONTENT (goal +
+ * steps) plus the live todo STATE MACHINE (per-step status, gate, mode) so a
+ * gateway restart resumes exactly where the executor stopped.
+ */
+export interface PlanRecord {
+  /** Monotonic per-room plan revision; a superseding plan bumps it. */
+  rev: number
+  /** The goal the plan achieves, in one line. */
+  goal: string
+  /** The mxid that initiated the plan (edit-step commit attribution; restart-safe). */
+  author: string
+  /** Ordered steps (<= 8 by validator). */
+  steps: PlanStep[]
+  /** Chosen execution mode; null until the host approves/policy defaults it. */
+  mode: PlanMode | null
+  /** The suspend point the record waits on (null when running freely). */
+  gateState: PlanGateState
+  /** Wall-clock expiry (epoch millis) of the open gate; 0 when none. */
+  gateExpiresAt: number
+  /** Index of the next step to run (or the step awaiting approval). */
+  stepIndex: number
+  /** Whole-plan lifecycle state. */
+  state: PlanState
+  /** Epoch millis when the record was created. */
+  createdAt: number
+  /** Epoch millis of the last status transition. */
+  updatedAt: number
 }
 
 /** The compressed summary + how much of the log it covers. */
@@ -128,6 +198,12 @@ export interface WorkspaceMemory {
   resolveQuestion(roomId: string, id: string): void
   /** Read the still-open questions, oldest first. */
   getOpenQuestions(roomId: string): OpenQuestion[]
+  /** Read the live plan + todo record (null when the room has none). */
+  readPlan(roomId: string): PlanRecord | null
+  /** Store the plan + todo record verbatim (crash-safe). */
+  writePlan(roomId: string, record: PlanRecord): void
+  /** Drop the plan record (terminal cleanup). */
+  clearPlan(roomId: string): void
   /**
    * Assemble ONE bounded context blob for the router prompt: project state +
    * summary + recent conclusions + artifact refs + open questions + a recent
@@ -230,6 +306,13 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
     return Array.isArray(list) ? list : []
   }
 
+  function readPlan(roomId: string): PlanRecord | null {
+    const record = readJson<PlanRecord>(join(memoryDir(roomId), 'plan.json'))
+    if (record === null || typeof record !== 'object') return null
+    if (!Array.isArray(record.steps)) return null
+    return record
+  }
+
   return {
     append(roomId: string, draft: MemoryLogDraft): MemoryLogEntry {
       const entry: MemoryLogEntry = { ...draft, at: Date.now() }
@@ -310,6 +393,22 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       return readQuestions(roomId)
     },
 
+    readPlan(roomId: string): PlanRecord | null {
+      return readPlan(roomId)
+    },
+
+    writePlan(roomId: string, record: PlanRecord): void {
+      writeJson(join(memoryDir(roomId), 'plan.json'), record)
+    },
+
+    clearPlan(roomId: string): void {
+      try {
+        rmSync(join(memoryDir(roomId), 'plan.json'), { force: true })
+      } catch {
+        // Degrade-safe: a failed removal never throws into the relay path.
+      }
+    },
+
     assemble(roomId: string, budgetChars: number): string {
       const budget = budgetChars > 0 ? budgetChars : 0
       const state = readState(roomId)
@@ -329,7 +428,21 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       if (state.stagesDone.length > 0) stateBits.push(`done: ${state.stagesDone.join(', ')}`)
       if (state.entities.length > 0) stateBits.push(`entities: ${state.entities.join(', ')}`)
       stateBits.push(`graphRev: ${state.graphRev}`)
+      if (state.actPolicy !== undefined) stateBits.push(`actPolicy: ${state.actPolicy}`)
       sections.push(`PROJECT STATE\n${stateBits.join('\n')}`)
+
+      const plan = readPlan(roomId)
+      if (plan !== null && (plan.state === 'active' || plan.state === 'suspended')) {
+        const lines = plan.steps.map((step, index): string => {
+          const mark = step.status === 'done' ? 'x' : step.status === 'running' ? '>' : step.status === 'failed' ? '!' : ' '
+          return `- [${mark}] ${index + 1}. ${step.kind}: ${step.param}`
+        })
+        sections.push([
+          `PENDING PLAN (rev ${plan.rev}, state ${plan.state}, mode ${plan.mode ?? 'unset'}, gate ${plan.gateState ?? 'none'})`,
+          `goal: ${plan.goal}`,
+          ...lines,
+        ].join('\n'))
+      }
 
       if (summary.text !== '') sections.push(`SUMMARY\n${summary.text}`)
       if (conclusions.length > 0) sections.push(`CONCLUSIONS\n${conclusions.map((c): string => `- ${c}`).join('\n')}`)

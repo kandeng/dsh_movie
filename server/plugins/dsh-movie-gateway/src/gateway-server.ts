@@ -36,6 +36,7 @@ import type {
   ApiErrorCode,
   ApiOk,
   ApiResult,
+  CanvasScript,
   ExecMessage,
   LegCMethod,
   LegCResponse,
@@ -81,6 +82,8 @@ import { SpawnToolStep } from './movie-executor/tool-step.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
+import { parsePolicyCommand, type PolicyCommand } from './movie-executor/chat-policy.ts'
+import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
 import type { DirectorRouteResult } from './movie-executor/llm-text.ts'
@@ -304,6 +307,14 @@ export interface RoomMessageLike {
   body: string
   /** The Matrix event id, or `null`. */
   eventId: string | null
+  /**
+   * The Matrix `msgtype` for a relayed media message (`m.image`/`m.video`/
+   * `m.audio`/`m.file`); absent for plain text. Lets the director wrap the body
+   * in an envelope utterance.
+   */
+  msgtype?: string | undefined
+  /** The `mxc://` content uri for a relayed media message (absent for text). */
+  mediaUrl?: string | undefined
 }
 
 /**
@@ -319,7 +330,7 @@ export type RoomMessageSubscribe = (handler: (message: RoomMessageLike) => void)
  */
 export interface DirectorRouter {
   /** Route one inbound message; reports the decision + whether the model was reachable. */
-  routeTurn(utterance: string, memoryContext: string): Promise<DirectorRouteResult>
+  routeTurn(utterance: string, memoryContext: string, gateActive?: boolean): Promise<DirectorRouteResult>
   /** Compress a recent conversation window into the running summary. */
   summarize(windowText: string, priorSummary: string): Promise<string>
 }
@@ -584,6 +595,28 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // as the artifact writer so generated media bytes land in <roomDir>/artifacts/.
   // Degrades safely: no matrixChat → log-only notices.
   const notifier = createRoomNotifier(matrixChat, logger, workflowStore)
+  // Slice 3: the plan/todo execution engine (host-gated multi-step plans). It
+  // reuses the shared ACT pipeline for `edit` steps and `admitPromptRun` for
+  // `run` steps, and owns its OWN per-room queue so gate answers (which arrive
+  // as messages routed through the director queue) never deadlock execution.
+  // Constructed only when memory is wired (the director listener requires it).
+  const planExecutor = memory === undefined
+    ? undefined
+    : new PlanExecutor({
+        memory,
+        notifier,
+        store: workflowStore,
+        canvasAgent,
+        logger,
+        roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
+        editCanvas: (roomId: string, author: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }> => runActForRoom(roomId, author, intent, label),
+        admitRun: async (prompt: PromptGraph, roomId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }> => {
+          const result = await admitPromptRun(prompt, roomId, '')
+          if (result.ok) return { ok: true, promptId: result.promptId }
+          const message = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
+          return { ok: false, message }
+        },
+      })
   /** Pending canvas script generations keyed by txnId (POST triggers, mux delivers). */
   const canvasPlans = new Map<string, Promise<CanvasGenerateResult>>()
   /** Last canvas execution result per room, retained for the P3-M4 re-plan loop. */
@@ -669,10 +702,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * @param senderId - the acting author (commit attribution).
    * @param intent - the distilled imperative instruction for the planner.
    * @param label - commit-message/log label (`'D7'` or `'director'`).
+   * @param script - an optional pre-generated op-script (the director's planner
+   *   `direct` output) to apply instead of re-generating from the intent.
    * @returns whether the edit committed, and the new revision when it did.
    */
-  async function runActForRoom(roomId: string, senderId: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }> {
-    if (canvasAgent === undefined) return { committed: false, rev: undefined }
+  async function runActForRoom(roomId: string, senderId: MatrixUserId, intent: string, label: string, script?: CanvasScript): Promise<{ committed: boolean; rev: number | undefined }> {
+    if (canvasAgent === undefined && script === undefined) return { committed: false, rev: undefined }
     // Snapshot HEAD right before the (slow) planner turn so the ops are generated
     // against the graph we will apply to and commit over; a concurrent commit then
     // surfaces as a baseRev conflict and is dropped rather than clobbered (R5).
@@ -681,7 +716,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       ?? { last_node_id: 0, last_link_id: 0, nodes: [], links: [], groups: [], version: 0.4 }
     const baseRev = head?.rev
     console.log('[movie-gateway] %s plan start room=%s headRev=%s', label, roomId, String(baseRev))
-    const plan = await canvasAgent.generate(roomId, intent, head?.graph ?? null)
+    const plan: CanvasGenerateResult = script !== undefined
+      ? { ok: true, script }
+      : canvasAgent === undefined
+        ? { ok: false, code: 'llm-unavailable', message: 'canvas planner unavailable' }
+        : await canvasAgent.generate(roomId, intent, head?.graph ?? null)
     console.log('[movie-gateway] %s plan done room=%s ok=%s %s', label, roomId, String(plan.ok), plan.ok ? '' : `code=${plan.code} msg=${plan.message}`)
     if (!plan.ok) {
       logger.warn('[movie-gateway] %s plan rejected room=%s: %s (%s)', label, roomId, plan.message, plan.code)
@@ -914,25 +953,162 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     for (const question of memory.getOpenQuestions(roomId)) memory.resolveQuestion(roomId, question.id)
   }
 
+  /**
+   * Build the router utterance for one inbound message: a relayed media message
+   * becomes an envelope (`[image] caption…`) and its `mxc` ref is appended to the
+   * artifact-index so a later act can cite it. Perception is not attempted here —
+   * a media message with no caption degrades to the bare `[tag]` envelope.
+   * @param message - the inbound room message.
+   * @param body - the trimmed caption/body.
+   * @returns the utterance to feed the router and log into memory.
+   */
+  function envelopeUtterance(message: RoomMessageLike, body: string): string {
+    const msgtype = message.msgtype
+    if (msgtype === undefined || msgtype === 'm.text') return body
+    const tag = msgtype === 'm.image' ? 'image'
+      : msgtype === 'm.video' ? 'video'
+        : msgtype === 'm.audio' ? 'audio'
+          : 'file'
+    if (message.mediaUrl !== undefined && memory !== undefined) {
+      memory.indexArtifact(message.roomId, {
+        stage: 'inbound',
+        intent: body === '' ? `${tag} upload` : body,
+        rev: workflowStore.getHead(message.roomId)?.rev ?? 0,
+        ref: message.mediaUrl,
+      })
+    }
+    return body === '' ? `[${tag}]` : `[${tag}] ${body}`
+  }
+
+  /**
+   * Handle a host-only `/policy` command: report the current act policy, or
+   * change it (auto|step|ask). Policy CHANGES are host-only because a policy
+   * silently reshapes every future plan's gate; `status` is readable by anyone.
+   * @param message - the inbound command message.
+   * @param command - the parsed `/policy` verb.
+   */
+  async function runPolicyCommand(message: RoomMessageLike, command: PolicyCommand): Promise<void> {
+    if (memory === undefined) return
+    const roomId = message.roomId
+    if (command.verb === null) {
+      await notifier.postText(roomId, 'Usage: /policy auto|step|ask|status — "auto" runs every plan step automatically, "step" asks the host before each step, "ask" posts the plan and lets the host choose. Policy changes are host-only.')
+      return
+    }
+    if (command.verb === 'status') {
+      const current = memory.getState(roomId).actPolicy ?? 'ask'
+      await notifier.postText(roomId, `Current act policy: ${current}.`)
+      return
+    }
+    const host = await identity.roomHost(roomId)
+    if (host === null || host !== message.senderId) {
+      await notifier.postText(roomId, `Only the room host${host === null ? '' : ` (${host})`} can change the act policy.`)
+      return
+    }
+    memory.putState(roomId, { actPolicy: command.verb })
+    memory.appendConclusion(roomId, `Host set the act policy to "${command.verb}".`)
+    await notifier.postText(roomId, `Act policy set to "${command.verb}".`)
+  }
+
+  /**
+   * The director's ACT path (slice 3): one planner turn decides direct vs clarify
+   * vs plan. `direct` applies the op-script through the shared ACT pipeline;
+   * `clarify` posts the capped questions and opens them in memory; `plan`
+   * supersedes any pending gate and hands the blueprint to the plan executor
+   * under the room's act policy. A planner failure degrades to the single-shot
+   * direct act so a hiccup still edits the canvas.
+   * @param roomId - the room whose canvas is acted on.
+   * @param senderId - the acting author (commit attribution + plan authority).
+   * @param intent - the distilled imperative instruction.
+   */
+  async function runActIntent(roomId: string, senderId: MatrixUserId, intent: string): Promise<void> {
+    // A new act intent supersedes any pending plan gate (cancel + report).
+    planExecutor?.supersede(roomId, 'a new action was requested')
+    if (canvasAgent === undefined || memory === undefined) {
+      const result = await runActForRoom(roomId, senderId, intent, 'director')
+      if (result.committed && memory !== undefined) {
+        memory.appendConclusion(roomId, `Applied canvas edit: ${intent} (rev ${result.rev}).`)
+        memory.putState(roomId, { graphRev: result.rev ?? 0 })
+      }
+      return
+    }
+    const head = workflowStore.getHead(roomId)
+    const context = memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET)
+    const planned = await canvasAgent.planTurn(roomId, intent, head?.graph ?? null, context, head !== null)
+    if (!planned.ok) {
+      logger.warn('[movie-gateway] director planner rejected room=%s: %s (%s)', roomId, planned.message, planned.code)
+      const result = await runActForRoom(roomId, senderId, intent, 'director')
+      if (result.committed) {
+        memory.appendConclusion(roomId, `Applied canvas edit: ${intent} (rev ${result.rev}).`)
+        memory.putState(roomId, { graphRev: result.rev ?? 0 })
+      }
+      return
+    }
+    const output = planned.output
+    if (output.mode === 'direct') {
+      const result = await runActForRoom(roomId, senderId, intent, 'director', output.script)
+      if (result.committed) {
+        memory.appendConclusion(roomId, `Applied canvas edit: ${intent} (rev ${result.rev}).`)
+        memory.putState(roomId, { graphRev: result.rev ?? 0 })
+      }
+      return
+    }
+    if (output.mode === 'clarify') {
+      const question = output.questions.join('\n')
+      await notifier.postText(roomId, question)
+      memory.openQuestion(roomId, question)
+      memory.append(roomId, { kind: 'outbound', text: question, by: 'bot' })
+      return
+    }
+    // mode === 'plan'
+    if (planExecutor === undefined) {
+      await notifier.postText(roomId, 'I planned a multi-step change, but the plan runner is unavailable right now.')
+      return
+    }
+    const policy = memory.getState(roomId).actPolicy ?? 'ask'
+    await planExecutor.startPlan(roomId, senderId, { goal: output.goal, steps: output.steps }, policy)
+  }
+
   /** Run one director routing pass for a room: ingest → assemble → route → dispatch. */
   async function runDirectorForRoom(message: RoomMessageLike): Promise<void> {
     if (memory === undefined || router === undefined) return
     const roomId = message.roomId
     const body = message.body.trim()
     // Never route our own narration (defensive; the bot is already filtered out).
-    if (body === '' || parseTxnNarration(body) !== null) return
+    // A media message may carry an empty caption, so only drop empty TEXT bodies.
+    if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
 
-    memory.append(roomId, { kind: 'inbound', text: body, by: message.senderId })
-    // Deterministic fast-path: an explicit /drama command bypasses the model.
+    // Lazily expire a zombie plan gate on room activity (no room enumeration).
+    planExecutor?.sweepExpired(roomId)
+
+    const utterance = envelopeUtterance(message, body)
+    memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
+
+    // Deterministic fast-paths: explicit commands bypass the model.
     const command = parseDramaCommand(body)
     if (command !== null) {
       await runDramaForRoom(message, command)
       await maybeSummarize(roomId)
       return
     }
+    const policyCommand = parsePolicyCommand(body)
+    if (policyCommand !== null) {
+      await runPolicyCommand(message, policyCommand)
+      await maybeSummarize(roomId)
+      return
+    }
+
+    // A plan `ask` step awaits ANY member's answer; route it straight to the
+    // executor rather than the model.
+    const gate = planExecutor?.pendingGate(roomId) ?? null
+    if (gate === 'awaiting-answer' && planExecutor !== undefined) {
+      await planExecutor.answerQuestion(roomId, message.senderId, body)
+      await maybeSummarize(roomId)
+      return
+    }
+    const gateActive = gate === 'awaiting-mode' || gate === 'awaiting-step'
 
     const context = memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET)
-    const { decision, reachable } = await router.routeTurn(body, context)
+    const { decision, reachable } = await router.routeTurn(utterance, context, gateActive)
     // Reactive AI-connection status: tell the host whether the model was reached
     // so it can report a down/warming line into THIS room (no polling).
     reportRouterReachability?.(roomId, reachable)
@@ -958,15 +1134,17 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         memory.openQuestion(roomId, decision.question)
         memory.append(roomId, { kind: 'outbound', text: decision.question, by: 'bot' })
         break
-      case 'act': {
-        resolveOpenQuestions(roomId)
-        const result = await runActForRoom(roomId, message.senderId, decision.intent, 'director')
-        if (result.committed) {
-          memory.appendConclusion(roomId, `Applied canvas edit: ${decision.intent} (rev ${result.rev}).`)
-          memory.putState(roomId, { graphRev: result.rev ?? 0 })
+      case 'approve':
+      case 'veto':
+        // Gate-only decisions: meaningful solely while a plan gate is pending.
+        if (gateActive && planExecutor !== undefined) {
+          await planExecutor.onGateDecision(roomId, message.senderId, decision)
         }
         break
-      }
+      case 'act':
+        resolveOpenQuestions(roomId)
+        await runActIntent(roomId, message.senderId, decision.intent)
+        break
     }
     await maybeSummarize(roomId)
   }
@@ -1008,6 +1186,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     tapDramaTerminal(messages)
     // Slice 2: capture a director-initiated run's artifacts + outcome into memory.
     tapDirectorMemory(messages)
+    // Slice 3: resolve a plan `run` step awaiting its terminal frame.
+    planExecutor?.notifyExec(messages)
   }
 
   /** Send one mux frame to a socket when it is open. */
@@ -2659,6 +2839,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       unsubscribeRoomMessages?.()
       unsubscribeDramaMessages?.()
       unsubscribeDirectorMessages?.()
+      planExecutor?.dispose()
       for (const client of execWs.clients) client.terminate()
       for (const client of muxWs.clients) client.terminate()
       execClients.clear()

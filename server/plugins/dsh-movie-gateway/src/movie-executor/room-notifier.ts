@@ -63,15 +63,22 @@ export interface VideoRefEcho {
   clipBytes?: Uint8Array
 }
 
+/** Options for a room text post (mention pills + rich html). */
+export interface PostTextOptions {
+  /** Matrix user ids to `@`-mention (notify) alongside the message. */
+  mentions?: string[]
+}
+
 /** The minimal room-posting seam (`ctx.matrixChat` is structurally compatible). */
 export interface RoomPoster {
   /**
    * Post an `m.text` message into a room.
    * @param roomId - the target room.
    * @param body - the message text.
+   * @param options - optional mention/html payload.
    * @returns true when the post succeeded.
    */
-  postText(roomId: string, body: string): Promise<boolean>
+  postText(roomId: string, body: string, options?: PostTextOptions): Promise<boolean>
   /**
    * Phase 8 P8-M3: upload media bytes and post them as an `m.image`/`m.video`/
    * `m.file` message. Optional — posters without media support keep text-only.
@@ -173,6 +180,17 @@ export interface RoomNotifier {
    * @param body - the message text (empty → no-op).
    */
   postText(roomId: string, body: string): Promise<void>
+  /**
+   * Post a narration line that `@`-mentions (notifies) one or more members,
+   * used for host-only permission requests. The mention is delivered via the
+   * Matrix `m.mentions` field (a pill in supporting clients); the plain body is
+   * the fallback for clients that render neither. Degrades to {@link postText}
+   * semantics when no poster/room is available.
+   * @param roomId - the room to post into (empty → log-only degrade).
+   * @param body - the message text (empty → no-op).
+   * @param mxids - the Matrix user ids to mention (empty → plain post).
+   */
+  postMention(roomId: string, body: string, mxids: readonly string[]): Promise<void>
 }
 
 /**
@@ -185,13 +203,13 @@ export interface RoomNotifier {
  */
 export function createRoomNotifier(poster: RoomPoster | undefined, logger: NotifierLogger, artifactWriter?: ArtifactWriter): RoomNotifier {
   /** Post one body into a room, degrading to a log line when there is nowhere to speak. */
-  async function post(roomId: string, body: string, what: string): Promise<void> {
+  async function post(roomId: string, body: string, what: string, options?: PostTextOptions): Promise<void> {
     if (poster === undefined || roomId === '') {
       logger.info('[movie-executor] %s skipped (no room/poster): %s', what, body.slice(0, 120))
       return
     }
     try {
-      const ok = await poster.postText(roomId, body)
+      const ok = await poster.postText(roomId, body, options)
       if (!ok) logger.warn('[movie-executor] %s degraded for room %s', what, roomId)
     } catch (error) {
       logger.warn('[movie-executor] %s failed for room %s: %s', what, roomId, error instanceof Error ? error.message : String(error))
@@ -377,6 +395,14 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     async postText(roomId: string, body: string): Promise<void> {
       if (body === '') return
       await post(roomId, body, 'chat-drama narration (slice 1)')
+    },
+    async postMention(roomId: string, body: string, mxids: readonly string[]): Promise<void> {
+      if (body === '') return
+      if (mxids.length === 0) {
+        await post(roomId, body, 'host-permission request (no mention target)')
+        return
+      }
+      await post(roomId, body, 'host-permission request', { mentions: [...mxids] })
     },
   }
 }

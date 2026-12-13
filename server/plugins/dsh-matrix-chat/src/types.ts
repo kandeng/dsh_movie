@@ -23,10 +23,18 @@ export interface RoomMessage {
   senderId: MatrixUserId
   /** Sender's resolved display name (falls back to the mxid). */
   senderName: string
-  /** Trimmed `m.text` body. */
+  /** Trimmed message body (the caption for media, may be empty). */
   body: string
   /** The Matrix event id, used for reply-threading and de-duplication. */
   eventId: string | null
+  /**
+   * The Matrix `msgtype`. Absent (or `'m.text'`) for plain text; set to
+   * `'m.image'`/`'m.video'`/`'m.audio'`/`'m.file'` for relayed media so a
+   * consumer can wrap the body in an envelope utterance.
+   */
+  msgtype?: string
+  /** The `mxc://` content uri for a relayed media message (absent for text). */
+  mediaUrl?: string
 }
 
 /** An agent reply posted back into a room. */
