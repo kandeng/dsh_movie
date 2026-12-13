@@ -27,6 +27,12 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 // Empty type-only imports pull the Context service-key merges used below.
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-subagent'
+// Phase-9 consumer classifier: the template catalog supplies slot names for
+// extraction, and the controller owns the classification vocabulary. The
+// controller injects `classifyTurn` as its `TurnClassifier` seam, so this
+// type-only back-reference creates no runtime import cycle.
+import { templateById } from './template.ts'
+import type { ClassifyContext, TurnClassification } from './conversation-controller.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
 export interface LlmTextLogger {
@@ -417,6 +423,153 @@ export function parseDirectorRouterReply(text: string): DirectorDecision {
 }
 
 /**
+ * Coerce a parsed `slotValues` payload into a plain record, or `undefined` when
+ * it is absent/empty/not an object. Only real, non-array objects survive so the
+ * ECA rule table never merges a bogus valuation.
+ * @param value - the raw `slotValues` field from the classifier reply.
+ * @returns a non-empty slot record, or `undefined`.
+ */
+function slotValuesFrom(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const entries = Object.entries(value as Record<string, unknown>)
+  if (entries.length === 0) return undefined
+  return Object.fromEntries(entries)
+}
+
+/**
+ * Compose the Phase-9 consumer-classifier prompt: a CHEAP classification turn
+ * that maps one phone-chat utterance onto the controller's {@link TurnKind}
+ * vocabulary and extracts any slot values, grounded in the current dialogue
+ * state. Unlike the operator {@link buildDirectorRouterPrompt} (which chooses
+ * the ACTION), this only classifies the MESSAGE — the ECA rule table in
+ * `conversation-controller.ts` decides what to do ("LLM proposes, template state
+ * disposes", D2). The selected template's slot names are listed so extraction
+ * keys match `slotValuation` exactly. Degrades to `{ kind: 'chatter' }` on any
+ * parse failure (see {@link parseConsumerClassifierReply}).
+ * @param utterance - the inbound human message body.
+ * @param context - the dialogue/gate/review state the classifier must respect.
+ * @returns the classifier instruction prompt.
+ */
+export function buildConsumerClassifierPrompt(utterance: string, context: ClassifyContext): string {
+  const dialogue = context.dialogue
+  const stateLines: string[] = [`- Dialogue phase: ${dialogue.phase}.`]
+  if (context.templateId !== '') stateLines.push(`- Selected template: ${context.templateId}.`)
+  if (context.gateActive) stateLines.push('- A plan gate is PENDING (execution mode or per-step approval).')
+  if (context.awaitingReview || dialogue.pendingCheckpoint !== '') {
+    stateLines.push(dialogue.pendingCheckpoint !== ''
+      ? `- A checkpoint review is PENDING: the user must approve or reject the "${dialogue.pendingCheckpoint}" artifact.`
+      : '- A checkpoint review is PENDING: the user must approve or reject a finished artifact.')
+  }
+  if (dialogue.openQuestion !== '') {
+    stateLines.push(dialogue.openQuestionSlot !== ''
+      ? `- The bot last asked: "${dialogue.openQuestion}" (it wants the "${dialogue.openQuestionSlot}" value).`
+      : `- The bot last asked: "${dialogue.openQuestion}".`)
+  }
+
+  const slotLines: string[] = []
+  const template = context.templateId === '' ? undefined : templateById(context.templateId)
+  if (template !== undefined) {
+    for (const slot of [...template.requiredSlots, ...template.optionalSlots]) {
+      const bits: string[] = [slot.label, slot.kind]
+      if (slot.required) bits.push('required')
+      const options = slot.options
+      if (options !== undefined && options.length > 0) bits.push(`one of: ${options.join(' | ')}`)
+      slotLines.push(`- "${slot.name}" (${bits.join(', ')})`)
+    }
+  }
+
+  const lines: string[] = [
+    'You are the dsh_movie conversation classifier. A casual, NON-PROFESSIONAL user is',
+    'chatting from a phone (WeChat/Telegram style) and rarely sees the canvas graph.',
+    'Classify the ONE message below into exactly one kind. You ONLY classify the message;',
+    'a separate rule engine decides what to do, so do not try to solve the task yourself.',
+    '',
+    'Kinds:',
+    '- "chatter": greetings, small talk, thanks, or messages not aimed at making or answering anything.',
+    '- "question": a factual question (about the bot, the movie, how something works) that deserves a direct reply. Provide "reply".',
+    '- "intent": the user wants to make/create something new. Provide "intent" (one concise phrase naming what to make) and optionally "slotValues".',
+    '- "answer": the user is supplying information the bot asked for, or details for the selected template. Provide "slotValues".',
+    '- "approve": the user approves/confirms the pending checkpoint or gate (yes, looks good, go ahead, save it).',
+    '- "reject": the user rejects/refuses the pending checkpoint or gate, or asks to redo/change it (no, redo, not that).',
+    '',
+    'RULES:',
+    '1. If a checkpoint review or plan gate is PENDING, an affirmative message is "approve" and a refusal/change request is "reject".',
+    '2. If the bot asked an open question, a message that supplies the requested information is "answer", not "intent".',
+    '3. Only "intent" or "answer" may carry "slotValues". Use the EXACT slot names listed below as keys; include only slots the message actually provides; never invent values.',
+    '4. Keep any "reply" short and in the user language.',
+    '',
+    'CURRENT STATE:',
+    ...stateLines,
+    '',
+  ]
+  if (slotLines.length > 0) lines.push('TEMPLATE SLOTS (use these exact names as slotValues keys):', ...slotLines, '')
+  lines.push(
+    'Reply with EXACTLY one JSON object and nothing else (no prose, no markdown fences):',
+    '   {"kind":"chatter"} | {"kind":"question","reply":"..."} | {"kind":"intent","intent":"...","slotValues":{...}} | {"kind":"answer","slotValues":{...}} | {"kind":"approve"} | {"kind":"reject"}',
+    '',
+    'MEMORY CONTEXT:',
+    context.memoryContext.trim() === '' ? '(none)' : context.memoryContext.trim(),
+    '',
+    'MESSAGE:',
+    utterance,
+  )
+  return lines.join('\n')
+}
+
+/**
+ * Parse the consumer-classifier reply into a {@link TurnClassification}. Tolerates
+ * code fences and surrounding prose; ANY malformed/empty/unknown reply, a
+ * `question` with no reply, or an `intent` with no intent degrades to
+ * `{ kind: 'chatter' }` so the controller stays quiet rather than acting on a
+ * broken classification (mirrors {@link parseDirectorRouterReply}).
+ * @param text - the raw classifier model output.
+ * @returns the parsed classification.
+ */
+export function parseConsumerClassifierReply(text: string): TurnClassification {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const body = fenced?.[1] ?? text
+  const start = body.indexOf('{')
+  const end = body.lastIndexOf('}')
+  if (start === -1 || end === -1 || end < start) return { kind: 'chatter' }
+  let raw: unknown
+  try {
+    raw = JSON.parse(body.slice(start, end + 1))
+  } catch {
+    return { kind: 'chatter' }
+  }
+  if (typeof raw !== 'object' || raw === null) return { kind: 'chatter' }
+  const obj = raw as Record<string, unknown>
+  const str = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
+  const slots = slotValuesFrom(obj['slotValues'])
+  switch (str(obj['kind'])) {
+    case 'chatter':
+      return { kind: 'chatter' }
+    case 'approve':
+      return { kind: 'approve' }
+    case 'reject':
+      return { kind: 'reject' }
+    case 'question': {
+      const reply = str(obj['reply'])
+      return reply === '' ? { kind: 'chatter' } : { kind: 'question', reply }
+    }
+    case 'intent': {
+      const intent = str(obj['intent'])
+      if (intent === '') return { kind: 'chatter' }
+      const result: TurnClassification = { kind: 'intent', intent }
+      if (slots !== undefined) result.slotValues = slots
+      return result
+    }
+    case 'answer': {
+      const result: TurnClassification = { kind: 'answer' }
+      if (slots !== undefined) result.slotValues = slots
+      return result
+    }
+    default:
+      return { kind: 'chatter' }
+  }
+}
+
+/**
  * Compose the memory-summarizer prompt: fold a recent conversation window into
  * concise key points, merging the prior summary (keep still-relevant facts,
  * supersede anything contradicted).
@@ -571,6 +724,29 @@ export class LlmTextAgent {
         return { decision: parseDirectorRouterReply(reply), reachable: true }
       } catch {
         return { decision: { action: 'silent' }, reachable: false }
+      }
+    })
+  }
+
+  /**
+   * Phase-9 consumer classifier: map one phone-chat utterance onto the
+   * controller's {@link TurnKind} vocabulary and extract any slot values,
+   * grounded in the current dialogue state. This satisfies the controller's
+   * injected `TurnClassifier` seam, so the ECA rule table stays the decision core
+   * and the model only classifies (D2). A model failure or timeout degrades to
+   * `{ kind: 'chatter' }` so classification never throws into the chat relay path
+   * and the controller stays quiet rather than acting on a broken read.
+   * @param utterance - the inbound human message body.
+   * @param context - the dialogue/gate/review state to respect.
+   * @returns the structured classification.
+   */
+  classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification> {
+    return this.enqueue(async (): Promise<TurnClassification> => {
+      try {
+        const reply = await this.runTurn(buildConsumerClassifierPrompt(utterance, context), 'consumer-classifier', '', [], ROUTER_TURN_TIMEOUT_MS)
+        return parseConsumerClassifierReply(reply)
+      } catch {
+        return { kind: 'chatter' }
       }
     })
   }

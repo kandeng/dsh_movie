@@ -189,6 +189,20 @@ export function directorEnabled(serverRoot: string): boolean {
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
 }
 
+/**
+ * Phase-9: whether the CONSUMER conversation controller is armed via
+ * `MOVIE_CONVERSATION_CONTROLLER` (default OFF). When ON (and the text seam is
+ * present) it supersedes the slice-2 director message path: a template-first ECA
+ * rule table decides when to say what, plus proactive timer/graph turns. Uses the
+ * `MOVIE_` prefix for the same `DSH_*` boot-throw reason as {@link directorEnabled}.
+ * @param serverRoot - absolute path to the `server/` directory.
+ * @returns true only when the switch is explicitly enabled.
+ */
+export function conversationControllerEnabled(serverRoot: string): boolean {
+  const raw = readEnvVar(serverRoot, 'MOVIE_CONVERSATION_CONTROLLER').toLowerCase()
+  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
+}
+
 /** Read one config var: live environment wins, then `server/.env`. */
 function readEnvVar(serverRoot: string, name: string): string {
   const fromEnv = (process.env[name] ?? '').trim()
@@ -368,6 +382,8 @@ export function apply(ctx: Context, config: Config): void {
     // is cheap to build, so it is constructed unconditionally and only injected
     // when the director is fully armed below.
     const directorSwitch = directorEnabled(serverRoot)
+    // Phase-9 consumer controller switch (supersedes the director message path).
+    const controllerSwitch = conversationControllerEnabled(serverRoot)
     const memory = createWorkspaceMemory(workspaceRoot)
     // The real text seam activates only with BOTH the subagent runtime and
     // a Bailian key; without either the adapters fall back to their honest canned
@@ -397,8 +413,14 @@ export function apply(ctx: Context, config: Config): void {
       directorSwitch ? 'on' : 'off',
       llmText === undefined ? 'missing' : 'present',
     )
-    if (directorSwitch && llmText !== undefined) {
-      ctx.logger.warn('[movie-gateway] conversational director OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice')
+    console.log(
+      '[movie-gateway] conversation controller %s (switch=%s, router=%s)',
+      !controllerSwitch || llmText === undefined ? 'OFF' : 'armed',
+      controllerSwitch ? 'on' : 'off',
+      llmText === undefined ? 'missing' : 'present',
+    )
+    if ((directorSwitch || controllerSwitch) && llmText !== undefined) {
+      ctx.logger.warn('[movie-gateway] %s OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice', controllerSwitch ? 'conversation controller' : 'conversational director')
     }
     const videoConfig = videoConfigFromEnv(bailianEnv)
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
@@ -684,6 +706,12 @@ export function apply(ctx: Context, config: Config): void {
         // gateway never registers the director listener and D7 + /drama keep
         // their own behavior (the director never silently mutes the room).
         ...(directorSwitch && llmText !== undefined ? { conversationalDirector: true, memory, router: llmText, reportRouterReachability } : {}),
+        // Phase-9 consumer controller gate: inject the memory sidecar + the text
+        // seam (as the classifyTurn-capable router) ONLY when the switch is on AND
+        // the real router exists. It supersedes the director message path in the
+        // gateway, so with any piece absent nothing is injected and today's
+        // behavior is unchanged.
+        ...(controllerSwitch && llmText !== undefined ? { conversationController: true, memory, router: llmText, reportRouterReachability } : {}),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
         // Audio Generator editor 试听: wire the audition seam only when a
         // Bailian TTS key is configured (ttsConfig present); otherwise the
@@ -701,7 +729,7 @@ export function apply(ctx: Context, config: Config): void {
       // or is unreachable (the gateway feeds reachability back through
       // reportRouterReachability). Event-driven, no polling and no boot broadcast,
       // so idle rooms stay quiet. Only when armed.
-      if (directorSwitch && llmText !== undefined) {
+      if ((directorSwitch || controllerSwitch) && llmText !== undefined) {
         offStatus = ctx.on('matrix/room-message', (message): void => { onRoomMessageStatus(message.roomId) })
         void warmUpRouter(llmText).catch((error: unknown): void => {
           console.warn('[movie-gateway] director router warm-up failed: %s', String(error))

@@ -6,12 +6,18 @@
  *
  *  - the file-backed per-room SESSION MEMORY store (`workspace-memory.ts`):
  *    append/readWindow/countEntries, state merge, summary, conclusions, the
- *    artifact manifest, open-question lifecycle, on-disk persistence across a
- *    fresh store instance, and the bounded priority-ordered `assemble` blob;
+ *    artifact manifest, open-question lifecycle, the Phase-9 dialogue state
+ *    (write -> re-read -> restart-resume) and its DIALOGUE section in `assemble`,
+ *    on-disk persistence across a fresh store instance, and the bounded
+ *    priority-ordered `assemble` blob;
  *  - the 4-way ROUTER reply parser (`parseDirectorRouterReply`): every action,
  *    code fences + surrounding prose, and every malformed / missing-payload
  *    case degrading to `silent`;
  *  - the router PROMPT builder embeds the memory context + message;
+ *  - the Phase-9 CONSUMER CLASSIFIER (`parseConsumerClassifierReply` +
+ *    `buildConsumerClassifierPrompt`): the six turn kinds, slot-value
+ *    extraction, fence/prose tolerance, degrade-to-`chatter`, and the
+ *    dialogue/gate/checkpoint state + template slot schema in the prompt;
  *  - the `MOVIE_DIRECTOR` env switch (`directorEnabled`) defaults OFF.
  *
  * Run from the `server/` directory:
@@ -21,12 +27,15 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createWorkspaceMemory, type PlanRecord } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
+import { createWorkspaceMemory, type DialogueState, type PlanRecord } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import {
+  buildConsumerClassifierPrompt,
   buildDirectorRouterPrompt,
+  parseConsumerClassifierReply,
   parseDirectorRouterReply,
   type DirectorDecision,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/llm-text.ts'
+import type { ClassifyContext } from '../plugins/dsh-movie-gateway/src/movie-executor/conversation-controller.ts'
 import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/dsh-movie-gateway/src/canvas-agent.ts'
 import { parsePolicyCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-policy.ts'
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
@@ -43,6 +52,30 @@ function check(label: string, ok: boolean, detail = ''): void {
 /** The `action` tag of a decision, for concise assertions. */
 function actionOf(decision: DirectorDecision): string {
   return decision.action
+}
+
+/** Build a full {@link ClassifyContext} from a partial dialogue + overrides. */
+function classifyCtx(dialogue: Partial<DialogueState> = {}, extra: Partial<Omit<ClassifyContext, 'dialogue'>> = {}): ClassifyContext {
+  const full: DialogueState = {
+    phase: 'idle',
+    templateId: '',
+    slotValuation: {},
+    missingSlots: [],
+    openQuestion: '',
+    openQuestionSlot: '',
+    pendingCheckpoint: '',
+    lastProgressAt: 0,
+    lastNudgeAt: 0,
+    updatedAt: 0,
+    ...dialogue,
+  }
+  return {
+    dialogue: full,
+    templateId: extra.templateId ?? full.templateId,
+    memoryContext: extra.memoryContext ?? '',
+    gateActive: extra.gateActive ?? false,
+    awaitingReview: extra.awaitingReview ?? false,
+  }
 }
 
 function main(): void {
@@ -155,6 +188,35 @@ async function run(): Promise<void> {
     // Rooms are isolated by sanitizeRoom: a different room id sees nothing.
     check('rooms are isolated', reread.countEntries('!other-room:localhost') === 0 && reread.getState('!other-room:localhost').story === '')
 
+    process.stdout.write('\n— session memory: dialogue state (Phase 9) —\n')
+    const freshDialogue = memory.readDialogue(room)
+    check('a fresh dialogue is idle + zeroed', freshDialogue.phase === 'idle' && freshDialogue.templateId === '' && freshDialogue.missingSlots.length === 0 && Object.keys(freshDialogue.slotValuation).length === 0 && freshDialogue.lastProgressAt === 0 && freshDialogue.updatedAt === 0, JSON.stringify(freshDialogue))
+    const dialogue: DialogueState = {
+      phase: 'capturing',
+      templateId: 'short-drama',
+      slotValuation: { story: 'a dragon', style: 'noir' },
+      missingSlots: ['story'],
+      openQuestion: 'what should the story be about?',
+      openQuestionSlot: 'story',
+      pendingCheckpoint: '',
+      lastProgressAt: 111,
+      lastNudgeAt: 222,
+      updatedAt: 333,
+    }
+    memory.writeDialogue(room, dialogue)
+    check('writeDialogue -> readDialogue round-trips verbatim', JSON.stringify(memory.readDialogue(room)) === JSON.stringify(dialogue), JSON.stringify(memory.readDialogue(room)))
+    // Restart-resume: a fresh store instance over the SAME root re-reads it.
+    const resumed = createWorkspaceMemory(root).readDialogue(room)
+    check('dialogue resumes across a restart (phase/template/slots preserved)', resumed.phase === 'capturing' && resumed.templateId === 'short-drama' && resumed.slotValuation['story'] === 'a dragon' && resumed.missingSlots.join(',') === 'story' && resumed.updatedAt === 333, JSON.stringify(resumed))
+    const dialogueBlob = memory.assemble(room, 4000)
+    const dialogueAt = dialogueBlob.indexOf('DIALOGUE')
+    check('assemble renders the DIALOGUE section when a phase is active', dialogueAt >= 0 && dialogueBlob.includes('phase: capturing') && dialogueBlob.includes('template: short-drama') && dialogueBlob.includes('missing: story'), dialogueAt >= 0 ? dialogueBlob.slice(dialogueAt, dialogueAt + 90) : 'absent')
+    check('the DIALOGUE section sits right after PROJECT STATE', dialogueBlob.startsWith('PROJECT STATE') && dialogueAt < dialogueBlob.indexOf('RECENT MESSAGES'), `dialogue@${dialogueAt}`)
+    memory.clearDialogue(room)
+    check('clearDialogue resets to the idle default', memory.readDialogue(room).phase === 'idle' && memory.readDialogue(room).templateId === '' && memory.readDialogue(room).updatedAt === 0)
+    check('assemble omits the DIALOGUE section while idle', memory.assemble(room, 4000).includes('DIALOGUE') === false)
+    check('dialogue is isolated per room', reread.readDialogue('!other-room:localhost').phase === 'idle')
+
     process.stdout.write('\n— router reply parser: the four actions —\n')
     const silent = parseDirectorRouterReply('{"action":"silent"}')
     check('parses a silent decision', actionOf(silent) === 'silent', JSON.stringify(silent))
@@ -194,6 +256,60 @@ async function run(): Promise<void> {
     check('prompt embeds the message', prompt.includes('MESSAGE:') && prompt.includes('make it noir'))
     check('prompt demands a single JSON object', prompt.includes('EXACTLY one JSON object'))
     check('an empty memory context renders (none)', buildDirectorRouterPrompt('hi', '   ').includes('(none)'))
+
+    process.stdout.write('\n— consumer classifier parser: the six kinds (Phase 9) —\n')
+    const cChatter = parseConsumerClassifierReply('{"kind":"chatter"}')
+    check('parses chatter', cChatter.kind === 'chatter', JSON.stringify(cChatter))
+    const cQuestion = parseConsumerClassifierReply('{"kind":"question","reply":"I can make short movies."}')
+    check('parses question + reply', cQuestion.kind === 'question' && cQuestion.reply === 'I can make short movies.', JSON.stringify(cQuestion))
+    const cIntent = parseConsumerClassifierReply('{"kind":"intent","intent":"make a birthday card","slotValues":{"theme":"my mom","style":"watercolor"}}')
+    check('parses intent + intent + slotValues', cIntent.kind === 'intent' && cIntent.intent === 'make a birthday card' && cIntent.slotValues?.['theme'] === 'my mom' && cIntent.slotValues?.['style'] === 'watercolor', JSON.stringify(cIntent))
+    const cAnswer = parseConsumerClassifierReply('{"kind":"answer","slotValues":{"story":"a lonely dragon"}}')
+    check('parses answer + slotValues', cAnswer.kind === 'answer' && cAnswer.slotValues?.['story'] === 'a lonely dragon', JSON.stringify(cAnswer))
+    check('parses approve', parseConsumerClassifierReply('{"kind":"approve"}').kind === 'approve')
+    check('parses reject', parseConsumerClassifierReply('{"kind":"reject"}').kind === 'reject')
+
+    process.stdout.write('\n— consumer classifier parser: tolerance —\n')
+    const cFenced = parseConsumerClassifierReply('```json\n{"kind":"intent","intent":"make a slideshow"}\n```')
+    check('tolerates ```json fences', cFenced.kind === 'intent' && cFenced.intent === 'make a slideshow', JSON.stringify(cFenced))
+    const cProse = parseConsumerClassifierReply('Sure: {"kind":"question","reply":"hi"} hope that helps')
+    check('tolerates surrounding prose', cProse.kind === 'question' && cProse.reply === 'hi', JSON.stringify(cProse))
+    const cTrim = parseConsumerClassifierReply('{"kind":"question","reply":"  padded  "}')
+    check('trims payload text', cTrim.kind === 'question' && cTrim.reply === 'padded', JSON.stringify(cTrim))
+
+    process.stdout.write('\n— consumer classifier parser: degrade to chatter —\n')
+    check('empty reply → chatter', parseConsumerClassifierReply('').kind === 'chatter')
+    check('non-JSON reply → chatter', parseConsumerClassifierReply('lets make a movie!').kind === 'chatter')
+    check('unknown kind → chatter', parseConsumerClassifierReply('{"kind":"explode"}').kind === 'chatter')
+    check('question without reply → chatter', parseConsumerClassifierReply('{"kind":"question"}').kind === 'chatter')
+    check('question with blank reply → chatter', parseConsumerClassifierReply('{"kind":"question","reply":"  "}').kind === 'chatter')
+    check('intent without intent → chatter', parseConsumerClassifierReply('{"kind":"intent"}').kind === 'chatter')
+    check('intent with blank intent → chatter', parseConsumerClassifierReply('{"kind":"intent","intent":""}').kind === 'chatter')
+    check('a JSON array → chatter', parseConsumerClassifierReply('[{"kind":"chatter"}]').kind === 'chatter')
+    check('truncated JSON → chatter', parseConsumerClassifierReply('{"kind":"answer","slotValues":{"story":"oops').kind === 'chatter')
+    const cSlotsNonObject = parseConsumerClassifierReply('{"kind":"answer","slotValues":"nope"}')
+    check('a non-object slotValues is dropped', cSlotsNonObject.kind === 'answer' && cSlotsNonObject.slotValues === undefined, JSON.stringify(cSlotsNonObject))
+    const cSlotsEmpty = parseConsumerClassifierReply('{"kind":"answer","slotValues":{}}')
+    check('an empty slotValues is dropped', cSlotsEmpty.kind === 'answer' && cSlotsEmpty.slotValues === undefined, JSON.stringify(cSlotsEmpty))
+    const cSlotsArray = parseConsumerClassifierReply('{"kind":"intent","intent":"x","slotValues":[1,2]}')
+    check('an array slotValues is dropped', cSlotsArray.kind === 'intent' && cSlotsArray.slotValues === undefined, JSON.stringify(cSlotsArray))
+
+    process.stdout.write('\n— consumer classifier prompt builder —\n')
+    const cPrompt = buildConsumerClassifierPrompt('make me a birthday card for mom', classifyCtx({}, { memoryContext: 'PROJECT STATE\nstyle: warm' }))
+    check('classifier prompt names all six kinds', cPrompt.includes('"chatter"') && cPrompt.includes('"question"') && cPrompt.includes('"intent"') && cPrompt.includes('"answer"') && cPrompt.includes('"approve"') && cPrompt.includes('"reject"'))
+    check('classifier prompt embeds the memory context', cPrompt.includes('MEMORY CONTEXT:') && cPrompt.includes('style: warm'))
+    check('classifier prompt embeds the message', cPrompt.includes('MESSAGE:') && cPrompt.includes('make me a birthday card for mom'))
+    check('classifier prompt demands a single JSON object', cPrompt.includes('EXACTLY one JSON object'))
+    check('an empty memory context renders (none)', buildConsumerClassifierPrompt('hi', classifyCtx()).includes('(none)'))
+    const slotPrompt = buildConsumerClassifierPrompt('watercolor please', classifyCtx({ phase: 'capturing' }, { templateId: 'birthday-greeting' }))
+    check('a selected template lists its slot names', slotPrompt.includes('TEMPLATE SLOTS') && slotPrompt.includes('"message"') && slotPrompt.includes('"theme"') && slotPrompt.includes('"style"'), slotPrompt.slice(slotPrompt.indexOf('TEMPLATE SLOTS'), slotPrompt.indexOf('TEMPLATE SLOTS') + 120))
+    check('a choice slot lists its options', slotPrompt.includes('warm | watercolor | cartoon | elegant'))
+    check('no template lists no slots', !buildConsumerClassifierPrompt('hi', classifyCtx()).includes('TEMPLATE SLOTS'))
+    const gatePromptC = buildConsumerClassifierPrompt('yes go ahead', classifyCtx({ phase: 'review', pendingCheckpoint: 'card' }, { templateId: 'birthday-greeting', gateActive: true, awaitingReview: true }))
+    check('a gate-active prompt flags the pending gate', gatePromptC.includes('plan gate is PENDING'))
+    check('an awaiting review prompt flags the checkpoint', gatePromptC.includes('checkpoint review is PENDING') && gatePromptC.includes('"card"'))
+    const openPrompt = buildConsumerClassifierPrompt('a lonely dragon', classifyCtx({ phase: 'capturing', openQuestion: 'What is your story about?', openQuestionSlot: 'story' }, { templateId: 'short-drama' }))
+    check('an open question is surfaced with its slot', openPrompt.includes('What is your story about?') && openPrompt.includes('"story" value'))
 
     process.stdout.write('\n— MOVIE_DIRECTOR env switch —\n')
     const saved = process.env['MOVIE_DIRECTOR']

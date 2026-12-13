@@ -87,6 +87,12 @@ import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
 import type { DirectorRouteResult } from './movie-executor/llm-text.ts'
+import {
+  ConversationController,
+  graphEventFromExec,
+  type ClassifyContext,
+  type TurnClassification,
+} from './movie-executor/conversation-controller.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
 import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
@@ -231,6 +237,15 @@ export interface GatewayServerDeps {
    * {@link GatewayServerDeps.router}; absent/false → today's behavior is unchanged.
    */
   conversationalDirector?: boolean | undefined
+  /**
+   * Phase-9: arm the CONSUMER conversation controller (template-first ECA rule
+   * table + proactive timer/graph turns) INSTEAD of the slice-2 director message
+   * path. Requires {@link GatewayServerDeps.memory}, {@link GatewayServerDeps.router}
+   * (with `classifyTurn`) and the plan executor; absent/false → the director path
+   * is unchanged. When true it takes precedence (the director/D7/chat-drama
+   * listeners are suppressed so a message is never handled twice).
+   */
+  conversationController?: boolean | undefined
   /** Optional slice-2 per-room session memory store (`room-<id>/memory/`). */
   memory?: WorkspaceMemory | undefined
   /** Optional slice-2 director router + memory summarizer seam. */
@@ -333,6 +348,11 @@ export interface DirectorRouter {
   routeTurn(utterance: string, memoryContext: string, gateActive?: boolean): Promise<DirectorRouteResult>
   /** Compress a recent conversation window into the running summary. */
   summarize(windowText: string, priorSummary: string): Promise<string>
+  /**
+   * Phase-9 consumer classifier: map one utterance onto the controller's turn
+   * vocabulary + extracted slot values. `LlmTextAgent.classifyTurn` satisfies it.
+   */
+  classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification>
 }
 
 /**
@@ -538,7 +558,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, memory, router, reportRouterReachability } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, conversationController, memory, router, reportRouterReachability } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -617,6 +637,52 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           return { ok: false, message }
         },
       })
+  // ── Phase-9: conversation controller (consumer persona, D1/D2/D7/D10) ──
+  // Constructed only when the switch is armed AND the full seam is wired (memory
+  // + a classifyTurn-capable router + the plan executor). When present it OWNS
+  // the room reply: the director/D7/chat-drama listeners are suppressed below so
+  // a message is never handled twice. It reuses `notifier` (postText), the plan
+  // executor (ACT + gate delegation, its OWN queue — D10), and a thin committer
+  // over `putGraph` + `broadcastWatch` (the same txn/fanout the ACT path uses).
+  const controller = conversationController === true && memory !== undefined && router !== undefined && planExecutor !== undefined
+    ? new ConversationController({
+        memory,
+        notifier,
+        executor: planExecutor,
+        committer: {
+          commitGraph: async (
+            roomId: string,
+            author: MatrixUserId,
+            graph: WorkflowGraph,
+            message: string,
+          ): Promise<{ committed: boolean; rev: number | undefined }> => {
+            const head = workflowStore.getHead(roomId)
+            const commit = workflowStore.putGraph(roomId, graph, author, head?.rev, message)
+            if (!commit.ok) {
+              logger.warn('[movie-gateway] controller commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+              return { committed: false, rev: undefined }
+            }
+            broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
+            return { committed: true, rev: commit.record.rev }
+          },
+        },
+        classify: (utterance: string, context: ClassifyContext): Promise<TurnClassification> => router.classifyTurn(utterance, context),
+        roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
+        logger,
+      })
+    : undefined
+  /**
+   * Rooms with a live dialogue the proactive sweeper ticks (D7). Added on a
+   * controller message/graph turn, removed once the dialogue goes idle/done so
+   * the sweep stays bounded (no per-room timers, R1).
+   */
+  const activeRooms = new Set<string>()
+  /** promptId → the room a controller-driven run belongs to (graph-turn routing). */
+  const controllerRuns = new Map<string, string>()
+  /** Proactive sweep cadence; one gateway-level interval, cleared in `stop()`. */
+  const SWEEP_MS = 30_000
+  /** The single proactive sweeper handle (undefined until armed). */
+  let sweepTimer: ReturnType<typeof setInterval> | undefined
   /** Pending canvas script generations keyed by txnId (POST triggers, mux delivers). */
   const canvasPlans = new Map<string, Promise<CanvasGenerateResult>>()
   /** Last canvas execution result per room, retained for the P3-M4 re-plan loop. */
@@ -764,7 +830,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // event source) AND the slice-2 director is off (the director subsumes D7, so
   // both never run); the unsubscribe runs in `stop()` so a host reload never leaks.
   const unsubscribeRoomMessages =
-    conversationalDirector !== true && canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
+    controller === undefined && conversationalDirector !== true && canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleRoomMessage)
       : undefined
 
@@ -859,7 +925,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // event source is wired; the unsubscribe runs in `stop()` so a reload never leaks.
   // Slice-2 director subsumes `/drama`, so this is suppressed while the director is on.
   const unsubscribeDramaMessages =
-    conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
+    controller === undefined && conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
       ? onRoomMessage(handleDramaMessage)
       : undefined
 
@@ -928,6 +994,56 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         memoryRuns.delete(promptId)
         memory.append(run.roomId, { kind: 'exec', text: 'run interrupted', tag: 'execution_interrupted' })
         memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" was interrupted.`)
+      }
+    }
+  }
+
+  /**
+   * Phase-9 graph-event source (D7): map each exec lifecycle frame of a
+   * controller-driven run into a `{ kind: 'graph' }` controller turn, so a
+   * node-complete can trigger a declared checkpoint (or a node-error a recovery
+   * ask) with NO inbound message. The raw frame carries only the prompt-graph
+   * node id, so the workflow-node `title`/`classType` are resolved from the room
+   * HEAD (prompt node ids === workflow node ids) for checkpoint matching. Terminal
+   * frames release the promptId → room mapping so it never leaks.
+   * @param messages - the exec lifecycle frames just broadcast.
+   */
+  function tapControllerGraph(messages: readonly ExecMessage[]): void {
+    if (controller === undefined || controllerRuns.size === 0) return
+    // Resolve HEAD at most once per room per broadcast (bounded synchronous IO).
+    const heads = new Map<string, WorkflowGraph | null>()
+    const nodeMeta = (roomId: string, nodeId: string): { title?: string; classType?: string } => {
+      let graph = heads.get(roomId)
+      if (graph === undefined) {
+        graph = workflowStore.getHead(roomId)?.graph ?? null
+        heads.set(roomId, graph)
+      }
+      if (graph === null) return {}
+      const node = graph.nodes.find((entry): boolean => String(entry.id) === nodeId)
+      if (node === undefined) return {}
+      const meta: { title?: string; classType?: string } = { classType: node.type }
+      if (node.title !== undefined) meta.title = node.title
+      return meta
+    }
+    for (const message of messages) {
+      const promptId = (message.data as { prompt_id?: string }).prompt_id
+      if (promptId === undefined) continue
+      const roomId = controllerRuns.get(promptId)
+      if (roomId === undefined) continue
+      const event = graphEventFromExec(message)
+      if (event === null) continue
+      if (event.type === 'node-complete') {
+        const meta = nodeMeta(roomId, event.nodeId)
+        if (meta.title !== undefined) event.title = meta.title
+        if (meta.classType !== undefined) event.classType = meta.classType
+      } else if (event.type === 'node-error' && event.classType === undefined) {
+        const meta = nodeMeta(roomId, event.nodeId)
+        if (meta.classType !== undefined) event.classType = meta.classType
+      }
+      activeRooms.add(roomId)
+      void controller.submit({ kind: 'graph', roomId, event })
+      if (message.type === 'execution_success' || message.type === 'execution_error' || message.type === 'execution_interrupted') {
+        controllerRuns.delete(promptId)
       }
     }
   }
@@ -1165,12 +1281,101 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     })
   }
 
+  /**
+   * Run one controller pass for a room (Phase-9 consumer path). Mirrors the
+   * director's pre-processing — narration filter, envelope utterance, and the
+   * deterministic `/drama` + `/policy` fast-paths — then hands the message to the
+   * controller's ECA rule table instead of `routeTurn`. The controller appends the
+   * inbound utterance itself, so the fast-paths (which bypass it) append manually.
+   * @param message - the inbound room message.
+   */
+  async function runControllerForRoom(message: RoomMessageLike): Promise<void> {
+    if (controller === undefined || memory === undefined) return
+    const roomId = message.roomId
+    const body = message.body.trim()
+    // Never route our own narration; a media message may carry an empty caption,
+    // so only drop empty TEXT bodies (identical guard to the director path).
+    if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
+    // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
+    // controller also sweeps inside its turn).
+    planExecutor?.sweepExpired(roomId)
+    const utterance = envelopeUtterance(message, body)
+    // Deterministic fast-paths bypass the model + the controller entirely.
+    const command = parseDramaCommand(body)
+    if (command !== null) {
+      memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
+      await runDramaForRoom(message, command)
+      await maybeSummarize(roomId)
+      return
+    }
+    const policyCommand = parsePolicyCommand(body)
+    if (policyCommand !== null) {
+      memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
+      await runPolicyCommand(message, policyCommand)
+      await maybeSummarize(roomId)
+      return
+    }
+    const transition = await controller.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
+    const phase = transition.dialogue.phase
+    if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
+    else activeRooms.add(roomId)
+    await maybeSummarize(roomId)
+  }
+
+  /** Enqueue one controller pass behind the room's prior pass (never interleave). */
+  function handleControllerMessage(message: RoomMessageLike): void {
+    if (controller === undefined || memory === undefined || onRoomMessage === undefined) return
+    const roomId = message.roomId
+    const prior = directorQueues.get(roomId) ?? Promise.resolve()
+    const next = prior.then(
+      (): Promise<void> => runControllerForRoom(message),
+      (): Promise<void> => runControllerForRoom(message),
+    )
+    directorQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    void next.catch((error: unknown): void => {
+      console.log('[movie-gateway] controller handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] controller handler failed room=%s: %s', roomId, String(error))
+    })
+  }
+
+  /**
+   * Arm the ONE gateway-level proactive sweeper (D7): every {@link SWEEP_MS} it
+   * injects a `{ kind: 'timer' }` turn for each active room so the controller can
+   * emit a heartbeat / expiry re-prompt / idle nudge. The tick only ENQUEUES (the
+   * synchronous dialogue read runs off-tick on the controller queue), so it never
+   * blocks the event loop (R1). A no-op when the controller is not wired.
+   */
+  function startSweeper(): void {
+    if (controller === undefined || sweepTimer !== undefined) return
+    sweepTimer = setInterval((): void => {
+      if (activeRooms.size === 0) return
+      for (const roomId of activeRooms) {
+        void controller.submit({ kind: 'timer', roomId }).then((transition): void => {
+          const phase = transition.dialogue.phase
+          if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
+        }, (): void => undefined)
+      }
+    }, SWEEP_MS)
+    // Do not hold the event loop open just for the sweeper (idle hosts, verifiers).
+    ;(sweepTimer as { unref?: () => void }).unref?.()
+    console.log('[movie-gateway] conversation controller armed (proactive sweeper every %dms)', SWEEP_MS)
+  }
+
   // Register the slice-2 director listener INSTEAD of D7 + chat-drama when the
   // switch is on and the full seam (memory + router + event source) is wired.
+  // The Phase-9 controller supersedes it, so it is suppressed while one is active.
   const unsubscribeDirectorMessages =
-    conversationalDirector === true && memory !== undefined && router !== undefined && onRoomMessage !== undefined
+    controller === undefined && conversationalDirector === true && memory !== undefined && router !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleDirectorMessage)
       : undefined
+
+  // Register the Phase-9 controller listener INSTEAD of every other room-message
+  // path when it is active, then arm the proactive sweeper.
+  const unsubscribeControllerMessages =
+    controller !== undefined && onRoomMessage !== undefined
+      ? onRoomMessage(handleControllerMessage)
+      : undefined
+  if (controller !== undefined) startSweeper()
 
   /** Send one lifecycle message to a socket when it is open. */
   function sendExec(socket: WebSocket, message: ExecMessage): void {
@@ -1188,6 +1393,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     tapDirectorMemory(messages)
     // Slice 3: resolve a plan `run` step awaiting its terminal frame.
     planExecutor?.notifyExec(messages)
+    // Phase-9: fan the exec lifecycle into controller graph turns (checkpoints,
+    // node-error recovery, run-success finish) with no inbound message (D7).
+    tapControllerGraph(messages)
   }
 
   /** Send one mux frame to a socket when it is open. */
@@ -2356,6 +2564,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       }
     }
 
+    // Phase-9: arm the controller graph-turn routing for a room-bound run so its
+    // exec lifecycle frames (node-complete/error, run-success) drive checkpoints.
+    if (controller !== undefined && roomId !== '') controllerRuns.set(promptId, roomId)
+
     // Phase-7 D7 mode-2: arm the run-time skill remedy only when a marketplace
     // bridge is wired AND the run carries a room (the skill files live in the
     // room's workspace dir). The closure re-fetches any missing imported skill
@@ -2839,6 +3051,16 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       unsubscribeRoomMessages?.()
       unsubscribeDramaMessages?.()
       unsubscribeDirectorMessages?.()
+      unsubscribeControllerMessages?.()
+      // Phase-9: clear the ONE proactive sweeper and drop the controller state so
+      // a host reload never leaks a timer or a stale room mapping (R1).
+      if (sweepTimer !== undefined) {
+        clearInterval(sweepTimer)
+        sweepTimer = undefined
+      }
+      activeRooms.clear()
+      controllerRuns.clear()
+      controller?.dispose()
       planExecutor?.dispose()
       for (const client of execWs.clients) client.terminate()
       for (const client of muxWs.clients) client.terminate()

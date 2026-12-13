@@ -367,4 +367,42 @@ graph LR
     Index --> Trust[consentStore + flagStore + blocklist]
 ```
 
+## 10. Conversation controller & graph builder facade (Phase 9)
+
+Phase 9 targets a **non-professional user chatting from a phone** (WeChat/Telegram-style) who rarely or never opens the canvas. The canvas graph stays the executable projection of intent (§8.6), but the *conversation* becomes the primary surface. The design question is **“when to say what”** — and the answer is a deterministic decision core, not a freer-wheeling LLM. The whole path is opt-in behind `MOVIE_CONVERSATION_CONTROLLER` (default off), so the shipped director behaviour (§8.1, §8.6) is unchanged until the switch is enabled.
+
+### 10.1 The ECA rule table: “LLM proposes, template state disposes”
+
+A **ConversationController** supervises two coupled states — a persisted per-room `DialogueState` (phase, selected template, slot valuation, open question, pending checkpoint) and the existing `PlanRecord` + graph HEAD (§5) — and reacts to **three event sources**: inbound `message`, `timer`, and `graph` (node lifecycle). Every turn is a pure transition `delta(state, event) -> (decision, effects, state')` decided by a **priority-ordered Event-Condition-Action rule table** (11 rules), producing SILENT / ANSWER / ASK / ACT plus heartbeat, expiry re-prompt, and idle nudge.
+
+The **LLM is demoted to a classifier + slot-extractor**: `classifyTurn` returns one of six kinds (`chatter | question | intent | answer | approve | reject`) with optional extracted slot values, and the rule table — not the model — decides the action. This is the deliberate guard against the misclassification disaster (free synthesis triggered by idle chatter): ACT fires only on a confirmed template with all required slots filled.
+
+```mermaid
+graph TB
+    M[Inbound message, Leg A] --> Q[Per-room controller queue]
+    T[Timer sweep, gateway-level interval] --> Q
+    G[Graph lifecycle, Leg B exec frames] --> Q
+    Q --> C[LLM classifier: kind + slot values]
+    C --> E[ECA rule table over DialogueState + PlanRecord]
+    E --> D{Decision}
+    D -->|SILENT| X[No output]
+    D -->|ANSWER/ASK| N[Notifier posts to room]
+    D -->|ACT| B[Template instantiate -> graph builder -> PlanExecutor]
+    E --> S[Persist DialogueState]
+```
+
+### 10.2 Template-first, and the graph builder facade
+
+The agent **selects a pre-defined, pre-validated template** from a finite catalog and **parameterizes its slots**, rather than synthesizing a graph freely. Templates are the runtime backbone precisely because the graph is hidden — it must be correct-by-construction. A required slot marked `enrichable` (e.g. a cultural subject) is expanded by ONE `llm-text` enrichment call into structured descriptors; there is no web retrieval and no Search node, and enrichment failure degrades to a bounded question rather than a block. Free macro-synthesis is a deferred fallback (`selectTemplate` returning null is the hook).
+
+Graph construction flows through a **typed `WorkflowGraphBuilder` facade** — OO-*ergonomic* methods (`addNode`/`connect`/`setWidget`/`group`/`validate`/`commit`) over the **unchanged data-oriented core** (`apply-ops` + `registry` + `validate`). This answers the recurring “should the graph be an object-oriented system?” question: the *representation* stays declarative JSON shared with the client (§3, §4.4), because an OO wire format would fork the server/client models and contradict Phase-5 D1 (node classes are registry data; execution semantics are per-family adapters). The facade is the **single construction path**, so it cannot diverge from the client mapper — a parity test asserts `commit()` is byte-identical to the hand-assembled `applyOpsToGraph` result.
+
+### 10.3 Proactive machinery, queue separation, and consumer persona
+
+- **One gateway-level interval, no per-room timers.** A single `setInterval` sweeps an `activeRooms` set and injects `timer` turns (heartbeat / expiry re-prompt / idle nudge); it is cleared and the set emptied in `stop()`. The tick does **no synchronous IO** and never blocks the event loop (the cold-boot-freeze lesson). Graph events are turned into synthetic controller turns by tapping the existing `broadcastExec` lifecycle — an exec frame's prompt-node id equals the workflow-node id, so title/classType are resolved from the room HEAD.
+- **Queue separation avoids deadlock.** Controller turns serialize on the per-room controller queue (reusing the director's per-room queue), while gate/step effects **delegate to `PlanExecutor`'s own queue** — the shipped separation that prevents a deadlock when a gate answer arrives as a message.
+- **One consumer persona.** Default `actPolicy` is `auto`; per-node permission gates are replaced by **template-declared checkpoints** as the only interactive gates (avoiding step fatigue); one question per turn. Host authority is preserved underneath and collapses to plain confirmations for a solo user (who is the room host), while collaborative rooms keep host-only authority (§5.2) via the executor's gate host-check + `postMention`.
+
+All new types stay **server-local** — no `protocol/` edits — sidestepping the Vite `/@fs` stale-module pitfall (§3 contract-as-code). Verification is offline-first: `verify-builder.ts`, `verify-controller.ts`, and extended `verify-director.ts` drive synthetic events against a fake notifier/store; live end-to-end still requires Synapse + ComfyUI.
+
 

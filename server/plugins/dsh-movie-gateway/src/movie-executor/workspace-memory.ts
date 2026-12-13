@@ -17,6 +17,7 @@
  *  - `artifact-index.json`- manifest binding artifacts to stage/intent/rev/ref.
  *  - `questions.json`     - open questions awaiting the user's answer.
  *  - `plan.json`          - the director's live plan + todo record (plan/todo layer).
+ *  - `dialogue.json`      - the conversation controller's dialogue state (Phase 9).
  *
  * Writes are crash-tolerant (write-temp-then-rename, mirroring workspace-store).
  * Every read degrades to a safe default rather than throwing, so a filesystem
@@ -136,6 +137,47 @@ export interface PlanRecord {
   updatedAt: number
 }
 
+/**
+ * The conversation-controller dialogue phase (Phase 9 D1). One half of the room's
+ * coupled configuration (the other half is the {@link PlanRecord} + graph HEAD).
+ *  - `idle`: no template selected yet;
+ *  - `selecting`: an intent was seen, a template is being chosen;
+ *  - `capturing`: a template is chosen, required slots are being filled;
+ *  - `running`: the plan is executing (heartbeats + graph events flow);
+ *  - `review`: a checkpoint awaits the user's approval;
+ *  - `done`: the final work was delivered.
+ */
+export type DialoguePhase = 'idle' | 'selecting' | 'capturing' | 'running' | 'review' | 'done'
+
+/**
+ * The persisted dialogue state (`dialogue.json`): the template-first
+ * conversation's own bookkeeping, restart-safe so a gateway reboot resumes the
+ * guidance exactly where it stopped. All fields are server-local (D8: no
+ * `protocol/` edits).
+ */
+export interface DialogueState {
+  /** The current dialogue phase. */
+  phase: DialoguePhase
+  /** The selected template id (`''` when none). */
+  templateId: string
+  /** The resolved slot valuation gathered so far (slot name -> value). */
+  slotValuation: Record<string, unknown>
+  /** Required slot names still missing (rendered into `assemble`). */
+  missingSlots: string[]
+  /** The last ASK question posted (`''` when none is open). */
+  openQuestion: string
+  /** The slot name the open question asks for (`''` when it is not a slot ask). */
+  openQuestionSlot: string
+  /** The checkpoint id awaiting review (`''` when none). */
+  pendingCheckpoint: string
+  /** Epoch millis of the last graph-progress event (heartbeat scheduling). */
+  lastProgressAt: number
+  /** Epoch millis of the last proactive nudge/heartbeat (idle-nudge throttle). */
+  lastNudgeAt: number
+  /** Epoch millis of the last dialogue-state transition. */
+  updatedAt: number
+}
+
 /** The compressed summary + how much of the log it covers. */
 export interface MemorySummary {
   /** Compressed key points to remember. */
@@ -204,6 +246,12 @@ export interface WorkspaceMemory {
   writePlan(roomId: string, record: PlanRecord): void
   /** Drop the plan record (terminal cleanup). */
   clearPlan(roomId: string): void
+  /** Read the dialogue state (a zeroed default when absent). */
+  readDialogue(roomId: string): DialogueState
+  /** Store the dialogue state verbatim (crash-safe). */
+  writeDialogue(roomId: string, state: DialogueState): void
+  /** Drop the dialogue state (terminal cleanup). */
+  clearDialogue(roomId: string): void
   /**
    * Assemble ONE bounded context blob for the router prompt: project state +
    * summary + recent conclusions + artifact refs + open questions + a recent
@@ -216,6 +264,22 @@ export interface WorkspaceMemory {
 /** The zeroed project state used when a room has none yet. */
 function emptyState(): ProjectState {
   return { story: '', style: '', shotCount: 0, stagesDone: [], graphRev: 0, entities: [] }
+}
+
+/** The zeroed dialogue state used when a room has none yet. */
+function emptyDialogue(): DialogueState {
+  return {
+    phase: 'idle',
+    templateId: '',
+    slotValuation: {},
+    missingSlots: [],
+    openQuestion: '',
+    openQuestionSlot: '',
+    pendingCheckpoint: '',
+    lastProgressAt: 0,
+    lastNudgeAt: 0,
+    updatedAt: 0,
+  }
 }
 
 /** Maximum recent log lines rendered into the assembled context window. */
@@ -311,6 +375,11 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
     if (record === null || typeof record !== 'object') return null
     if (!Array.isArray(record.steps)) return null
     return record
+  }
+
+  function readDialogueState(roomId: string): DialogueState {
+    const stored = readJson<Partial<DialogueState>>(join(memoryDir(roomId), 'dialogue.json'))
+    return { ...emptyDialogue(), ...(stored ?? {}) }
   }
 
   return {
@@ -409,6 +478,22 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       }
     },
 
+    readDialogue(roomId: string): DialogueState {
+      return readDialogueState(roomId)
+    },
+
+    writeDialogue(roomId: string, state: DialogueState): void {
+      writeJson(join(memoryDir(roomId), 'dialogue.json'), state)
+    },
+
+    clearDialogue(roomId: string): void {
+      try {
+        rmSync(join(memoryDir(roomId), 'dialogue.json'), { force: true })
+      } catch {
+        // Degrade-safe: a failed removal never throws into the relay path.
+      }
+    },
+
     assemble(roomId: string, budgetChars: number): string {
       const budget = budgetChars > 0 ? budgetChars : 0
       const state = readState(roomId)
@@ -430,6 +515,18 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       stateBits.push(`graphRev: ${state.graphRev}`)
       if (state.actPolicy !== undefined) stateBits.push(`actPolicy: ${state.actPolicy}`)
       sections.push(`PROJECT STATE\n${stateBits.join('\n')}`)
+
+      const dialogue = readDialogueState(roomId)
+      if (dialogue.phase !== 'idle') {
+        const dialogueBits: string[] = [`phase: ${dialogue.phase}`]
+        if (dialogue.templateId !== '') dialogueBits.push(`template: ${dialogue.templateId}`)
+        const filledSlots = Object.keys(dialogue.slotValuation)
+        if (filledSlots.length > 0) dialogueBits.push(`slots: ${filledSlots.join(', ')}`)
+        if (dialogue.missingSlots.length > 0) dialogueBits.push(`missing: ${dialogue.missingSlots.join(', ')}`)
+        if (dialogue.openQuestion !== '') dialogueBits.push(`openQuestion: ${dialogue.openQuestion}`)
+        if (dialogue.pendingCheckpoint !== '') dialogueBits.push(`checkpoint: ${dialogue.pendingCheckpoint}`)
+        sections.push(`DIALOGUE\n${dialogueBits.join('\n')}`)
+      }
 
       const plan = readPlan(roomId)
       if (plan !== null && (plan.state === 'active' || plan.state === 'suspended')) {
