@@ -43,20 +43,6 @@ function authHeaders(token: string): Record<string, string> {
 }
 
 /**
- * Bound every Synapse call. During a cold boot Synapse may accept the TCP
- * connection long before it is able to answer, so an unbounded fetch could
- * pin the caller — and matrix-chat's whole boot — to a dead socket for
- * minutes. With a timeout the call degrades to null and the caller's retry
- * supervisor tries again once Synapse is truly ready.
- */
-const ADMIN_FETCH_TIMEOUT_MS = 8_000
-
-/** `fetch` with {@link ADMIN_FETCH_TIMEOUT_MS} abort budget. */
-async function adminFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(ADMIN_FETCH_TIMEOUT_MS) })
-}
-
-/**
  * Generate a random password nobody will ever use: a hidden Matrix account
  * still requires a password field, but no human logs in with it directly.
  * @returns a 48-hex-character random string.
@@ -94,7 +80,7 @@ export async function ensureUser(
   if (options.displayName) body.displayname = options.displayName
   if (options.admin !== undefined) body.admin = options.admin
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_synapse/admin/v2/users/${mxid}`, {
+    const response = await fetch(`${endpoint.baseUrl}/_synapse/admin/v2/users/${mxid}`, {
       method: 'PUT',
       headers: authHeaders(endpoint.adminToken),
       body: JSON.stringify(body),
@@ -128,7 +114,7 @@ export async function userExists(
   mxid: MatrixUserId,
 ): Promise<boolean | null> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_synapse/admin/v2/users/${mxid}`, {
+    const response = await fetch(`${endpoint.baseUrl}/_synapse/admin/v2/users/${mxid}`, {
       headers: authHeaders(endpoint.adminToken),
     })
     if (response.status === 404) return false
@@ -158,7 +144,7 @@ export async function brokerToken(
   mxid: MatrixUserId,
 ): Promise<BrokeredCredentials | null> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_synapse/admin/v1/users/${mxid}/login`, {
+    const response = await fetch(`${endpoint.baseUrl}/_synapse/admin/v1/users/${mxid}/login`, {
       method: 'POST',
       headers: authHeaders(endpoint.adminToken),
       body: '{}',
@@ -191,7 +177,7 @@ export async function passwordLogin(
   password: string,
 ): Promise<BrokeredCredentials | null> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/login`, {
+    const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -227,7 +213,7 @@ export async function whoami(
   accessToken: string,
 ): Promise<{ userId: MatrixUserId; deviceId: string | null } | null> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/account/whoami`, {
+    const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/account/whoami`, {
       headers: authHeaders(accessToken),
     })
     if (!response.ok) {
@@ -267,7 +253,7 @@ export async function createRoom(
     else logger.warn(`[matrix] createRoom could not broker ${creatorMxid}; falling back to admin`)
   }
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/createRoom`, {
+    const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/createRoom`, {
       method: 'POST',
       headers: authHeaders(token),
       body: JSON.stringify({ name, visibility: 'private', preset: 'private_chat', invite }),
@@ -292,7 +278,7 @@ export async function createRoom(
  */
 export async function roomCreator(endpoint: MatrixEndpoint, roomId: MatrixRoomId): Promise<string> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}`, {
+    const response = await fetch(`${endpoint.baseUrl}/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}`, {
       headers: authHeaders(endpoint.adminToken),
     })
     if (!response.ok) return ''
@@ -312,7 +298,7 @@ export async function roomCreator(endpoint: MatrixEndpoint, roomId: MatrixRoomId
  */
 export async function roomMembers(endpoint: MatrixEndpoint, roomId: MatrixRoomId): Promise<MatrixUserId[]> {
   try {
-    const response = await adminFetch(`${endpoint.baseUrl}/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}/members`, {
+    const response = await fetch(`${endpoint.baseUrl}/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}/members`, {
       headers: authHeaders(endpoint.adminToken),
     })
     if (!response.ok) return []
@@ -356,7 +342,7 @@ export async function roomStateContent(
   stateKey = '',
 ): Promise<Record<string, unknown> | null> {
   try {
-    const response = await adminFetch(
+    const response = await fetch(
       `${endpoint.baseUrl}/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}/state`,
       { headers: authHeaders(endpoint.adminToken) },
     )
@@ -458,7 +444,7 @@ export async function setRoomHostAs(
     }
     users[targetUserId] = HOST_POWER_LEVEL
     const next = { ...content, users }
-    const put = await adminFetch(stateUrl, {
+    const put = await fetch(stateUrl, {
       method: 'PUT',
       headers: authHeaders(actingToken),
       body: JSON.stringify(next),
@@ -494,7 +480,7 @@ export async function inviteToRoom(
   const creds = await brokerToken(endpoint, logger, inviterMxid)
   if (!creds) return false
   try {
-    const response = await adminFetch(
+    const response = await fetch(
       `${endpoint.baseUrl}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/invite`,
       { method: 'POST', headers: authHeaders(creds.accessToken), body: JSON.stringify({ user_id: targetMxid }) },
     )
@@ -531,7 +517,7 @@ export async function joinRoomAs(
   const creds = await brokerToken(endpoint, logger, mxid)
   if (!creds) return false
   try {
-    const response = await adminFetch(
+    const response = await fetch(
       `${endpoint.baseUrl}/_matrix/client/v3/join/${encodeURIComponent(roomId)}`,
       { method: 'POST', headers: authHeaders(creds.accessToken), body: '{}' },
     )
@@ -568,7 +554,7 @@ export async function sendTextAs(
   if (!creds) return false
   const txnId = `dsh_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
   try {
-    const response = await adminFetch(
+    const response = await fetch(
       `${endpoint.baseUrl}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}`
       + `/send/m.room.message/${encodeURIComponent(txnId)}`,
       { method: 'PUT', headers: authHeaders(creds.accessToken), body: JSON.stringify({ msgtype: 'm.text', body }) },
@@ -608,7 +594,7 @@ export async function syncMatrixProfile(
   const encoded = encodeURIComponent(mxid)
   try {
     if (displayName) {
-      const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/displayname`, {
+      const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/displayname`, {
         method: 'PUT', headers, body: JSON.stringify({ displayname: displayName }),
       })
       if (!response.ok) logger.warn(`[matrix] syncProfile displayname ${mxid} -> HTTP ${response.status}`)
@@ -617,7 +603,7 @@ export async function syncMatrixProfile(
       ? /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(avatarDataUri)
       : null
     if (match) {
-      const upload = await adminFetch(`${endpoint.baseUrl}/_matrix/media/v3/upload?filename=avatar`, {
+      const upload = await fetch(`${endpoint.baseUrl}/_matrix/media/v3/upload?filename=avatar`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${creds.accessToken}`, 'Content-Type': match[1]! },
         body: Buffer.from(match[2]!, 'base64'),
@@ -625,7 +611,7 @@ export async function syncMatrixProfile(
       if (upload.ok) {
         const { content_uri: contentUri } = await upload.json() as { content_uri?: string }
         if (contentUri) {
-          const response = await adminFetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/avatar_url`, {
+          const response = await fetch(`${endpoint.baseUrl}/_matrix/client/v3/profile/${encoded}/avatar_url`, {
             method: 'PUT', headers, body: JSON.stringify({ avatar_url: contentUri }),
           })
           if (!response.ok) logger.warn(`[matrix] syncProfile avatar ${mxid} -> HTTP ${response.status}`)
