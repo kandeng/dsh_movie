@@ -151,6 +151,17 @@ function fill(text: string, values: Readonly<Record<string, unknown>>): string {
 /* Seed templates (P9-M2 stub catalog).                                        */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * The Bailian (DashScope) image model the consumer templates pin.
+ *
+ * A pin-less generator resolves to "ComfyUI first when configured"
+ * (`model-routing.backendForModel`), so on a CPU-only host whose local ComfyUI
+ * engine is offline the pre-run health gate fails closed and every run is
+ * rejected. Pinning the canonical DashScope image id makes consumer templates
+ * ride the Bailian image leg (which IS configured) instead of an offline GPU.
+ */
+const BAILIAN_IMAGE_MODEL = 'qwen-image-3.0-pro'
+
 /** Build the photo-slideshow graph: Image Input -> Effect -> Save Output. */
 function buildPhotoSlideshow(slots: Readonly<Record<string, unknown>>): WorkflowGraph {
   const builder = new WorkflowGraphBuilder()
@@ -171,7 +182,7 @@ function buildBirthdayGreeting(slots: Readonly<Record<string, unknown>>): Workfl
   const prompt = parts.filter((part): boolean => part !== '').join('. ')
   const builder = new WorkflowGraphBuilder()
   const greeting = builder.addNode('TextInput', { title: 'Greeting', props: { text: prompt } })
-  const card = builder.addNode('ImageGenerator', { title: 'Card' })
+  const card = builder.addNode('ImageGenerator', { title: 'Card', props: { model: BAILIAN_IMAGE_MODEL } })
   const save = builder.addNode('SaveOutput', { title: 'Save' })
   builder.connect(greeting, card, { fromSlot: 'text', toSlot: 'prompt' })
   builder.connect(card, save, { fromSlot: 'image', toSlot: 'media' })
