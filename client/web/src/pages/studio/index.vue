@@ -19,6 +19,7 @@ import { expandTemplate } from "@/canvas/expandTemplate";
 import { DEFAULT_GROUP_COLOR, GROUP_COLOR_KEYS, groupColor } from "@/canvas/groupOverlay";
 import { useWorkflowStore } from "@/composables/useWorkflowStore";
 import { useRoomRole } from "@/composables/useRoomRole";
+import { useBotLocale } from "@/composables/useBotLocale";
 import { useImportStore } from "@/stores/import";
 import { useModelPickStore } from "@/stores/modelPick";
 import { useWorkspaceGraph } from "@/composables/useWorkspaceGraph";
@@ -140,6 +141,9 @@ watch(execStatus.lastCost, (cost) => {
 //    触发主机自动保存。workflowStore 仅保留给 AI 编排执行器的原子提交（host-only）。──
 const roomIdRef = computed(() => activeRoomId.value ?? "");
 const roomRole = useRoomRole(roomIdRef);
+// Phase-10 step 1: publish the top-bar language picker as this room's bot
+// conversation language (Leg C room/locale.put) so the DSH-bot replies in it.
+useBotLocale(roomIdRef);
 // ACT: 跨路由技能导入暂存（Phase-7 D7 mode-1）：编辑器 Import 跳转 /plugins pick-mode，
 // 返回后由此消费已下载的正文与引用。
 const importStore = useImportStore();

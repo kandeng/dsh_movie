@@ -296,6 +296,15 @@ export interface WorkspaceNamespace {
  */
 export interface RoomNamespace {
   'room/transferHost': Method<{ roomId: MatrixRoomId; targetUserId: MatrixUserId }, { host: MatrixUserId }>
+  /**
+   * Phase-10 step 1: publish the caller's UI locale (the client `Locale` union,
+   * e.g. `zh-TW`) as the room's bot conversation language. The gateway persists
+   * it in the room's session memory and the conversation controller renders
+   * every posted line into it via a prompt directive. Any room seat may set it.
+   */
+  'room/locale.put': Method<{ roomId: MatrixRoomId; locale: string }, { locale: string }>
+  /** Read the room's current bot locale (`'en'` when never set). */
+  'room/locale.get': Method<{ roomId: MatrixRoomId }, { locale: string }>
 }
 
 /**

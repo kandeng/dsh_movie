@@ -84,6 +84,7 @@ import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notif
 import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
 import { parsePolicyCommand, type PolicyCommand } from './movie-executor/chat-policy.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
+import { createBotVoice } from './movie-executor/bot-voice.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
 import type { DirectorRouteResult } from './movie-executor/llm-text.ts'
@@ -353,6 +354,12 @@ export interface DirectorRouter {
    * vocabulary + extracted slot values. `LlmTextAgent.classifyTurn` satisfies it.
    */
   classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification>
+  /**
+   * Phase-10 step 1 bot voice: rewrite ONE canonical operator line into the
+   * named language. `LlmTextAgent.renderVoice` satisfies it; rejects on model
+   * failure so `bot-voice` can fall back to the canonical line.
+   */
+  renderVoice(languageName: string, canonical: string): Promise<string>
 }
 
 /**
@@ -667,6 +674,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           },
         },
         classify: (utterance: string, context: ClassifyContext): Promise<TurnClassification> => router.classifyTurn(utterance, context),
+        voice: createBotVoice((languageName: string, canonical: string): Promise<string> => router.renderVoice(languageName, canonical)),
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         logger,
       })
@@ -2241,6 +2249,45 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         }
         broadcastRoleChange(roomId, host)
         const payload: LegCResponse<'room/transferHost'> = { host }
+        sendApi(res, ok(payload))
+        return
+      }
+      case 'room/locale.put': {
+        // Phase-10 step 1: the client's top-bar language picker publishes the
+        // room's bot conversation language; persisted in session memory so it
+        // survives restarts and drives the prompt directive on every post.
+        const roomId = stringParam(params, 'roomId')
+        const locale = stringParam(params, 'locale')
+        if (roomId === undefined || locale === undefined || locale === '' || locale.length > 16) {
+          sendApi(res, err('bad-request', 'roomId and a short locale id are required'))
+          return
+        }
+        const role = await identity.roomRole(roomId, principal.userId)
+        if (role === 'none') {
+          sendApi(res, err('forbidden', 'role "none" may not set the room locale; room membership required'))
+          return
+        }
+        if (memory === undefined) {
+          sendApi(res, err('internal', 'session memory is not wired; the bot locale cannot be stored'))
+          return
+        }
+        memory.putState(roomId, { locale })
+        const payload: LegCResponse<'room/locale.put'> = { locale }
+        sendApi(res, ok(payload))
+        return
+      }
+      case 'room/locale.get': {
+        const roomId = stringParam(params, 'roomId')
+        if (roomId === undefined) {
+          sendApi(res, err('bad-request', 'roomId is required'))
+          return
+        }
+        const role = await identity.roomRole(roomId, principal.userId)
+        if (role === 'none') {
+          sendApi(res, err('forbidden', 'role "none" may not read the room locale; room membership required'))
+          return
+        }
+        const payload: LegCResponse<'room/locale.get'> = { locale: memory?.getState(roomId).locale ?? 'en' }
         sendApi(res, ok(payload))
         return
       }

@@ -75,6 +75,13 @@ export interface ProjectState {
    * immediately; `'step'` executes with per-step host approval.
    */
   actPolicy?: ActPolicy
+  /**
+   * The room's bot conversation language (Phase-10 step 1): a client `Locale`
+   * id published over Leg C `room/locale.put` (e.g. `'zh-TW'`). Absent =
+   * English. The conversation controller renders every posted line into it
+   * via a prompt directive; it is a room preference, not dialogue state.
+   */
+  locale?: string
 }
 
 /** The kind of one planned step in the plan/todo layer. */

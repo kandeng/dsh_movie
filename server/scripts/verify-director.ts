@@ -75,6 +75,7 @@ function classifyCtx(dialogue: Partial<DialogueState> = {}, extra: Partial<Omit<
     memoryContext: extra.memoryContext ?? '',
     gateActive: extra.gateActive ?? false,
     awaitingReview: extra.awaitingReview ?? false,
+    ...(extra.locale === undefined ? {} : { locale: extra.locale }),
   }
 }
 
@@ -310,6 +311,11 @@ async function run(): Promise<void> {
     check('an awaiting review prompt flags the checkpoint', gatePromptC.includes('checkpoint review is PENDING') && gatePromptC.includes('"card"'))
     const openPrompt = buildConsumerClassifierPrompt('a lonely dragon', classifyCtx({ phase: 'capturing', openQuestion: 'What is your story about?', openQuestionSlot: 'story' }, { templateId: 'short-drama' }))
     check('an open question is surfaced with its slot', openPrompt.includes('What is your story about?') && openPrompt.includes('"story" value'))
+    const localizedPrompt = buildConsumerClassifierPrompt('hello there', classifyCtx({}, { locale: 'zh-TW' }))
+    check('a room locale injects the OUTPUT LANGUAGE directive', localizedPrompt.includes('OUTPUT LANGUAGE: write the "reply" in Traditional Chinese'))
+    check('the directive overrides the message language', localizedPrompt.includes('regardless of the language the message itself is written in'))
+    check('the directive keeps English jargon allowed', localizedPrompt.includes('keep the term in English'))
+    check('no locale keeps the historical user-language rule', cPrompt.includes('in the user language') && !cPrompt.includes('OUTPUT LANGUAGE'))
 
     process.stdout.write('\n— MOVIE_DIRECTOR env switch —\n')
     const saved = process.env['MOVIE_DIRECTOR']

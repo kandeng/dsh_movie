@@ -27,6 +27,7 @@
 
 import type { ExecMessage, MatrixUserId, WorkflowGraph } from '@dsh-movie/protocol'
 import type { PlanBlueprint } from './plan-executor.ts'
+import type { BotVoice } from './bot-voice.ts'
 import type { ActPolicy, DialogueState, PlanGateState, WorkspaceMemory } from './workspace-memory.ts'
 import {
   TEMPLATES,
@@ -108,6 +109,12 @@ export interface ClassifyContext {
   gateActive: boolean
   /** Whether a checkpoint review is awaiting the user's approval. */
   awaitingReview: boolean
+  /**
+   * The room's bot locale (Phase-10 step 1, client `Locale` id). When set, the
+   * classifier must write any free `reply` in THAT language regardless of the
+   * language the message itself is written in.
+   */
+  locale?: string
 }
 
 /** The injected classifier (real impl: `llm-text.classifyTurn`, P9-M5). */
@@ -440,6 +447,11 @@ export interface ConversationControllerDeps {
   committer: ControllerCommitter
   /** The classifier (real impl: `llm-text.classifyTurn`, P9-M5). */
   classify: TurnClassifier
+  /**
+   * Optional bot voice (Phase-10 step 1): renders every posted line into the
+   * room's locale via a prompt directive. Absent = post canonical English.
+   */
+  voice?: BotVoice
   /** Resolve the room's host mxid (ACT attribution for non-message turns). */
   roomHost(roomId: string): Promise<MatrixUserId | null>
   /** Diagnostics sink. */
@@ -509,6 +521,7 @@ export class ConversationController {
         memoryContext: this.deps.memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET),
         gateActive: gate === 'awaiting-mode' || gate === 'awaiting-step',
         awaitingReview: dialogue.phase === 'review' && dialogue.pendingCheckpoint !== '',
+        locale: this.roomLocale(roomId),
       })
     }
 
@@ -530,6 +543,22 @@ export class ConversationController {
     this.queues.clear()
   }
 
+  /** The room's bot locale (Phase-10 step 1); absent = English. */
+  private roomLocale(roomId: string): string {
+    return this.deps.memory.getState(roomId).locale ?? 'en'
+  }
+
+  /**
+   * Render one canonical bot line into the room's locale (Phase-10 step 1).
+   * Falls back to the canonical line when no voice is injected, so the
+   * verifier's voice-less fakes keep their exact historical strings.
+   */
+  private async say(roomId: string, canonical: string): Promise<string> {
+    const voice = this.deps.voice
+    if (voice === undefined) return canonical
+    return voice.render(this.roomLocale(roomId), canonical)
+  }
+
   /** Dispatch one decision's side effects. */
   private async applyEffects(event: ControllerEvent, decision: ControllerDecision): Promise<void> {
     const roomId = event.roomId
@@ -538,19 +567,22 @@ export class ConversationController {
         return
       case 'answer': {
         if (decision.reply === '') return
-        await this.deps.notifier.postText(roomId, decision.reply)
-        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.reply, by: 'bot' })
+        const reply = await this.say(roomId, decision.reply)
+        await this.deps.notifier.postText(roomId, reply)
+        this.deps.memory.append(roomId, { kind: 'outbound', text: reply, by: 'bot' })
         return
       }
       case 'ask': {
-        await this.deps.notifier.postText(roomId, decision.question)
-        this.deps.memory.openQuestion(roomId, decision.question)
-        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.question, by: 'bot' })
+        const question = await this.say(roomId, decision.question)
+        await this.deps.notifier.postText(roomId, question)
+        this.deps.memory.openQuestion(roomId, question)
+        this.deps.memory.append(roomId, { kind: 'outbound', text: question, by: 'bot' })
         return
       }
       case 'say': {
-        await this.deps.notifier.postText(roomId, decision.text)
-        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.text, by: 'bot' })
+        const text = await this.say(roomId, decision.text)
+        await this.deps.notifier.postText(roomId, text)
+        this.deps.memory.append(roomId, { kind: 'outbound', text, by: 'bot' })
         return
       }
       case 'answer-question': {
@@ -577,7 +609,7 @@ export class ConversationController {
     if (template === undefined) return
     const author: MatrixUserId | null = event.kind === 'message' ? event.senderId : await this.deps.roomHost(roomId)
     if (author === null) {
-      await this.deps.notifier.postText(roomId, 'I could not work out who should own this draft; please try again.')
+      await this.deps.notifier.postText(roomId, await this.say(roomId, 'I could not work out who should own this draft; please try again.'))
       return
     }
     // A fresh act supersedes any live plan/gate before committing a new HEAD.
@@ -585,13 +617,14 @@ export class ConversationController {
     const materialized = instantiate(template, values)
     const commit = await this.deps.committer.commitGraph(roomId, author, materialized.graph, `template ${template.id}`)
     if (!commit.committed) {
-      await this.deps.notifier.postText(roomId, 'I could not save the draft. Please try again in a moment.')
+      await this.deps.notifier.postText(roomId, await this.say(roomId, 'I could not save the draft. Please try again in a moment.'))
       return
     }
     const policy: ActPolicy = this.deps.memory.getState(roomId).actPolicy ?? 'auto'
     await this.deps.executor.startPlan(roomId, author, materialized.blueprint, policy)
-    await this.deps.notifier.postText(roomId, materialized.narration)
-    this.deps.memory.append(roomId, { kind: 'outbound', text: materialized.narration, by: 'bot' })
+    const narration = await this.say(roomId, materialized.narration)
+    await this.deps.notifier.postText(roomId, narration)
+    this.deps.memory.append(roomId, { kind: 'outbound', text: narration, by: 'bot' })
     this.deps.memory.appendConclusion(roomId, `Started "${materialized.blueprint.goal}" from template ${template.id} (rev ${commit.rev ?? '?'}).`)
   }
 }

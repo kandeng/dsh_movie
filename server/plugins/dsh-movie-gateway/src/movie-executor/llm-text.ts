@@ -32,6 +32,7 @@ import type {} from '@deepseek-ai/dsh-subagent'
 // controller injects `classifyTurn` as its `TurnClassifier` seam, so this
 // type-only back-reference creates no runtime import cycle.
 import { templateById } from './template.ts'
+import { botLanguageName } from './bot-voice.ts'
 import type { ClassifyContext, TurnClassification } from './conversation-controller.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
@@ -496,7 +497,9 @@ export function buildConsumerClassifierPrompt(utterance: string, context: Classi
     '1. If a checkpoint review or plan gate is PENDING, an affirmative message is "approve" and a refusal/change request is "reject".',
     '2. If the bot asked an open question, a message that supplies the requested information is "answer", not "intent".',
     '3. Only "intent" or "answer" may carry "slotValues". Use the EXACT slot names listed below as keys; include only slots the message actually provides; never invent values.',
-    '4. Keep any "reply" short and in the user language.',
+    context.locale === undefined || botLanguageName(context.locale) === undefined
+      ? '4. Keep any "reply" short and in the user language.'
+      : `4. Keep any "reply" short. OUTPUT LANGUAGE: write the "reply" in ${botLanguageName(context.locale)} (the user's chosen interface language), regardless of the language the message itself is written in; when a technical term has no natural equivalent, keep the term in English.`,
     '',
     'CURRENT STATE:',
     ...stateLines,
@@ -514,6 +517,29 @@ export function buildConsumerClassifierPrompt(utterance: string, context: Classi
     utterance,
   )
   return lines.join('\n')
+}
+
+/**
+ * Compose the Phase-10 step 1 bot-voice prompt: ONE short rewrite turn that
+ * renders a canonical English operator line into the room's chosen language.
+ * Meaning, placeholders and quoted user text are preserved verbatim; technical
+ * jargon stays English when the target language has no natural equivalent (the
+ * user's explicit mixed-language requirement).
+ * @param languageName - the English target-language name.
+ * @param canonical - the canonical English line.
+ * @returns the voice instruction prompt.
+ */
+export function buildVoicePrompt(languageName: string, canonical: string): string {
+  return [
+    'You are the dsh_movie bot voice.',
+    `Rewrite the operator line below so it reads naturally in ${languageName}.`,
+    'Keep the meaning, any placeholders, and any quoted user text exactly as they are.',
+    'When a technical term has no natural equivalent in the target language, keep that term in English.',
+    'Reply with ONLY the rewritten line - no quotation marks, no prose, no markdown fences.',
+    '',
+    'LINE:',
+    canonical,
+  ].join('\n')
 }
 
 /**
@@ -748,6 +774,23 @@ export class LlmTextAgent {
       } catch {
         return { kind: 'chatter' }
       }
+    })
+  }
+
+  /**
+   * Phase-10 step 1 bot voice: rewrite ONE canonical operator line so it reads
+   * naturally in the named language. The caller (`bot-voice.createBotVoice`)
+   * owns the locale vocabulary, the cache and the fail-safe fallback; this seam
+   * only runs the short turn. REJECTS on model failure/timeout so the caller
+   * can post the canonical line unchanged.
+   * @param languageName - the English target-language name (e.g. `Traditional Chinese`).
+   * @param canonical - the canonical English line to rewrite.
+   * @returns the rewritten line only.
+   */
+  renderVoice(languageName: string, canonical: string): Promise<string> {
+    return this.enqueue(async (): Promise<string> => {
+      const reply = await this.runTurn(buildVoicePrompt(languageName, canonical), 'bot-voice', '', [], ROUTER_TURN_TIMEOUT_MS)
+      return reply.trim()
     })
   }
 
