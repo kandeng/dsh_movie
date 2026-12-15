@@ -22,21 +22,41 @@ import pa from "./locales/pa.json";
 import ar from "./locales/ar.json";
 import fa from "./locales/fa.json";
 import tr from "./locales/tr.json";
+import es from "./locales/es.json";
+import pt from "./locales/pt.json";
+import fr from "./locales/fr.json";
+import de from "./locales/de.json";
+import it from "./locales/it.json";
 
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ja" | "ru" | "vi" | "th" | "ko" | "hi"
-  | "id" | "ms" | "fil" | "bn" | "ur" | "ta" | "te" | "mr" | "pa" | "ar" | "fa" | "tr";
+  | "id" | "ms" | "fil" | "bn" | "ur" | "ta" | "te" | "mr" | "pa" | "ar" | "fa" | "tr"
+  | "es" | "pt" | "fr" | "de" | "it";
 export interface MessageDescriptor { id: string; values?: Record<string, unknown> }
 export const supportedLocales: { code: Locale; name: string }[] = [
-  { code: "zh-CN", name: "简体中文" }, { code: "zh-TW", name: "繁體中文" },
-  { code: "en", name: "English" }, { code: "ja", name: "日本語" },
-  { code: "ru", name: "Русский" }, { code: "vi", name: "Tiếng Việt" },
-  { code: "th", name: "ไทย" }, { code: "ko", name: "한국어" }, { code: "hi", name: "हिन्दी" },
-  { code: "id", name: "Bahasa Indonesia" }, { code: "ms", name: "Bahasa Melayu" }, { code: "fil", name: "Filipino" },
-  { code: "bn", name: "বাংলা" }, { code: "ur", name: "اردو" }, { code: "ta", name: "தமிழ்" },
-  { code: "te", name: "తెలుగు" }, { code: "mr", name: "मराठी" }, { code: "pa", name: "ਪੰਜਾਬੀ" },
-  { code: "ar", name: "العربية" }, { code: "fa", name: "فارسی" }, { code: "tr", name: "Türkçe" },
+  { code: "en", name: "English" }, { code: "zh-CN", name: "简体中文" }, { code: "zh-TW", name: "繁體中文" },
+  // Tier 1 slots 4-18 sorted by capital solar time, east to west: primary key
+  // the standard UTC offset, tie-break the capital longitude (Jakarta kept in
+  // the +8 block ahead of Kuala Lumpur per review).
+  // +9 Tokyo/Seoul, +8 Jakarta/Kuala Lumpur, +7 Hanoi/Bangkok, +5:30 New
+  // Delhi, +3 Riyadh/Moscow/Ankara, +1 Berlin/Rome/Paris/Madrid, -3 Brasília.
+  { code: "ja", name: "日本語" }, { code: "ko", name: "한국어" }, { code: "id", name: "Bahasa Indonesia" }, { code: "ms", name: "Bahasa Melayu" },
+  { code: "vi", name: "Tiếng Việt" }, { code: "th", name: "ไทย" }, { code: "hi", name: "हिन्दी" },
+  { code: "ar", name: "العربية" }, { code: "ru", name: "Русский" }, { code: "tr", name: "Türkçe" },
+  { code: "de", name: "Deutsch" }, { code: "it", name: "Italiano" }, { code: "fr", name: "Français" }, { code: "es", name: "Español" },
+  { code: "pt", name: "Português" },
+  // Tier 2, then Tier 3 (frozen). Supported but hidden from the picker.
+  { code: "fil", name: "Filipino" }, { code: "fa", name: "فارسی" }, { code: "ur", name: "اردو" },
+  { code: "bn", name: "বাংলা" }, { code: "ta", name: "தமிழ்" }, { code: "te", name: "తెలుగు" }, { code: "mr", name: "मराठी" }, { code: "pa", name: "ਪੰਜਾਬੀ" },
 ];
-const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr };
+/**
+ * The Tier-1 languages shown in the top-bar picker (18, in display order).
+ * Tier 2/3 locales stay fully supported (catalogs, detection, saved settings)
+ * but are not offered to new selections; see the i18n readme tier policy.
+ */
+export const tier1Locales: readonly Locale[] = [
+  "en", "zh-CN", "zh-TW", "ja", "ko", "id", "ms", "vi", "th", "hi", "ar", "ru", "tr", "de", "it", "fr", "es", "pt",
+];
+const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr, es, pt, fr, de, it };
 /** The en catalog widened to an index signature: the JSON import infers a closed
  *  object-literal type, which cannot be probed with a runtime string key. */
 const enCatalog: Record<string, string> = en;

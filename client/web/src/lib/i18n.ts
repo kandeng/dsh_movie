@@ -1,5 +1,5 @@
 import { watch } from "vue";
-import { detectLocale, isRtlLocale } from "@dsh-movie/i18n";
+import { isRtlLocale } from "@dsh-movie/i18n";
 import { locale, setLocale } from "@dsh-movie/i18n/vue";
 import { uiSettings } from "@/stores/settings";
 
@@ -12,8 +12,8 @@ import { uiSettings } from "@/stores/settings";
  * chat locale bundles) which are re-added with the Chat port if needed.
  */
 export function registerLanguage(): () => void {
-  const applyLanguage = () =>
-    setLocale(uiSettings.value.language === "system" ? detectLocale(navigator.languages) : uiSettings.value.language);
+  // ACT: 语言设置始终是具体 Locale（默认英语），“跟随系统”模式已移除。
+  const applyLanguage = (): void => setLocale(uiSettings.value.language);
 
   const stopSettings = watch(() => uiSettings.value.language, applyLanguage, { immediate: true, flush: "sync" });
   const stopDocument = watch(
@@ -24,11 +24,9 @@ export function registerLanguage(): () => void {
     },
     { immediate: true },
   );
-  window.addEventListener("languagechange", applyLanguage);
 
   return () => {
     stopSettings();
     stopDocument();
-    window.removeEventListener("languagechange", applyLanguage);
   };
 }

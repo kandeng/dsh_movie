@@ -633,6 +633,8 @@ export const IMPLEMENTED_METHODS: readonly LegCMethod[] = [
   'workspace/history.get',
   'workspace/revert',
   'room/transferHost',
+  'room/locale.put',
+  'room/locale.get',
   'canvas/script',
   'canvas/result',
   'canvas/replan',

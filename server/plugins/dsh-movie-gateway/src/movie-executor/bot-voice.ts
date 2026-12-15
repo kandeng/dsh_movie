@@ -47,6 +47,11 @@ export const BOT_LANGUAGE_NAME: Record<string, string> = {
   ar: 'Arabic',
   fa: 'Persian',
   tr: 'Turkish',
+  es: 'Spanish',
+  pt: 'Brazilian Portuguese',
+  fr: 'French',
+  de: 'German',
+  it: 'Italian',
 }
 
 /**

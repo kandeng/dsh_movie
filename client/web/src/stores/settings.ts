@@ -1,5 +1,5 @@
 import { computed, ref } from "vue";
-import { normalizeLocale, type Locale } from "@dsh-movie/i18n";
+import { detectLocale, normalizeLocale, type Locale } from "@dsh-movie/i18n";
 
 /**
  * Client-side settings store (Phase 2 skeleton).
@@ -54,7 +54,9 @@ export type UiTheme = "light" | "dark" | "system";
 
 export const defaultUiSettings = {
   theme: "light" as UiTheme,
-  language: "system" as Locale | "system",
+  // ACT: 语言不再提供“跟随系统”；默认英语，旧版 "system" 存值在 loadSettings
+  // 中一次性固化为当时检测到的系统语言。
+  language: "en" as Locale,
   primaryColor: "#007aff",
   fontScale: 100,
   radius: 8,
@@ -64,7 +66,7 @@ export const uiSettings = computed(() => {
   const raw = settings.value.ui;
   const ui = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   return {
-    language: normalizeLocale(ui.language) ?? ("system" as const),
+    language: normalizeLocale(ui.language) ?? defaultUiSettings.language,
     theme: ui.theme === "light" || ui.theme === "dark" || ui.theme === "system" ? ui.theme : defaultUiSettings.theme,
     primaryColor:
       typeof ui.primaryColor === "string" && /^#[\da-f]{6}$/i.test(ui.primaryColor) ? ui.primaryColor : defaultUiSettings.primaryColor,
@@ -94,5 +96,13 @@ export async function loadSettings(): Promise<void> {
     }
   } catch {
     settings.value = {};
+  }
+  // One-time migration: the removed "Follow system" mode becomes a pinned
+  // locale (the language the OS reported at load), so existing users keep the
+  // language they see today without retaining a live system binding.
+  const ui = settings.value.ui;
+  if (ui && typeof ui === "object" && !Array.isArray(ui) && (ui as Record<string, unknown>).language === "system") {
+    settings.value = { ...settings.value, ui: { ...(ui as Record<string, unknown>), language: detectLocale(navigator.languages) } };
+    persist();
   }
 }
