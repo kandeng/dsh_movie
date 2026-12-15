@@ -43,7 +43,7 @@ import {
   type WorkspaceMemory,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import { TEMPLATES, type SlotSpec } from '../plugins/dsh-movie-gateway/src/movie-executor/template.ts'
-import { createBotVoice } from '../plugins/dsh-movie-gateway/src/movie-executor/bot-voice.ts'
+import { t } from '../plugins/dsh-movie-gateway/src/movie-executor/bot-i18n.ts'
 
 let failures = 0
 function check(label: string, ok: boolean, detail = ''): void {
@@ -330,22 +330,25 @@ async function orchestration(): Promise<void> {
   }
 }
 
-/* --- Phase-10 step 1: the bot voice renders posted lines into the room locale */
+/* --- Phase-10 step 3: static bot localization (deterministic catalogs) ----- */
 
-async function voiceChecks(): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-controller-voice-'))
+async function localeChecks(): Promise<void> {
+  process.stdout.write('\n— bot i18n: t() identity, fallback and positional substitution —\n')
+  check('an en locale returns the key verbatim', t('en', 'All done — your work is posted above.') === 'All done — your work is posted above.')
+  check('an absent/empty locale returns the key verbatim', t(undefined, 'Steps:') === 'Steps:' && t('', 'Steps:') === 'Steps:')
+  check('an unknown locale id falls back to the English key', t('xx-YY', 'Which would you like?') === 'Which would you like?')
+  check('positional {0} placeholders are substituted', t('en', 'AI status — {0}.', 'text/router: ready') === 'AI status — text/router: ready.')
+  check('multiple positional placeholders are substituted in order', t('en', 'Step {0}/{1} — {2}: {3}', 1, 3, 'run', 'Render') === 'Step 1/3 — run: Render')
+  check('a missing positional arg leaves its placeholder intact', t('en', 'Plan (rev {0}): {1}', 5) === 'Plan (rev 5): {1}')
+  check('named {word} placeholders survive t() for a later fill()', t('en', '+ Short Drama: {story}') === '+ Short Drama: {story}')
+  check('a non-en locale yields a non-empty line (translation or English fallback)', t('zh-TW', 'What should the card say?') !== '')
+
+  const root = mkdtempSync(join(tmpdir(), 'dsh-controller-locale-'))
   try {
     const memory: WorkspaceMemory = createWorkspaceMemory(root)
     const notifier = new FakeNotifier()
     const executor = new FakeExecutor()
     const committer = new FakeCommitter()
-    let renders = 0
-    let failRender = false
-    const voice = createBotVoice(async (languageName: string, canonical: string): Promise<string> => {
-      renders += 1
-      if (failRender) throw new Error('model down')
-      return `«${languageName}» ${canonical}`
-    })
     const classification: { current: TurnClassification } = { current: { kind: 'chatter' } }
     const controller = new ConversationController({
       memory,
@@ -353,48 +356,29 @@ async function voiceChecks(): Promise<void> {
       executor,
       committer,
       classify: async (): Promise<TurnClassification> => classification.current,
-      voice,
       roomHost: async (): Promise<MatrixUserId | null> => HOST,
       logger,
       now: (): number => NOW,
     })
 
-    process.stdout.write('\n— bot voice: the room locale renders every posted line —\n')
+    process.stdout.write('\n— bot i18n: the room locale threads into the posted ASK —\n')
     memory.putState(ROOM, { locale: 'zh-TW' })
     classification.current = { kind: 'intent', intent: 'birthday card', slotValues: { message: 'Hi' } }
     await controller.handleEvent(msg('make a birthday card'))
-    const renderedPost = notifier.posts[0] ?? ''
-    check('a zh-TW room renders the ASK through the voice', renderedPost.startsWith('«Traditional Chinese»') && renderedPost.includes('theme'), JSON.stringify(notifier.posts))
-    check('the renderer received the language name, not the locale id', renders === 1, `renders ${renders}`)
+    const posted = notifier.posts[0] ?? ''
+    check('a zh-TW room posts a localized (or fallback) slot ASK', posted !== '' && posted === t('zh-TW', 'What theme or subject should the card art show?'), JSON.stringify(notifier.posts))
 
-    process.stdout.write('\n— bot voice: rendered lines are cached per (locale, canonical) —\n')
-    notifier.posts.length = 0
-    memory.clearDialogue(ROOM)
-    await controller.handleEvent(msg('make a birthday card again'))
-    check('the identical question is served from cache', renders === 1 && (notifier.posts[0] ?? '').startsWith('«Traditional Chinese»'), `renders ${renders}`)
-
-    process.stdout.write('\n— bot voice: a model failure posts the canonical line —\n')
-    notifier.posts.length = 0
-    memory.clearDialogue(ROOM)
-    failRender = true
-    classification.current = { kind: 'intent', intent: 'birthday card', slotValues: { theme: 'a cat' } }
-    await controller.handleEvent(msg('make a birthday card'))
-    check('a failing renderer falls back to canonical English', (notifier.posts[0] ?? '') === 'What should the card say?', JSON.stringify(notifier.posts))
-    failRender = false
-
-    process.stdout.write('\n— bot voice: English rooms skip the renderer entirely —\n')
+    process.stdout.write('\n— bot i18n: an en room posts the canonical English ASK —\n')
     notifier.posts.length = 0
     memory.clearDialogue(ROOM)
     memory.putState(ROOM, { locale: 'en' })
-    const before = renders
     await controller.handleEvent(msg('make a birthday card'))
-    check('an en room posts canonical text with no render call', renders === before && (notifier.posts[0] ?? '') === 'What should the card say?', JSON.stringify(notifier.posts))
+    check('an en room posts canonical English', (notifier.posts[0] ?? '') === 'What theme or subject should the card art show?', JSON.stringify(notifier.posts))
 
-    process.stdout.write('\n— bot voice: the locale survives a restart —\n')
+    process.stdout.write('\n— bot i18n: the locale survives a restart —\n')
     memory.putState(ROOM, { locale: 'ja' })
     const resumed = createWorkspaceMemory(root)
     check('a fresh memory instance re-reads the room locale', resumed.getState(ROOM).locale === 'ja', JSON.stringify(resumed.getState(ROOM)))
-    check('an unknown locale id renders as canonical', (await voice.render('xx-YY', 'hello')) === 'hello')
 
     controller.dispose()
   } finally {
@@ -406,7 +390,7 @@ async function run(): Promise<void> {
   pureRules()
   helperChecks()
   await orchestration()
-  await voiceChecks()
+  await localeChecks()
   process.stdout.write(failures === 0 ? '\nALL CONTROLLER CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)
   process.exit(failures === 0 ? 0 : 1)
 }

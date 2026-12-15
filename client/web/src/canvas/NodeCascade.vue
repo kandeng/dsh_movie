@@ -104,7 +104,7 @@ const branches = computed<Branch[]>(() => {
       // The protocol ships English display names; route them through the i18n
       // catalog (keyed by the English name) so the cascade leaves localize.
       displayName: translate(node.displayName),
-      description: node.description,
+      description: translate(node.description),
     })),
     templates: [],
   }));
@@ -131,7 +131,7 @@ const branches = computed<Branch[]>(() => {
     templates: WORKFLOW_TEMPLATES.map((template): TemplateEntry => ({
       templateId: template.id,
       displayName: translate(template.displayName),
-      description: template.description,
+      description: translate(template.description),
     })),
   };
   return [...familyBranches, templateBranch];

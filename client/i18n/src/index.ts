@@ -27,21 +27,24 @@ import pt from "./locales/pt.json";
 import fr from "./locales/fr.json";
 import de from "./locales/de.json";
 import it from "./locales/it.json";
+import he from "./locales/he.json";
 
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ja" | "ru" | "vi" | "th" | "ko" | "hi"
   | "id" | "ms" | "fil" | "bn" | "ur" | "ta" | "te" | "mr" | "pa" | "ar" | "fa" | "tr"
-  | "es" | "pt" | "fr" | "de" | "it";
+  | "es" | "pt" | "fr" | "de" | "it" | "he";
 export interface MessageDescriptor { id: string; values?: Record<string, unknown> }
 export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "en", name: "English" }, { code: "zh-CN", name: "简体中文" }, { code: "zh-TW", name: "繁體中文" },
-  // Tier 1 slots 4-18 sorted by capital solar time, east to west: primary key
-  // the standard UTC offset, tie-break the capital longitude (Jakarta kept in
-  // the +8 block ahead of Kuala Lumpur per review).
-  // +9 Tokyo/Seoul, +8 Jakarta/Kuala Lumpur, +7 Hanoi/Bangkok, +5:30 New
-  // Delhi, +3 Riyadh/Moscow/Ankara, +1 Berlin/Rome/Paris/Madrid, -3 Brasília.
-  { code: "ja", name: "日本語" }, { code: "ko", name: "한국어" }, { code: "id", name: "Bahasa Indonesia" }, { code: "ms", name: "Bahasa Melayu" },
-  { code: "vi", name: "Tiếng Việt" }, { code: "th", name: "ไทย" }, { code: "hi", name: "हिन्दी" },
-  { code: "ar", name: "العربية" }, { code: "ru", name: "Русский" }, { code: "tr", name: "Türkçe" },
+  // Tier 1 slots 4-19 sorted by capital solar time, east to west. Solar time
+  // is the capital longitude, so longitude is the single primary key and
+  // political time zones never override geography (Jerusalem 35.2°E precedes
+  // Ankara 32.9°E even though Turkey sits in the UTC+3 band).
+  // Tokyo 139.7, Seoul 127.0, Jakarta 106.8, Hanoi 105.9, Kuala Lumpur 101.7,
+  // Bangkok 100.5, New Delhi 77.2, Riyadh 46.7, Moscow 37.6, Jerusalem 35.2,
+  // Ankara 32.9, Berlin 13.4, Rome 12.5, Paris 2.4, Madrid -3.7, Brasília -47.9.
+  { code: "ja", name: "日本語" }, { code: "ko", name: "한국어" }, { code: "id", name: "Bahasa Indonesia" }, { code: "vi", name: "Tiếng Việt" },
+  { code: "ms", name: "Bahasa Melayu" }, { code: "th", name: "ไทย" }, { code: "hi", name: "हिन्दी" },
+  { code: "ar", name: "العربية" }, { code: "ru", name: "Русский" }, { code: "he", name: "עברית" }, { code: "tr", name: "Türkçe" },
   { code: "de", name: "Deutsch" }, { code: "it", name: "Italiano" }, { code: "fr", name: "Français" }, { code: "es", name: "Español" },
   { code: "pt", name: "Português" },
   // Tier 2, then Tier 3 (frozen). Supported but hidden from the picker.
@@ -49,14 +52,14 @@ export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "bn", name: "বাংলা" }, { code: "ta", name: "தமிழ்" }, { code: "te", name: "తెలుగు" }, { code: "mr", name: "मराठी" }, { code: "pa", name: "ਪੰਜਾਬੀ" },
 ];
 /**
- * The Tier-1 languages shown in the top-bar picker (18, in display order).
+ * The Tier-1 languages shown in the top-bar picker (19, in display order).
  * Tier 2/3 locales stay fully supported (catalogs, detection, saved settings)
  * but are not offered to new selections; see the i18n readme tier policy.
  */
 export const tier1Locales: readonly Locale[] = [
-  "en", "zh-CN", "zh-TW", "ja", "ko", "id", "ms", "vi", "th", "hi", "ar", "ru", "tr", "de", "it", "fr", "es", "pt",
+  "en", "zh-CN", "zh-TW", "ja", "ko", "id", "vi", "ms", "th", "hi", "ar", "ru", "he", "tr", "de", "it", "fr", "es", "pt",
 ];
-const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr, es, pt, fr, de, it };
+const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr, es, pt, fr, de, it, he };
 /** The en catalog widened to an index signature: the JSON import infers a closed
  *  object-literal type, which cannot be probed with a runtime string key. */
 const enCatalog: Record<string, string> = en;
@@ -94,7 +97,7 @@ export function detectLocale(languages: readonly string[]): Locale {
   return "en";
 }
 
-export function isRtlLocale(locale: Locale): boolean { return ["ar", "fa", "ur"].includes(locale); }
+export function isRtlLocale(locale: Locale): boolean { return ["ar", "fa", "ur", "he"].includes(locale); }
 
 export function getLocale(): Locale { return activeLocale; }
 export function setLocale(locale: Locale) {

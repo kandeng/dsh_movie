@@ -29,6 +29,7 @@ import type { ExecMessage, MatrixUserId, PromptGraph } from '@dsh-movie/protocol
 import type { WorkspaceStore } from '../workspace-store.ts'
 import type { CanvasScriptAgent } from '../canvas-agent.ts'
 import { workflowToPrompt } from './workflow-to-prompt.ts'
+import { t } from './bot-i18n.ts'
 import type { RoomNotifier } from './room-notifier.ts'
 import type {
   ActPolicy,
@@ -131,6 +132,11 @@ export class PlanExecutor {
     return record.gateState
   }
 
+  /** The room's bot locale (Phase-10 step 3); absent = English. */
+  private roomLocale(roomId: string): string {
+    return this.deps.memory.getState(roomId).locale ?? 'en'
+  }
+
   /**
    * Lazily expire a room's pending gate (called on room activity; the stores
    * have no room enumeration, so expiry is swept per room as messages arrive).
@@ -148,7 +154,7 @@ export class PlanExecutor {
     record.updatedAt = Date.now()
     this.deps.memory.writePlan(roomId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" expired at its gate (rev ${record.rev}).`)
-    void this.deps.notifier.postText(roomId, `The pending plan "${record.goal}" expired before a decision was made. Ask me again to restart it.`)
+    void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'The pending plan "{0}" expired before a decision was made. Ask me again to restart it.', record.goal))
     this.deps.memory.clearPlan(roomId)
   }
 
@@ -167,7 +173,7 @@ export class PlanExecutor {
     record.updatedAt = Date.now()
     this.deps.memory.writePlan(roomId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" cancelled: ${reason}.`)
-    void this.deps.notifier.postText(roomId, `Cancelling the pending plan "${record.goal}" (${reason}).`)
+    void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Cancelling the pending plan "{0}" ({1}).', record.goal, reason))
     this.deps.memory.clearPlan(roomId)
   }
 
@@ -231,7 +237,7 @@ export class PlanExecutor {
       if (record === null || (record.state !== 'active' && record.state !== 'suspended') || record.gateState === null) return
       const host = await this.deps.roomHost(roomId)
       if (host === null || host !== senderId) {
-        await this.deps.notifier.postText(roomId, `Only the room host${host === null ? '' : ` (${host})`} can grant plan permission; the request stays open.`)
+        await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Only the room host{0} can grant plan permission; the request stays open.', host === null ? '' : ` (${host})`))
         return
       }
       // An `ask` step's answer is captured by answerQuestion, not here.
@@ -244,7 +250,7 @@ export class PlanExecutor {
         record.updatedAt = Date.now()
         this.deps.memory.writePlan(roomId, record)
         this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" vetoed by the host.`)
-        await this.deps.notifier.postText(roomId, `Understood — cancelling the plan "${record.goal}".`)
+        await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Understood — cancelling the plan "{0}".', record.goal))
         this.deps.memory.clearPlan(roomId)
         return
       }
@@ -258,8 +264,8 @@ export class PlanExecutor {
         record.updatedAt = Date.now()
         this.deps.memory.writePlan(roomId, record)
         await this.deps.notifier.postText(roomId, record.mode === 'auto'
-          ? `Approved — running all ${record.steps.length} step(s) automatically.`
-          : 'Approved — I will ask before each step.')
+          ? t(this.roomLocale(roomId), 'Approved — running all {0} step(s) automatically.', record.steps.length)
+          : t(this.roomLocale(roomId), 'Approved — I will ask before each step.'))
         await this.advance(roomId)
         return
       }
@@ -273,7 +279,7 @@ export class PlanExecutor {
         // Switch the whole remaining plan to automatic and let advance() run it.
         record.mode = 'auto'
         this.deps.memory.writePlan(roomId, record)
-        await this.deps.notifier.postText(roomId, 'Switching the remaining steps to automatic.')
+        await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Switching the remaining steps to automatic.'))
         await this.advance(roomId)
         return
       }
@@ -383,12 +389,13 @@ export class PlanExecutor {
     record.state = 'suspended'
     record.updatedAt = Date.now()
     this.deps.memory.writePlan(roomId, record)
+    const locale = this.roomLocale(roomId)
     const body = [
-      `Plan (rev ${record.rev}): ${record.goal}`,
-      'Steps:',
-      ...record.steps.map((step, index): string => ` ${index + 1}. ${step.kind}: ${step.param}`),
+      t(locale, 'Plan (rev {0}): {1}', record.rev, record.goal),
+      t(locale, 'Steps:'),
+      ...record.steps.map((step, index): string => t(locale, ' {0}. {1}: {2}', index + 1, step.kind, t(locale, step.param))),
       '',
-      'How should I run this? Reply "auto" to run every step automatically, or "step" to approve each step before it runs. (This request expires in 6 hours.)',
+      t(locale, 'How should I run this? Reply "auto" to run every step automatically, or "step" to approve each step before it runs. (This request expires in 6 hours.)'),
     ].join('\n')
     await this.deps.notifier.postMention(roomId, body, host === null ? [] : [host])
   }
@@ -406,9 +413,10 @@ export class PlanExecutor {
       await this.finalize(roomId, record)
       return
     }
+    const locale = this.roomLocale(roomId)
     const body = [
-      `Step ${record.stepIndex + 1}/${record.steps.length} — ${step.kind}: ${step.param}`,
-      'Approve this step? Reply "yes" to run it, "rest automatic" to switch the remaining steps to automatic, or "no" to cancel the plan. (This request expires in 6 hours.)',
+      t(locale, 'Step {0}/{1} — {2}: {3}', record.stepIndex + 1, record.steps.length, step.kind, t(locale, step.param)),
+      t(locale, 'Approve this step? Reply "yes" to run it, "rest automatic" to switch the remaining steps to automatic, or "no" to cancel the plan. (This request expires in 6 hours.)'),
     ].join('\n')
     await this.deps.notifier.postMention(roomId, body, host === null ? [] : [host])
   }
@@ -481,7 +489,7 @@ export class PlanExecutor {
         await this.openAskGate(roomId, record, step.param)
         return false
       case 'report':
-        await this.deps.notifier.postText(roomId, step.param)
+        await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), step.param))
         ok = true
         note = 'reported'
         break
@@ -505,7 +513,7 @@ export class PlanExecutor {
     this.deps.memory.writePlan(roomId, fresh)
     if (!ok) {
       this.deps.memory.appendConclusion(roomId, `Plan step ${index + 1} (${step.kind}) failed: ${note}`)
-      await this.deps.notifier.postText(roomId, `Step ${index + 1} (${step.kind}) failed: ${note}. Stopping the plan "${fresh.goal}".`)
+      await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Step {0} ({1}) failed: {2}. Stopping the plan "{3}".', index + 1, step.kind, note, fresh.goal))
       this.deps.memory.clearPlan(roomId)
     }
     return ok
@@ -540,7 +548,7 @@ export class PlanExecutor {
     const prompt = workflowToPrompt(head.graph)
     const admitted = await this.deps.admitRun(prompt, roomId)
     if (!admitted.ok) return { ok: false, note: `run rejected: ${admitted.message}` }
-    await this.deps.notifier.postText(roomId, `Running the committed workflow (${param}).`)
+    await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Running the committed workflow ({0}).', param))
     const outcome = await this.awaitTerminal(admitted.promptId)
     if (outcome === 'success') return { ok: true, note: 'run complete' }
     return { ok: false, note: `run ${outcome}` }
@@ -572,7 +580,7 @@ export class PlanExecutor {
     record.updatedAt = Date.now()
     this.deps.memory.writePlan(roomId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" completed (${record.steps.length} step(s)).`)
-    await this.deps.notifier.postText(roomId, `Plan complete — "${record.goal}".`)
+    await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Plan complete — "{0}".', record.goal))
     this.deps.memory.clearPlan(roomId)
   }
 

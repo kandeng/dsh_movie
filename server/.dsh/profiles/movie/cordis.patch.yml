@@ -18,7 +18,7 @@
         principalListenerPort: 8787
     - id: matrix-chat
       name: '../../../plugins/dsh-matrix-chat/src/index.ts'
-      inject: [matrixIdentity, agents, agentDefaultModel, sessions]
+      inject: [ matrixIdentity, agents, agentDefaultModel, sessions ]
       config:
         botUserId: '@dsh_bot:localhost'
         autoJoinRooms: []
@@ -38,6 +38,10 @@
         sandbox: auto
     - id: movie-gateway
       name: '../../../plugins/dsh-movie-gateway/src/index.ts'
-      inject: [matrixIdentity, agents, agentDefaultModel, sessions, subagents, jobs]
+      inject: [ matrixIdentity, agents, agentDefaultModel, sessions, subagents, jobs ]
       config:
         port: 8788
+- id: ui-settings-general
+  name: "@deepseek-ai/dsh-client-ui-settings-general"
+  config:
+    welcomeNoticeVersion: 2026-09-28.1

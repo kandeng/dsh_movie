@@ -1042,4 +1042,12 @@ SOFTWARE.
     <path fill="#ce2b37" d="M426.7 0H640v480H426.7z"/>
   </g>
   </symbol>
+  <symbol id="il" viewBox="0 0 640 480">
+<path fill="#fff" d="M0 0h640v480H0z"/>
+  <path fill="#0038b8" d="M0 68.6h640v75.4H0zm0 267.4h640v75.4H0z"/>
+  <g fill="none" stroke="#0038b8" stroke-width="18" stroke-linejoin="miter">
+    <path d="M320 152 396.2 284H243.8z"/>
+    <path d="M320 328 243.8 196h152.4z"/>
+  </g>
+  </symbol>
 </svg>

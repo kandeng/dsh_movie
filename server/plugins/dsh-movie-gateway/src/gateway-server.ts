@@ -84,7 +84,7 @@ import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notif
 import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
 import { parsePolicyCommand, type PolicyCommand } from './movie-executor/chat-policy.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
-import { createBotVoice } from './movie-executor/bot-voice.ts'
+import { t } from './movie-executor/bot-i18n.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
 import type { WorkspaceMemory } from './movie-executor/workspace-memory.ts'
 import type { DirectorRouteResult } from './movie-executor/llm-text.ts'
@@ -354,12 +354,6 @@ export interface DirectorRouter {
    * vocabulary + extracted slot values. `LlmTextAgent.classifyTurn` satisfies it.
    */
   classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification>
-  /**
-   * Phase-10 step 1 bot voice: rewrite ONE canonical operator line into the
-   * named language. `LlmTextAgent.renderVoice` satisfies it; rejects on model
-   * failure so `bot-voice` can fall back to the canonical line.
-   */
-  renderVoice(languageName: string, canonical: string): Promise<string>
 }
 
 /**
@@ -674,7 +668,6 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           },
         },
         classify: (utterance: string, context: ClassifyContext): Promise<TurnClassification> => router.classifyTurn(utterance, context),
-        voice: createBotVoice((languageName: string, canonical: string): Promise<string> => router.renderVoice(languageName, canonical)),
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         logger,
       })
@@ -858,8 +851,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   /** Run one `/drama` command for a room: materialize → commit → run → narrate. */
   async function runDramaForRoom(message: RoomMessageLike, command: DramaCommand): Promise<void> {
     const roomId = message.roomId
+    const locale = memory?.getState(roomId).locale ?? 'en'
     if (command.story === '') {
-      await notifier.postText(roomId, 'Usage: /drama <story and style> — e.g. "/drama a knight rescues a dragon, style: watercolor".')
+      await notifier.postText(roomId, t(locale, 'Usage: /drama <story and style> — e.g. "/drama a knight rescues a dragon, style: watercolor".'))
       return
     }
     const { prompt, workflow } = materializeMoviePipeline({ story: command.story })
@@ -873,11 +867,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     } else {
       logger.warn('[movie-gateway] chat-drama commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
     }
-    await notifier.postText(roomId, `Drafting your short drama — "${command.story}". Script → shot plan → storyboard → clips…`)
+    await notifier.postText(roomId, t(locale, 'Drafting your short drama — "{0}". Script → shot plan → storyboard → clips…', command.story))
     const result = await admitPromptRun(prompt, roomId, '')
     if (!result.ok) {
       const reason = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
-      await notifier.postText(roomId, `Could not start the drama run: ${reason}`)
+      await notifier.postText(roomId, t(locale, 'Could not start the drama run: {0}', reason))
       return
     }
     // Arm the terminal-frame tap so a done/failed summary posts once the run ends.
@@ -913,18 +907,19 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       if (promptId === undefined) continue
       const roomId = dramaRuns.get(promptId)
       if (roomId === undefined) continue
+      const locale = memory?.getState(roomId).locale ?? 'en'
       if (message.type === 'execution_success') {
         dramaRuns.delete(promptId)
         const cost = message.data.cost
         void notifier.postText(roomId, cost !== undefined
-          ? `Drama complete — ${cost.executed} step(s), ${cost.modelCalls} model call(s). Your script, storyboard frames and clips are posted above.`
-          : 'Drama complete — your script, storyboard frames and clips are posted above.')
+          ? t(locale, 'Drama complete — {0} step(s), {1} model call(s). Your script, storyboard frames and clips are posted above.', cost.executed, cost.modelCalls)
+          : t(locale, 'Drama complete — your script, storyboard frames and clips are posted above.'))
       } else if (message.type === 'execution_error') {
         dramaRuns.delete(promptId)
-        void notifier.postText(roomId, `Drama run failed at ${message.data.node_type} (${message.data.node_id}): ${message.data.exception_message}`)
+        void notifier.postText(roomId, t(locale, 'Drama run failed at {0} ({1}): {2}', message.data.node_type, message.data.node_id, message.data.exception_message))
       } else if (message.type === 'execution_interrupted') {
         dramaRuns.delete(promptId)
-        void notifier.postText(roomId, 'Drama run was interrupted before completing.')
+        void notifier.postText(roomId, t(locale, 'Drama run was interrupted before completing.'))
       }
     }
   }
@@ -1114,23 +1109,24 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   async function runPolicyCommand(message: RoomMessageLike, command: PolicyCommand): Promise<void> {
     if (memory === undefined) return
     const roomId = message.roomId
+    const locale = memory.getState(roomId).locale ?? 'en'
     if (command.verb === null) {
-      await notifier.postText(roomId, 'Usage: /policy auto|step|ask|status — "auto" runs every plan step automatically, "step" asks the host before each step, "ask" posts the plan and lets the host choose. Policy changes are host-only.')
+      await notifier.postText(roomId, t(locale, 'Usage: /policy auto|step|ask|status — "auto" runs every plan step automatically, "step" asks the host before each step, "ask" posts the plan and lets the host choose. Policy changes are host-only.'))
       return
     }
     if (command.verb === 'status') {
       const current = memory.getState(roomId).actPolicy ?? 'ask'
-      await notifier.postText(roomId, `Current act policy: ${current}.`)
+      await notifier.postText(roomId, t(locale, 'Current act policy: {0}.', current))
       return
     }
     const host = await identity.roomHost(roomId)
     if (host === null || host !== message.senderId) {
-      await notifier.postText(roomId, `Only the room host${host === null ? '' : ` (${host})`} can change the act policy.`)
+      await notifier.postText(roomId, t(locale, 'Only the room host{0} can change the act policy.', host === null ? '' : ` (${host})`))
       return
     }
     memory.putState(roomId, { actPolicy: command.verb })
     memory.appendConclusion(roomId, `Host set the act policy to "${command.verb}".`)
-    await notifier.postText(roomId, `Act policy set to "${command.verb}".`)
+    await notifier.postText(roomId, t(locale, 'Act policy set to "{0}".', command.verb))
   }
 
   /**
@@ -1185,7 +1181,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     // mode === 'plan'
     if (planExecutor === undefined) {
-      await notifier.postText(roomId, 'I planned a multi-step change, but the plan runner is unavailable right now.')
+      await notifier.postText(roomId, t(memory.getState(roomId).locale ?? 'en', 'I planned a multi-step change, but the plan runner is unavailable right now.'))
       return
     }
     const policy = memory.getState(roomId).actPolicy ?? 'ask'

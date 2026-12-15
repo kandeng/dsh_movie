@@ -25,8 +25,9 @@ import pt from "./elementPlus/pt.json";
 import fr from "./elementPlus/fr.json";
 import de from "./elementPlus/de.json";
 import it from "./elementPlus/it.json";
+import he from "./elementPlus/he.json";
 
 export const elementLocales = {
   "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr,
-  es, pt, fr, de, it,
+  es, pt, fr, de, it, he,
 } satisfies Record<Locale, typeof en>;

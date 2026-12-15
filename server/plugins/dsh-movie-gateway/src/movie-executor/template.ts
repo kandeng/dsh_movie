@@ -26,6 +26,7 @@
 
 import { materializeMoviePipeline, type WorkflowGraph } from '@dsh-movie/protocol'
 import { WorkflowGraphBuilder } from './graph-builder.ts'
+import { t } from './bot-i18n.ts'
 import type { PlanStepKind } from './workspace-memory.ts'
 
 /** The value kind of a slot (drives the ASK widget + parsing). */
@@ -305,12 +306,17 @@ export function selectTemplate(intent: string, catalog: readonly Template[] = TE
 
 /**
  * The ASK question for a slot: its explicit `question`, else a generated prompt.
+ * Localized into `locale` (Phase-10 step 3): the explicit question is a catalog
+ * key; the generated prompt localizes both its frame and the slot `label`.
  * @param slot - the slot to ask about.
+ * @param locale - the room's bot locale; defaults to English (identity).
  * @returns the one-question text (D5: exactly one question per turn).
  */
-export function slotQuestion(slot: SlotSpec): string {
-  if (slot.question !== undefined && slot.question !== '') return slot.question
-  return slot.kind === 'image' ? `Please send me the ${slot.label}.` : `What ${slot.label} would you like?`
+export function slotQuestion(slot: SlotSpec, locale = 'en'): string {
+  if (slot.question !== undefined && slot.question !== '') return t(locale, slot.question)
+  const label = t(locale, slot.label)
+  const frame = slot.kind === 'image' ? 'Please send me the {label}.' : 'What {label} would you like?'
+  return t(locale, frame).replace('{label}', label)
 }
 
 /**
@@ -364,9 +370,9 @@ export function buildEnrichmentPrompt(token: string, label: string): string {
  * @param values - the resolved slot valuation (from {@link resolveSlots}).
  * @returns the {@link Instantiated} graph + blueprint + narration.
  */
-export function instantiate(template: Template, values: Readonly<Record<string, unknown>>): Instantiated {
+export function instantiate(template: Template, values: Readonly<Record<string, unknown>>, locale = 'en'): Instantiated {
   const graph = template.build(values)
-  const goal = fill(`Produce a ${template.displayName}`, values)
+  const goal = fill(t(locale, `Produce a ${template.displayName}`), values)
   const steps: TemplateStep[] = template.steps.map((step): TemplateStep => ({ kind: step.kind, param: fill(step.param, values) }))
-  return { graph, blueprint: { goal, steps }, narration: fill(template.narration, values) }
+  return { graph, blueprint: { goal, steps }, narration: fill(t(locale, template.narration), values) }
 }

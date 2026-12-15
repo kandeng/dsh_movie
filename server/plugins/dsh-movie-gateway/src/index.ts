@@ -31,6 +31,7 @@ import { MovieDirector } from './movie-team/director.ts'
 import { cannedMediaProvider, createRoutingMediaProvider } from './movie-executor/media-provider.ts'
 import { LlmTextAgent } from './movie-executor/llm-text.ts'
 import { createWorkspaceMemory } from './movie-executor/workspace-memory.ts'
+import { t } from './movie-executor/bot-i18n.ts'
 import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-provider.ts'
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
 import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
@@ -561,37 +562,45 @@ export function apply(ctx: Context, config: Config): void {
      */
     type RouterState = 'warming' | 'ready' | 'down'
     const statusRooms = new Set<string>()
-    const lastStatus = new Map<string, RouterState>()
+    const lastStatus = new Map<string, string>()
     let routerState: RouterState = 'warming'
-    /** One terse line reporting the router state + every generation backend. */
-    function aiStatusLine(state: RouterState): string {
-      const router = state === 'ready' ? 'text/router: ready'
+    /**
+     * One terse line reporting the router state + every generation backend,
+     * localized into the room's bot locale (Phase-10 step 3 static catalogs).
+     */
+    function aiStatusLine(state: RouterState, locale: string): string {
+      const router = t(locale, state === 'ready' ? 'text/router: ready'
         : state === 'warming' ? 'text/router: warming up'
-          : 'text/router: unreachable'
+          : 'text/router: unreachable')
       const parts: string[] = [router]
-      parts.push(bailianImageProvider !== undefined ? 'image: available' : 'image: off')
-      parts.push(videoProvider !== undefined ? 'video: available' : 'video: off')
-      parts.push(ttsProvider !== undefined ? 'speech: available' : 'speech: off')
+      parts.push(t(locale, bailianImageProvider !== undefined ? 'image: available' : 'image: off'))
+      parts.push(t(locale, videoProvider !== undefined ? 'video: available' : 'video: off'))
+      parts.push(t(locale, ttsProvider !== undefined ? 'speech: available' : 'speech: off'))
       if (comfyProvider === undefined) {
-        parts.push('ComfyUI: off')
+        parts.push(t(locale, 'ComfyUI: off'))
       } else {
         const readiness = comfyProvider.readiness()
-        parts.push(readiness.image || readiness.video || readiness.audio ? 'ComfyUI: online' : 'ComfyUI: starting')
+        parts.push(t(locale, readiness.image || readiness.video || readiness.audio ? 'ComfyUI: online' : 'ComfyUI: starting'))
       }
-      return `AI status — ${parts.join(' · ')}.`
+      return t(locale, 'AI status — {0}.', parts.join(' · '))
     }
-    /** Post the status line to a room, deduped so one state = one line per room. */
+    /**
+     * Post the status line to a room, deduped so one (state, locale) = one line
+     * per room; a language-picker switch re-posts the line in the new language.
+     */
     function postAiStatus(roomId: string, state: RouterState): void {
-      if (lastStatus.get(roomId) === state) return
-      lastStatus.set(roomId, state)
+      const locale = memory.getState(roomId).locale ?? 'en'
+      const stamp = `${state}\u0000${locale}`
+      if (lastStatus.get(roomId) === stamp) return
+      lastStatus.set(roomId, stamp)
       const chat = ctx.get('matrixChat')
       if (chat === undefined) return
-      const tail = state === 'ready'
+      const tail = t(locale, state === 'ready'
         ? ' Tell me a story idea to begin.'
         : state === 'warming'
           ? ' I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.'
-          : ' I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.'
-      void chat.postText(roomId, `${aiStatusLine(state)}${tail}`)
+          : ' I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.')
+      void chat.postText(roomId, `${aiStatusLine(state, locale)}${tail}`)
     }
     /**
      * React to an inbound room message. A room always hears its AI status the
@@ -616,7 +625,7 @@ export function apply(ctx: Context, config: Config): void {
       statusRooms.add(roomId)
       if (reachable) {
         routerState = 'ready'
-        lastStatus.set(roomId, 'ready')
+        lastStatus.set(roomId, `ready\u0000${memory.getState(roomId).locale ?? 'en'}`)
         return
       }
       routerState = 'down'

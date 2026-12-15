@@ -68,9 +68,9 @@ const popoverPanel = ref<{ focusSelected: () => void }>();
 const flagIds: Record<Locale, string> = {
   "zh-CN": "cn", "zh-TW": "cn", en: "us", ja: "jp", ru: "ru", vi: "vn", th: "th", ko: "kr", hi: "in",
   id: "id", ms: "my", fil: "ph", bn: "bd", ur: "pk", ta: "in", te: "in", mr: "in", pa: "in", ar: "sa", fa: "ir", tr: "tr",
-  es: "es", pt: "br", fr: "fr", de: "de", it: "it",
+  es: "es", pt: "br", fr: "fr", de: "de", it: "it", he: "il",
 };
-// ACT: 顶栏只展示 Tier 1 的 18 种语言；Tier 2/3 仍受支持（已保存设置继续生效），
+// ACT: 顶栏只展示 Tier 1 的 19 种语言；Tier 2/3 仍受支持（已保存设置继续生效），
 // 但不再提供新选择，避免冻结字典继续扩散。
 const pickerLocales = computed(() => supportedLocales.filter(language => (tier1Locales as readonly string[]).includes(language.code)));
 const selectedName = computed(() => supportedLocales.find(language => language.code === locale.value)?.name);

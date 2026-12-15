@@ -27,7 +27,7 @@
 
 import type { ExecMessage, MatrixUserId, WorkflowGraph } from '@dsh-movie/protocol'
 import type { PlanBlueprint } from './plan-executor.ts'
-import type { BotVoice } from './bot-voice.ts'
+import { t } from './bot-i18n.ts'
 import type { ActPolicy, DialogueState, PlanGateState, WorkspaceMemory } from './workspace-memory.ts'
 import {
   TEMPLATES,
@@ -160,6 +160,12 @@ export interface EvaluateInput {
   classification?: TurnClassification
   /** The current wall-clock (epoch millis), injected for deterministic timers. */
   now: number
+  /**
+   * The room's bot locale (Phase-10 step 3): every STATIC line this table emits
+   * (menu, slot ASK, checkpoint review, narration, timer nudges) is localized
+   * through the deterministic catalogs. Absent = English (identity).
+   */
+  locale?: string
 }
 
 /* -------------------------------------------------------------------------- */
@@ -167,8 +173,8 @@ export interface EvaluateInput {
 /* -------------------------------------------------------------------------- */
 
 /** The ASK text for a slot: its question plus numbered options for a choice. */
-export function askText(slot: SlotSpec): string {
-  const base = slotQuestion(slot)
+export function askText(slot: SlotSpec, locale = 'en'): string {
+  const base = slotQuestion(slot, locale)
   if (slot.kind === 'choice' && slot.options !== undefined) {
     const options = slot.options.filter((option): boolean => option !== '')
     if (options.length > 0) return `${base}\n${options.map((option, index): string => `${index + 1}. ${option}`).join('\n')}`
@@ -177,9 +183,9 @@ export function askText(slot: SlotSpec): string {
 }
 
 /** The no-fit menu question: a numbered list of what the agent can make (D4). */
-export function menuQuestion(catalog: readonly Template[] = TEMPLATES): string {
-  const lines = catalog.map((template, index): string => `${index + 1}. ${template.displayName} — ${template.description}`)
-  return ['Here is what I can make for you:', ...lines, 'Which would you like?'].join('\n')
+export function menuQuestion(catalog: readonly Template[] = TEMPLATES, locale = 'en'): string {
+  const lines = catalog.map((template, index): string => `${index + 1}. ${t(locale, template.displayName)} — ${t(locale, template.description)}`)
+  return [t(locale, 'Here is what I can make for you:'), ...lines, t(locale, 'Which would you like?')].join('\n')
 }
 
 /** Merge newly-extracted slot values over the accumulated valuation. */
@@ -192,13 +198,13 @@ function mergeSlots(dialogue: DialogueState, incoming: Readonly<Record<string, u
  * accumulated valuation. A missing required slot ASKs exactly ONE question
  * (D5); otherwise every required slot is filled, so ACT.
  */
-function captureFrom(template: Template, dialogue: DialogueState, incoming: Readonly<Record<string, unknown>> | undefined, now: number): ControllerTransition {
+function captureFrom(template: Template, dialogue: DialogueState, incoming: Readonly<Record<string, unknown>> | undefined, now: number, locale = 'en'): ControllerTransition {
   const valuation = mergeSlots(dialogue, incoming)
   const resolved = resolveSlots(template, { user: valuation })
   const base: DialogueState = { ...dialogue, phase: 'capturing', templateId: template.id, slotValuation: resolved.values, updatedAt: now }
   const firstMissing = resolved.missingRequired[0]
   if (firstMissing !== undefined) {
-    const question = askText(firstMissing)
+    const question = askText(firstMissing, locale)
     return {
       decision: { action: 'ask', reason: 'slot', question, slot: firstMissing.name, checkpoint: '' },
       dialogue: { ...base, missingSlots: resolved.missingRequired.map((slot): string => slot.name), openQuestion: question, openQuestionSlot: firstMissing.name, lastNudgeAt: now },
@@ -226,6 +232,7 @@ function captureFrom(template: Template, dialogue: DialogueState, incoming: Read
  */
 export function evaluateController(input: EvaluateInput): ControllerTransition {
   const { event, dialogue, gate, now } = input
+  const locale = input.locale ?? 'en'
 
   /* --- Source: MESSAGE --- */
   if (event.kind === 'message') {
@@ -246,12 +253,12 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
     if (dialogue.phase === 'review' && dialogue.pendingCheckpoint !== '') {
       if (classification.kind === 'approve') {
         return {
-          decision: { action: 'say', reason: 'finish', text: 'Great — I am wrapping that up for you.' },
+          decision: { action: 'say', reason: 'finish', text: t(locale, 'Great — I am wrapping that up for you.') },
           dialogue: { ...dialogue, phase: 'done', pendingCheckpoint: '', openQuestion: '', openQuestionSlot: '', lastNudgeAt: now, updatedAt: now },
         }
       }
       if (classification.kind === 'reject') {
-        const question = 'No problem — what would you like me to change?'
+        const question = t(locale, 'No problem — what would you like me to change?')
         return {
           decision: { action: 'ask', reason: 'recovery', question, slot: '', checkpoint: '' },
           dialogue: { ...dialogue, phase: 'capturing', pendingCheckpoint: '', openQuestion: question, openQuestionSlot: '', lastNudgeAt: now, updatedAt: now },
@@ -270,20 +277,20 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
       const intent = classification.intent !== undefined && classification.intent !== '' ? classification.intent : event.body
       const template = selectTemplate(intent)
       if (template === null) {
-        const question = menuQuestion()
+        const question = menuQuestion(TEMPLATES, locale)
         return {
           decision: { action: 'ask', reason: 'menu', question, slot: '', checkpoint: '' },
           dialogue: { ...dialogue, phase: 'selecting', openQuestion: question, openQuestionSlot: '', lastNudgeAt: now, updatedAt: now },
         }
       }
-      return captureFrom(template, dialogue, classification.slotValues, now)
+      return captureFrom(template, dialogue, classification.slotValues, now, locale)
     }
 
     // Rule 4/5: a free-text answer fills the open slot of the selected template.
     if (classification.kind === 'answer') {
       const template = templateById(dialogue.templateId)
       if (template === undefined) return { decision: { action: 'silent' }, dialogue }
-      return captureFrom(template, dialogue, classification.slotValues, now)
+      return captureFrom(template, dialogue, classification.slotValues, now, locale)
     }
 
     // approve/reject with no pending gate or review: nothing to resolve.
@@ -296,7 +303,7 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
 
     // Rule 7: a node error -> a bounded recovery ASK (never a silent stall).
     if (graph.type === 'node-error') {
-      const question = `Something went wrong while making "${graph.classType ?? graph.nodeId}" (${graph.message}). Would you like me to try again?`
+      const question = t(locale, 'Something went wrong while making "{0}" ({1}). Would you like me to try again?', graph.classType ?? graph.nodeId, graph.message)
       return {
         decision: { action: 'ask', reason: 'recovery', question, slot: '', checkpoint: '' },
         dialogue: { ...dialogue, phase: 'review', pendingCheckpoint: '', openQuestion: question, openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
@@ -304,7 +311,7 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
     }
     if (graph.type === 'run-error') {
       return {
-        decision: { action: 'say', reason: 'report', text: `The run stopped: ${graph.message}. Ask me to try again when you are ready.` },
+        decision: { action: 'say', reason: 'report', text: t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', graph.message) },
         dialogue: { ...dialogue, phase: 'capturing', pendingCheckpoint: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
       }
     }
@@ -315,8 +322,8 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
       const checkpoint = template?.checkpoints.find((candidate): boolean => candidate.label === graph.title || candidate.label === graph.classType)
       if (checkpoint !== undefined) {
         return {
-          decision: { action: 'ask', reason: 'checkpoint', question: checkpoint.question, slot: '', checkpoint: checkpoint.id },
-          dialogue: { ...dialogue, phase: 'review', pendingCheckpoint: checkpoint.id, openQuestion: checkpoint.question, openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
+          decision: { action: 'ask', reason: 'checkpoint', question: t(locale, checkpoint.question), slot: '', checkpoint: checkpoint.id },
+          dialogue: { ...dialogue, phase: 'review', pendingCheckpoint: checkpoint.id, openQuestion: t(locale, checkpoint.question), openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
         }
       }
       // Rule 8: ordinary progress -> just record the heartbeat clock.
@@ -335,12 +342,12 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
     const finalCheckpoint = template === undefined ? undefined : template.checkpoints[template.checkpoints.length - 1]
     if (finalCheckpoint !== undefined) {
       return {
-        decision: { action: 'ask', reason: 'checkpoint', question: finalCheckpoint.question, slot: '', checkpoint: finalCheckpoint.id },
-        dialogue: { ...dialogue, phase: 'review', pendingCheckpoint: finalCheckpoint.id, openQuestion: finalCheckpoint.question, openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
+        decision: { action: 'ask', reason: 'checkpoint', question: t(locale, finalCheckpoint.question), slot: '', checkpoint: finalCheckpoint.id },
+        dialogue: { ...dialogue, phase: 'review', pendingCheckpoint: finalCheckpoint.id, openQuestion: t(locale, finalCheckpoint.question), openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
       }
     }
     return {
-      decision: { action: 'say', reason: 'finish', text: 'All done — your work is posted above.' },
+      decision: { action: 'say', reason: 'finish', text: t(locale, 'All done — your work is posted above.') },
       dialogue: { ...dialogue, phase: 'done', pendingCheckpoint: '', openQuestion: '', openQuestionSlot: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now },
     }
   }
@@ -349,21 +356,21 @@ export function evaluateController(input: EvaluateInput): ControllerTransition {
   // Rule 9: a run that has been quiet for a while earns one heartbeat line.
   if (dialogue.phase === 'running' && now - dialogue.lastProgressAt >= HEARTBEAT_MS && now - dialogue.lastNudgeAt >= HEARTBEAT_MS) {
     return {
-      decision: { action: 'say', reason: 'report', text: 'Still working on it — I will let you know the moment there is something to show.' },
+      decision: { action: 'say', reason: 'report', text: t(locale, 'Still working on it — I will let you know the moment there is something to show.') },
       dialogue: { ...dialogue, lastNudgeAt: now },
     }
   }
   // Rule 10: an open question / checkpoint nearing expiry earns a re-prompt.
   if ((dialogue.openQuestion !== '' || dialogue.pendingCheckpoint !== '') && now - dialogue.updatedAt >= REPROMPT_MS && now - dialogue.lastNudgeAt >= REPROMPT_MS) {
     const text = dialogue.pendingCheckpoint !== ''
-      ? 'Whenever you are ready, tell me if the last result looks good or if you would like a change.'
-      : 'Are you still there? I just need one more detail to keep going.'
+      ? t(locale, 'Whenever you are ready, tell me if the last result looks good or if you would like a change.')
+      : t(locale, 'Are you still there? I just need one more detail to keep going.')
     return { decision: { action: 'say', reason: 'reprompt', text }, dialogue: { ...dialogue, lastNudgeAt: now } }
   }
   // Rule 11: a stalled mid-conversation room earns one idle nudge.
   if (dialogue.phase !== 'idle' && dialogue.phase !== 'done' && dialogue.phase !== 'running' && now - dialogue.lastNudgeAt >= IDLE_NUDGE_MS) {
     return {
-      decision: { action: 'say', reason: 'nudge', text: 'Just checking in — would you like to pick up where we left off?' },
+      decision: { action: 'say', reason: 'nudge', text: t(locale, 'Just checking in — would you like to pick up where we left off?') },
       dialogue: { ...dialogue, lastNudgeAt: now },
     }
   }
@@ -447,11 +454,6 @@ export interface ConversationControllerDeps {
   committer: ControllerCommitter
   /** The classifier (real impl: `llm-text.classifyTurn`, P9-M5). */
   classify: TurnClassifier
-  /**
-   * Optional bot voice (Phase-10 step 1): renders every posted line into the
-   * room's locale via a prompt directive. Absent = post canonical English.
-   */
-  voice?: BotVoice
   /** Resolve the room's host mxid (ACT attribution for non-message turns). */
   roomHost(roomId: string): Promise<MatrixUserId | null>
   /** Diagnostics sink. */
@@ -525,7 +527,7 @@ export class ConversationController {
       })
     }
 
-    const transition = evaluateController({ event, dialogue, gate, ...(classification === undefined ? {} : { classification }), now })
+    const transition = evaluateController({ event, dialogue, gate, ...(classification === undefined ? {} : { classification }), now, locale: this.roomLocale(roomId) })
     console.log('[movie-gateway] controller room=%s source=%s decision=%s%s', roomId, event.kind, transition.decision.action, transition.decision.action === 'ask' ? `/${transition.decision.reason}` : '')
     try {
       await this.applyEffects(event, transition.decision)
@@ -548,17 +550,6 @@ export class ConversationController {
     return this.deps.memory.getState(roomId).locale ?? 'en'
   }
 
-  /**
-   * Render one canonical bot line into the room's locale (Phase-10 step 1).
-   * Falls back to the canonical line when no voice is injected, so the
-   * verifier's voice-less fakes keep their exact historical strings.
-   */
-  private async say(roomId: string, canonical: string): Promise<string> {
-    const voice = this.deps.voice
-    if (voice === undefined) return canonical
-    return voice.render(this.roomLocale(roomId), canonical)
-  }
-
   /** Dispatch one decision's side effects. */
   private async applyEffects(event: ControllerEvent, decision: ControllerDecision): Promise<void> {
     const roomId = event.roomId
@@ -567,22 +558,19 @@ export class ConversationController {
         return
       case 'answer': {
         if (decision.reply === '') return
-        const reply = await this.say(roomId, decision.reply)
-        await this.deps.notifier.postText(roomId, reply)
-        this.deps.memory.append(roomId, { kind: 'outbound', text: reply, by: 'bot' })
+        await this.deps.notifier.postText(roomId, decision.reply)
+        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.reply, by: 'bot' })
         return
       }
       case 'ask': {
-        const question = await this.say(roomId, decision.question)
-        await this.deps.notifier.postText(roomId, question)
-        this.deps.memory.openQuestion(roomId, question)
-        this.deps.memory.append(roomId, { kind: 'outbound', text: question, by: 'bot' })
+        await this.deps.notifier.postText(roomId, decision.question)
+        this.deps.memory.openQuestion(roomId, decision.question)
+        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.question, by: 'bot' })
         return
       }
       case 'say': {
-        const text = await this.say(roomId, decision.text)
-        await this.deps.notifier.postText(roomId, text)
-        this.deps.memory.append(roomId, { kind: 'outbound', text, by: 'bot' })
+        await this.deps.notifier.postText(roomId, decision.text)
+        this.deps.memory.append(roomId, { kind: 'outbound', text: decision.text, by: 'bot' })
         return
       }
       case 'answer-question': {
@@ -605,24 +593,25 @@ export class ConversationController {
   /** The ACT effect: commit the built template graph, then start the plan (D5). */
   private async runAct(event: ControllerEvent, templateId: string, values: Record<string, unknown>): Promise<void> {
     const roomId = event.roomId
+    const locale = this.roomLocale(roomId)
     const template = templateById(templateId)
     if (template === undefined) return
     const author: MatrixUserId | null = event.kind === 'message' ? event.senderId : await this.deps.roomHost(roomId)
     if (author === null) {
-      await this.deps.notifier.postText(roomId, await this.say(roomId, 'I could not work out who should own this draft; please try again.'))
+      await this.deps.notifier.postText(roomId, t(locale, 'I could not work out who should own this draft; please try again.'))
       return
     }
     // A fresh act supersedes any live plan/gate before committing a new HEAD.
     this.deps.executor.supersede(roomId, 'a new template run was requested')
-    const materialized = instantiate(template, values)
+    const materialized = instantiate(template, values, locale)
     const commit = await this.deps.committer.commitGraph(roomId, author, materialized.graph, `template ${template.id}`)
     if (!commit.committed) {
-      await this.deps.notifier.postText(roomId, await this.say(roomId, 'I could not save the draft. Please try again in a moment.'))
+      await this.deps.notifier.postText(roomId, t(locale, 'I could not save the draft. Please try again in a moment.'))
       return
     }
     const policy: ActPolicy = this.deps.memory.getState(roomId).actPolicy ?? 'auto'
     await this.deps.executor.startPlan(roomId, author, materialized.blueprint, policy)
-    const narration = await this.say(roomId, materialized.narration)
+    const narration = materialized.narration
     await this.deps.notifier.postText(roomId, narration)
     this.deps.memory.append(roomId, { kind: 'outbound', text: narration, by: 'bot' })
     this.deps.memory.appendConclusion(roomId, `Started "${materialized.blueprint.goal}" from template ${template.id} (rev ${commit.rev ?? '?'}).`)
