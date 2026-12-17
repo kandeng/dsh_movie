@@ -34,7 +34,7 @@ function numbered(question: string, options: readonly string[], locale: string):
  */
 export function renderChoiceAsk(schema: FamilySchema, questionId: string, options: readonly string[], locale: string): string {
   const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
-  const label = t(locale, question?.label ?? questionId)
+  const label = t(locale, question?.ask ?? question?.label ?? questionId)
   return numbered(label, options, locale)
 }
 
@@ -80,8 +80,20 @@ export function renderContrastFallback(schema: FamilySchema, questionId: string,
  */
 export function renderOpenAsk(schema: FamilySchema, questionId: string, locale: string): string {
   const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
-  const label = t(locale, question?.label ?? questionId)
+  const label = t(locale, question?.ask ?? question?.label ?? questionId)
   return `${label}\n${t(locale, 'A sentence or two is plenty — I will take it from there.')}`
+}
+
+/**
+ * The planned-silence note appended to every ask: the room is told UP FRONT
+ * that the bot now waits on purpose, and exactly what the silence ladder does
+ * if no reply comes (one check-in, then a forced step-mode commit that still
+ * needs host approval). Silence the user understands is not a stuck bot.
+ * @param locale - the room locale.
+ * @returns the note text.
+ */
+export function renderWaitNote(locale: string): string {
+  return t(locale, 'I will wait quietly for your reply now — if I hear nothing for about four minutes I will check in once, and if it is still quiet I will prepare everything with my own choices for your approval. Nothing runs until you approve it.')
 }
 
 /**

@@ -26,6 +26,7 @@ import { join } from 'node:path'
 import type { MatrixUserId, NodeModality, WorkflowGraph } from '@dsh-movie/protocol'
 
 import {
+  ASK_NUDGE_MS,
   ClarifyController,
   clarifyMetrics,
   type ClarifyNotifier,
@@ -35,7 +36,6 @@ import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/s
 import { loadFamilySchemas, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
 import {
-  IDLE_NUDGE_MS,
   type ControllerCommitter,
   type ControllerEvent,
   type ControllerExecutor,
@@ -219,6 +219,7 @@ async function run(): Promise<void> {
     await numberReplyContrast(harness)
     await commitPath(harness)
     await universalDecline(harness)
+    await universalUpgrade(harness)
     await envelopeDecline(harness)
     await gateDelegation(harness)
     await gateApprove(harness)
@@ -249,6 +250,7 @@ async function admitDraftPlan(h: Harness): Promise<void> {
   check('cardsCreated telemetry bumped', clarifyMetrics.cardsCreated === createdBefore + 1)
   check('a drafted story with no outlines asks for a draft-plan', turn.decision.action === 'draft-plan', JSON.stringify(turn.decision))
   check('the outline packet was posted (numbered pick)', h.notifier.posts.length === 1 && h.notifier.posts[0]!.includes('which version should I film'), JSON.stringify(h.notifier.posts))
+  check('the ask carries the planned-silence note', h.notifier.posts[0]!.includes('I will wait quietly for your reply now'), JSON.stringify(h.notifier.posts))
   check('the pending ask is the outline pick (3 options)', card?.pendingKind === 'outline' && card?.pendingOptions.length === 3 && card?.outlineCandidates.length === 3)
   check('the dialogue phase maps to capturing', turn.dialogue.phase === 'capturing')
   check('the classifier + draft were both called (2 LLM turns)', h.llm.calls.length === 2, String(h.llm.calls.length))
@@ -297,6 +299,22 @@ async function universalDecline(h: Harness): Promise<void> {
   check('the honest decline + capability menu was posted', h.notifier.posts.some((p): boolean => p.includes('cannot make that kind of thing yet') && p.includes('Here is what I can make')), JSON.stringify(h.notifier.posts))
   check('the card is declined', card?.status === 'declined')
   check('the dialogue phase maps to done', turn.dialogue.phase === 'done')
+}
+
+async function universalUpgrade(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow: a floor card created by chatter upgrades to the movie family —\n')
+  h.reset()
+  h.llm.belief = ''
+  const first = await h.controller.submit(msg('are you available?', '!s11'))
+  const floor = h.store.load('!s11')
+  check('chatter admits a universal-floor card', floor !== null && floor.schemaId === '_universal', JSON.stringify(floor?.schemaId))
+  check('the chatter turn stays silent', first.decision.action === 'silent', JSON.stringify(first.decision))
+  const createdBefore = clarifyMetrics.cardsCreated
+  const second = await h.controller.submit(msg('make a short film about a lighthouse keeper watching the last ship', '!s11'))
+  const upgraded = h.store.load('!s11')
+  check('a movie goal upgrades the floor card in place', upgraded?.schemaId === 'movie', JSON.stringify(upgraded?.schemaId))
+  check('the upgrade re-seeds the card from the goal (no second admit)', upgraded !== null && upgraded.goal.includes('lighthouse') && clarifyMetrics.cardsCreated === createdBefore, JSON.stringify(upgraded?.goal))
+  check('the upgraded turn stays silent on an unusable belief reply', second.decision.action === 'silent', JSON.stringify(second.decision))
 }
 
 async function envelopeDecline(h: Harness): Promise<void> {
@@ -359,7 +377,7 @@ async function graphLifecycle(h: Harness): Promise<void> {
 async function silenceLadder(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: the silence nudge ladder -> a forced step-mode commit —\n')
   h.reset()
-  const seeded: BeliefCard = { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'clarifying', pendingAsk: 'style', pendingKind: 'axis', pendingOptions: ['noir', 'anime'], lastNudgeAt: h.clock() - IDLE_NUDGE_MS - 1, lastScore: 0.8 }
+  const seeded: BeliefCard = { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'clarifying', pendingAsk: 'style', pendingKind: 'axis', pendingOptions: ['noir', 'anime'], lastNudgeAt: h.clock() - ASK_NUDGE_MS - 1, lastScore: 0.8 }
   h.store.save('!s10', seeded)
   const nudgesBefore = clarifyMetrics.nudges
   const nudgeTurn = await h.controller.submit(timerEv('!s10'))
@@ -367,7 +385,7 @@ async function silenceLadder(h: Harness): Promise<void> {
   check('the nudge was posted + telemetry bumped', h.notifier.posts.some((p): boolean => p.includes('Still there?')) && clarifyMetrics.nudges === nudgesBefore + 1)
   // Advance the clock past the idle window and fire again -> force-commit.
   h.notifier.posts.length = 0
-  h.setClock(h.clock() + IDLE_NUDGE_MS + 1)
+  h.setClock(h.clock() + ASK_NUDGE_MS + 1)
   const forcedBefore = clarifyMetrics.forcedCommits
   const startsBefore = h.executor.starts.length
   const forceTurn = await h.controller.submit(timerEv('!s10'))

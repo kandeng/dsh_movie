@@ -16,6 +16,7 @@
  * @module dsh-movie-gateway/movie-executor/clarify/classify
  */
 
+import { botLanguageName } from '../bot-i18n.ts'
 import type { BeliefCard } from './belief.ts'
 import { axisOf } from './belief.ts'
 import type { FamilySchema } from './family-schema.ts'
@@ -139,11 +140,13 @@ export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null,
  * outlines consistent with the card's story text and constraints.
  * @param schema - the active family schema.
  * @param card - the live card (must carry story free text).
+ * @param locale - the room locale; pins the OUTPUT LANGUAGE of the outlines.
  * @returns the full prompt.
  */
-export function buildDraftPrompt(schema: FamilySchema, card: BeliefCard): string {
+export function buildDraftPrompt(schema: FamilySchema, card: BeliefCard, locale?: string): string {
   const style = axisOf(card, 'style')
   const stylePick = style === undefined ? '' : Object.entries(style.probs).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
+  const language = locale === undefined ? undefined : botLanguageName(locale)
   return [
     'You draft story outlines for a short-film automation pipeline.',
     '',
@@ -155,6 +158,7 @@ export function buildDraftPrompt(schema: FamilySchema, card: BeliefCard): string
     card.constraints.length > 0 ? `Hard constraints: ${card.constraints.map((entry): string => JSON.stringify(entry)).join(', ')}` : 'Hard constraints: none',
     '',
     'Draft exactly 3 DISTINCT beat outlines for this story. Each outline is 3-6 short beats on one line, beats separated by " -> ". The outlines must differ meaningfully (different arc, tone, or ending), respect every hard constraint, and be filmable as short generated scenes.',
+    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write every outline and every beat in ${language} (the user's chosen interface language), regardless of the language the story idea is written in; keep proper nouns and the " -> " beat separator exactly as they are.`]),
     'Reply with ONE JSON object and nothing else: { "outlines": ["<outline 1>", "<outline 2>", "<outline 3>"] }',
   ].join('\n')
 }

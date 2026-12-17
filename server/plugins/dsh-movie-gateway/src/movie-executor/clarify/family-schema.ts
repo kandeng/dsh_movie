@@ -36,6 +36,8 @@ export interface FamilyQuestion {
   id: string
   /** Canonical English label (a bot-i18n key). */
   label: string
+  /** Full question phrasing for asks (a bot-i18n key); falls back to `label`. */
+  ask?: string | undefined
   /** Answer-space shape. */
   kind: QuestionKind
   /** Cost-of-being-wrong weight in [0,1] (the confusion-score weight). */
@@ -175,6 +177,7 @@ function parseQuestion(raw: unknown, index: number, errors: string[]): FamilyQue
   const question: FamilyQuestion = {
     id,
     label: typeof entry['label'] === 'string' && entry['label'] !== '' ? entry['label'] : id,
+    ...(typeof entry['ask'] === 'string' && entry['ask'] !== '' ? { ask: entry['ask'] } : {}),
     kind: kind as QuestionKind,
     weight,
     medium: medium as SampleMedium,

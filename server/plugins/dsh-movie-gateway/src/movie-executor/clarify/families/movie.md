@@ -49,9 +49,9 @@ bookended). Number them. Do not add beats that contradict a constraint.
   "thresholds": { "commit": 0.35, "auto": 0.2, "diminishing": 0.05 },
   "planTemplate": "short-drama",
   "questions": [
-    { "id": "story", "label": "the story", "kind": "open", "weight": 0.9, "medium": "text", "cost": 1, "options": [], "default": "", "slot": "story" },
-    { "id": "style", "label": "visual style", "kind": "choice", "weight": 0.8, "medium": "image", "cost": 8, "options": ["watercolor", "noir", "anime", "realistic"], "default": "realistic", "slot": "style" },
-    { "id": "shotCount", "label": "number of shots", "kind": "choice", "weight": 0.4, "medium": "text", "cost": 1, "options": ["4", "6", "8"], "default": "6", "slot": "shotCount" }
+    { "id": "story", "label": "the story", "ask": "What is your story about? One or two sentences is plenty.", "kind": "open", "weight": 0.9, "medium": "text", "cost": 1, "options": [], "default": "", "slot": "story" },
+    { "id": "style", "label": "visual style", "ask": "Which visual style fits your film best?", "kind": "choice", "weight": 0.8, "medium": "image", "cost": 8, "options": ["watercolor", "noir", "anime", "realistic"], "default": "realistic", "slot": "style" },
+    { "id": "shotCount", "label": "number of shots", "ask": "How long should the film be (how many shots)?", "kind": "choice", "weight": 0.4, "medium": "text", "cost": 1, "options": ["4", "6", "8"], "default": "6", "slot": "shotCount" }
   ]
 }
 ```

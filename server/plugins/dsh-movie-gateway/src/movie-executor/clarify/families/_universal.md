@@ -44,11 +44,11 @@ impossible kinds get an honest decline.
   "thresholds": { "commit": 0.35, "auto": 0.2, "diminishing": 0.05 },
   "planTemplate": "",
   "questions": [
-    { "id": "purpose", "label": "the purpose", "kind": "open", "weight": 0.9, "medium": "text", "cost": 1, "options": [], "default": "" },
-    { "id": "audience", "label": "the audience", "kind": "open", "weight": 0.4, "medium": "text", "cost": 1, "options": [], "default": "" },
-    { "id": "tone", "label": "the tone", "kind": "choice", "weight": 0.3, "medium": "text", "cost": 1, "options": ["formal", "playful", "dramatic", "factual"], "default": "factual" },
-    { "id": "length", "label": "the length", "kind": "open", "weight": 0.3, "medium": "text", "cost": 1, "options": [], "default": "" },
-    { "id": "format", "label": "the output format", "kind": "open", "weight": 0.7, "medium": "text", "cost": 1, "options": [], "default": "" }
+    { "id": "purpose", "label": "the purpose", "ask": "What is this for — what should it achieve?", "kind": "open", "weight": 0.9, "medium": "text", "cost": 1, "options": [], "default": "" },
+    { "id": "audience", "label": "the audience", "ask": "Who is it for?", "kind": "open", "weight": 0.4, "medium": "text", "cost": 1, "options": [], "default": "" },
+    { "id": "tone", "label": "the tone", "ask": "What tone should it have?", "kind": "choice", "weight": 0.3, "medium": "text", "cost": 1, "options": ["formal", "playful", "dramatic", "factual"], "default": "factual" },
+    { "id": "length", "label": "the length", "ask": "How long or how big should it be?", "kind": "open", "weight": 0.3, "medium": "text", "cost": 1, "options": [], "default": "" },
+    { "id": "format", "label": "the output format", "ask": "What kind of thing should I make (video, slides, poster, text…)?", "kind": "open", "weight": 0.7, "medium": "text", "cost": 1, "options": [], "default": "" }
   ]
 }
 ```

@@ -37,7 +37,8 @@ import type {
   ControllerNotifier,
   GraphEvent,
 } from '../conversation-controller.ts'
-import { HEARTBEAT_MS, IDLE_NUDGE_MS, menuQuestion } from '../conversation-controller.ts'
+import { HEARTBEAT_MS, menuQuestion } from '../conversation-controller.ts'
+import { t } from '../bot-i18n.ts'
 import type { ModelAvailability } from '../model-catalog.ts'
 import type { MediaProvider } from '../media-provider.ts'
 import { instantiate, templateById } from '../template.ts'
@@ -48,7 +49,7 @@ import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard,
 import type { ClarifyLlm, ClarifyVerdict } from './classify.ts'
 import { buildBeliefPrompt, buildDraftPrompt, parseBeliefReply, parseDraftReply } from './classify.ts'
 import type { FamilyRegistry, FamilySchema } from './family-schema.ts'
-import { selectFamily, universalFamily } from './family-schema.ts'
+import { selectFamily, universalFamily, UNIVERSAL_FAMILY_ID } from './family-schema.ts'
 import type { ClarifyAction } from './policy.ts'
 import { missingModalities, nextAction, optionsOf, silenceDecision } from './policy.ts'
 import * as render from './render.ts'
@@ -56,6 +57,15 @@ import type { ClarifyStore } from './store.ts'
 
 /** The Bailian image model the contrastive stills pin (matches the templates). */
 const STILL_MODEL = 'qwen-image-3.0-pro'
+
+/**
+ * A pending clarification ask earns its first silence nudge after this long
+ * (then one more window before the forced step-mode commit). Deliberately
+ * much shorter than the classic controller's IDLE_NUDGE_MS: an explicit open
+ * question in a live conversation stalls the whole room, so the nudge ladder
+ * has to climb at conversational pace, not at idle-room pace.
+ */
+export const ASK_NUDGE_MS = 4 * 60 * 1000
 
 /** A bare-number reply matcher (deterministic menu pick; no LLM). */
 const NUMBER_REPLY = /^\s*(\d+)\s*$/
@@ -249,7 +259,7 @@ export class ClarifyController {
         const resolved = schema ?? this.fallbackSchema()
         const reopen: BeliefCard = { ...card, status: 'clarifying', pendingReview: '', pendingAsk: '', lastScore: confusionScore(card, resolved), nudges: 0, updatedAt: now, lastNudgeAt: now }
         this.save(roomId, reopen)
-        await this.ask(roomId, reopen, resolved, 'review-reopen', render.renderOpenAsk(resolved, 'story', locale), '', 'none', [], now)
+        await this.ask(roomId, reopen, resolved, 'review-reopen', render.renderOpenAsk(resolved, 'story', locale), '', 'none', [], now, locale)
         return this.transition('ask/reopen', reopen)
       }
       return this.transition('silent', card)
@@ -261,6 +271,21 @@ export class ClarifyController {
       card = admitted.card
       if (admitted.declined !== null) return this.transition('decline', this.deps.store.load(roomId))
       if (card === null) return this.transition('silent', null)
+    }
+
+    // The universal floor is a PLACEHOLDER: selectFamily otherwise runs only at
+    // admit, so a real goal arriving while a floor card (e.g. one created by a
+    // chatter message) is live would be folded into the wrong questionnaire
+    // forever. Re-select on every message while the floor card is still
+    // clarifying and upgrade in place when a concrete family now matches.
+    if (card !== null && card.schemaId === UNIVERSAL_FAMILY_ID && card.status === 'clarifying') {
+      const matched = selectFamily(utterance, this.deps.registry.schemas.values())
+      if (matched !== null && missingModalities(matched, this.deps.availability).length === 0) {
+        card = instantiateCard(matched, utterance, now)
+        card.lastScore = confusionScore(card, matched)
+        this.save(roomId, card)
+        console.log('[clarify] family upgraded room=%s family=%s score=%s', roomId, matched.id, card.lastScore.toFixed(3))
+      }
     }
 
     const schema = this.schemaOf(card)
@@ -341,13 +366,13 @@ export class ClarifyController {
       case 'ask-choice': {
         const options = action.options
         const isOutline = card.outlineCandidates.length > 0 && options.length === card.outlineCandidates.length && options.every((entry, index): boolean => entry === card.outlineCandidates[index])
-        return this.ask(roomId, card, schema, 'ask-choice', render.renderChoiceAsk(schema, action.questionId, options, locale), action.questionId, isOutline ? 'outline' : 'axis', options, now)
+        return this.ask(roomId, card, schema, 'ask-choice', render.renderChoiceAsk(schema, action.questionId, options, locale), action.questionId, isOutline ? 'outline' : 'axis', options, now, locale)
       }
       case 'ask-contrast': {
         return this.contrast(roomId, card, schema, action.questionId, action.options, locale, now)
       }
       case 'ask-open': {
-        return this.ask(roomId, card, schema, 'ask-open', render.renderOpenAsk(schema, action.questionId, locale), action.questionId, 'none', [], now)
+        return this.ask(roomId, card, schema, 'ask-open', render.renderOpenAsk(schema, action.questionId, locale), action.questionId, 'none', [], now, locale)
       }
       case 'draft-plan': {
         return this.draftPlan(roomId, card, schema, locale, now)
@@ -373,11 +398,15 @@ export class ClarifyController {
     pendingKind: 'none' | 'axis' | 'outline',
     pendingOptions: string[],
     now: number,
+    locale: string,
   ): Promise<ClarifyTransition> {
     const next: BeliefCard = { ...card, pendingAsk, pendingKind, pendingOptions, asksUsed: card.asksUsed + 1, nudges: 0, lastNudgeAt: now, updatedAt: now }
     this.save(roomId, next)
     bump(clarifyMetrics.asks, reason)
-    await this.say(roomId, text)
+    // The ask doubles as the planned-silence notification: the room learns up
+    // front that the bot now waits on purpose and what the silence ladder does
+    // next, so a quiet room reads as patience, never as a stuck bot.
+    await this.say(roomId, `${text}\n${render.renderWaitNote(locale)}`)
     this.deps.memory.openQuestion(roomId, text)
     void schema
     return this.transition(reason, next)
@@ -427,7 +456,7 @@ export class ClarifyController {
     }
     this.save(roomId, next)
     bump(clarifyMetrics.asks, posted > 0 ? 'ask-contrast' : 'ask-contrast-fallback')
-    await this.say(roomId, text)
+    await this.say(roomId, `${text}\n${render.renderWaitNote(locale)}`)
     this.deps.memory.openQuestion(roomId, text)
     return this.transition(posted > 0 ? 'ask-contrast' : 'ask-choice', next)
   }
@@ -436,18 +465,18 @@ export class ClarifyController {
   private async draftPlan(roomId: string, card: BeliefCard, schema: FamilySchema, locale: string, now: number): Promise<ClarifyTransition> {
     let outlines: string[] = []
     try {
-      const reply = await this.deps.llm.clarifyTurn(buildDraftPrompt(schema, card), 'clarify-draft')
+      const reply = await this.deps.llm.clarifyTurn(buildDraftPrompt(schema, card, locale), 'clarify-draft')
       outlines = parseDraftReply(reply)
     } catch (error) {
       this.deps.logger.warn('[clarify] draft-plan failed room=%s: %s', roomId, error instanceof Error ? error.message : String(error))
     }
     if (outlines.length === 0) {
       // Degrade to a plain open ask on the story axis rather than stalling.
-      return this.ask(roomId, card, schema, 'draft-failed', render.renderDraftFailed(locale), 'story', 'none', [], now)
+      return this.ask(roomId, card, schema, 'draft-failed', render.renderDraftFailed(locale), 'story', 'none', [], now, locale)
     }
     const drafted = applyUpdate(card, schema, { axisUpdates: {}, freeText: {}, constraints: [], customOptions: {}, outlineCandidates: outlines }, now)
     const storyId = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')?.id ?? 'story'
-    return this.ask(roomId, drafted, schema, 'draft-plan', render.renderOutlinePacket(outlines, locale), storyId, 'outline', outlines, now)
+    return this.ask(roomId, drafted, schema, 'draft-plan', render.renderOutlinePacket(outlines, locale), storyId, 'outline', outlines, now, locale)
   }
 
   /**
@@ -484,7 +513,7 @@ export class ClarifyController {
     const commitResult = commitAnswers(card, schema)
     const author: MatrixUserId | null = senderId !== '' ? senderId : await this.deps.roomHost(roomId)
     if (author === null || author === '') {
-      await this.say(roomId, 'I could not work out who should own this draft; please try again.')
+      await this.say(roomId, t(locale, 'I could not work out who should own this draft; please try again.'))
       this.save(roomId, card)
       return this.transition('commit-noauthor', card)
     }
@@ -493,7 +522,7 @@ export class ClarifyController {
     const materialized = instantiate(template, commitResult.values, locale)
     const committed = await this.deps.committer.commitGraph(roomId, author, materialized.graph as WorkflowGraph, `clarify ${schema.id}`)
     if (!committed.committed) {
-      await this.say(roomId, 'I could not save the draft. Please try again in a moment.')
+      await this.say(roomId, t(locale, 'I could not save the draft. Please try again in a moment.'))
       this.save(roomId, card)
       return this.transition('commit-failed', card)
     }
@@ -560,7 +589,7 @@ export class ClarifyController {
       return this.transition('heartbeat', next)
     }
     // A stalled clarification ask climbs the nudge ladder (Task 7).
-    if (card.status === 'clarifying' && card.pendingAsk !== '' && now - card.lastNudgeAt >= IDLE_NUDGE_MS) {
+    if (card.status === 'clarifying' && card.pendingAsk !== '' && now - card.lastNudgeAt >= ASK_NUDGE_MS) {
       const decision = silenceDecision(card)
       if (decision === 'nudge') {
         const next: BeliefCard = { ...card, nudges: card.nudges + 1, lastNudgeAt: now, updatedAt: now }

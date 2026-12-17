@@ -265,6 +265,9 @@ function classifyChecks(): void {
   const drafted = applyUpdate(card, movie, { axisUpdates: {}, freeText: { story: 'a keeper' }, constraints: ['no dialogue'], customOptions: {} }, NOW)
   const draftPrompt = buildDraftPrompt(movie, drafted)
   check('the draft prompt carries the story + constraints + the 3-outline contract', draftPrompt.includes('a keeper') && draftPrompt.includes('no dialogue') && draftPrompt.includes('"outlines"'))
+  check('no OUTPUT LANGUAGE directive without a room locale', !draftPrompt.includes('OUTPUT LANGUAGE'))
+  const zhDraft = buildDraftPrompt(movie, drafted, 'zh-CN')
+  check('the draft prompt pins the room language when given', zhDraft.includes('OUTPUT LANGUAGE') && zhDraft.includes('Simplified Chinese'), zhDraft.split('\n').find((line): boolean => line.startsWith('OUTPUT LANGUAGE')) ?? '')
 
   process.stdout.write('\n— classify: degrade-safe reply parsing —\n')
   const parsed = parseBeliefReply('{"kind":"answer","axisUpdates":{"style":{"noir":1}},"freeText":{"story":"x"},"constraints":["c"],"customOptions":{}}', movie)
