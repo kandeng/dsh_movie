@@ -60,7 +60,7 @@ import type {
   MatrixUserId,
   RoomRole,
 } from '@dsh-movie/protocol'
-import { IMPLEMENTED_METHODS, methodFromApiPath, initialPipelineStatus, parseTxnNarration, materializeMoviePipeline } from '@dsh-movie/protocol'
+import { IMPLEMENTED_METHODS, methodFromApiPath, initialPipelineStatus, parseTxnNarration } from '@dsh-movie/protocol'
 import type { MatrixIdentity, MatrixPrincipal } from 'dsh-matrix-identity/types'
 import {
   CANNED_ASSETS,
@@ -81,8 +81,7 @@ import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dat
 import { SpawnToolStep } from './movie-executor/tool-step.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
-import { parseDramaCommand, type DramaCommand } from './movie-executor/chat-drama.ts'
-import { parsePolicyCommand, type PolicyCommand } from './movie-executor/chat-policy.ts'
+import { parseClearCommand } from './movie-executor/chat-clear.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { t } from './movie-executor/bot-i18n.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -223,21 +222,12 @@ export interface GatewayServerDeps {
    */
   audition?: ((params: Record<string, unknown>) => Promise<{ bytes: Uint8Array; mime: string }>) | undefined
   /**
-   * Optional slice-1 chat-driven drama switch (`MOVIE_CHAT_DRAMA`, default ON).
-   * When true the gateway registers a SECOND `matrix/room-message` listener that
-   * turns an explicit `/drama <story>` command into a materialized graph, commits
-   * it to the room workspace (open canvases redraw), executes it, and narrates
-   * start + done/failed back to the room. Independent of D7 (needs no
-   * canvasAgent/intentMiner); absent/false → the listener never registers.
-   */
-  chatDrama?: boolean | undefined
-  /**
    * Optional slice-2 conversational director layer of the AI voice ladder
    * (`MOVIE_AI_VOICE` master switch, default OFF). When true the gateway registers a UNIFIED `matrix/room-message`
    * listener that routes each message to silent/answer/ask/act using the
-   * per-room session memory + the router seam, and REPLACES the D7 miner and
-   * chat-drama listeners (mutually exclusive, so a message is never handled
-   * twice). Requires {@link GatewayServerDeps.memory} and
+   * per-room session memory + the router seam, and REPLACES the D7 miner
+   * listener (mutually exclusive, so a message is never handled twice).
+   * Requires {@link GatewayServerDeps.memory} and
    * {@link GatewayServerDeps.router}; absent/false → today's behavior is unchanged.
    */
   conversationalDirector?: boolean | undefined
@@ -246,7 +236,7 @@ export interface GatewayServerDeps {
    * table + proactive timer/graph turns) INSTEAD of the slice-2 director message
    * path. Requires {@link GatewayServerDeps.memory}, {@link GatewayServerDeps.router}
    * (with `classifyTurn`) and the plan executor; absent/false → the director path
-   * is unchanged. When true it takes precedence (the director/D7/chat-drama
+   * is unchanged. When true it takes precedence (the director/D7
    * listeners are suppressed so a message is never handled twice).
    */
   conversationController?: boolean | undefined
@@ -381,7 +371,7 @@ export interface DirectorRouter {
  * The outcome of admitting one prompt run (slice-1 Task 2). On success it
  * carries the assigned `{ promptId, number }`; on rejection it carries the HTTP
  * status + body {@link handlePromptPost} would have sent, so a non-HTTP caller
- * (the chat-drama path) can narrate the failure without an HTTP surface.
+ * can narrate the failure without an HTTP surface.
  */
 export type AdmitRunResult =
   | { ok: true; promptId: string; number: number }
@@ -580,7 +570,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -662,7 +652,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // ── Phase-9: conversation controller (consumer persona, D1/D2/D7/D10) ──
   // Constructed only when the switch is armed AND the full seam is wired (memory
   // + a classifyTurn-capable router + the plan executor). When present it OWNS
-  // the room reply: the director/D7/chat-drama listeners are suppressed below so
+  // the room reply: the director/D7 listeners are suppressed below so
   // a message is never handled twice. It reuses `notifier` (postText), the plan
   // executor (ACT + gate delegation, its OWN queue — D10), and a thin committer
   // over `putGraph` + `broadcastWatch` (the same txn/fanout the ACT path uses).
@@ -730,7 +720,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       })
     : undefined
   // The ACTIVE conversation surface: the clarify controller when armed, else the
-  // classic Phase-9 controller, else undefined (director/D7/chat-drama paths).
+  // classic Phase-9 controller, else undefined (director/D7 paths).
   // Every routing site below references `conversation` so exactly one owns a
   // message and the sweeper/graph taps drive whichever is live.
   const conversation = clarify ?? controller
@@ -874,6 +864,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   /** Enqueue one D7 pass behind the room's prior pass (never interleave). */
   function handleRoomMessage(message: RoomMessageLike): void {
     if (canvasAgent === undefined || intentMiner === undefined || onRoomMessage === undefined) return
+    // The host-only `/clear` fast-path owns this message; never mine it as intent.
+    if (parseClearCommand(message.body) !== null) return
     const roomId = message.roomId
     const prior = d7Queues.get(roomId) ?? Promise.resolve()
     const next = prior.then(
@@ -897,171 +889,17 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       ? onRoomMessage(handleRoomMessage)
       : undefined
 
-  // ── Slice 1: chat-driven drama run ──
-  // A deterministic `/drama <story>` command materializes the short-drama graph,
-  // commits it to the room workspace (open Studio canvases redraw from the
-  // broadcast), executes it, and narrates start + done/failed back to the room.
-  // Independent of D7's intent miner: an explicit prefix has no misclassification
-  // surface, so ordinary chat can never trigger a run.
-  /** Per-room serialization so concurrent commands never interleave commits. */
-  const dramaQueues = new Map<string, Promise<void>>()
-  /** Terminal-frame taps: promptId → the room to narrate done/failed into. */
-  const dramaRuns = new Map<string, string>()
-  /** Slice-2 memory capture: promptId → the director run's room/intent/artifacts. */
-  const memoryRuns = new Map<string, { roomId: string; intent: string; artifacts: { stage: string; ref: string }[] }>()
-
-  /** Run one `/drama` command for a room: materialize → commit → run → narrate. */
-  async function runDramaForRoom(message: RoomMessageLike, command: DramaCommand): Promise<void> {
-    const roomId = message.roomId
-    const locale = memory?.getState(roomId).locale ?? 'en'
-    if (command.story === '') {
-      await notifier.postText(roomId, t(locale, 'Usage: /drama <story and style> — e.g. "/drama a knight rescues a dragon, style: watercolor".'))
-      return
-    }
-    const { prompt, workflow } = materializeMoviePipeline({ story: command.story })
-    // Commit the graph so any open Studio canvas redraws from the broadcast; the
-    // canvas stays hidden for phone users, but the run becomes inspectable.
-    const head = workflowStore.getHead(roomId)
-    const author: MatrixUserId = message.senderId
-    const commit = workflowStore.putGraph(roomId, workflow, author, head?.rev, 'chat-drama')
-    if (commit.ok) {
-      broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
-    } else {
-      logger.warn('[movie-gateway] chat-drama commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
-    }
-    await notifier.postText(roomId, t(locale, 'Drafting your short drama — "{0}". Script → shot plan → storyboard → clips…', command.story))
-    const result = await admitPromptRun(prompt, roomId, '')
-    if (!result.ok) {
-      const reason = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
-      await notifier.postText(roomId, t(locale, 'Could not start the drama run: {0}', reason))
-      return
-    }
-    // Arm the terminal-frame tap so a done/failed summary posts once the run ends.
-    dramaRuns.set(result.promptId, roomId)
-    // Slice-2: arm the memory capture so the run's artifacts + outcome are remembered.
-    if (memory !== undefined) memoryRuns.set(result.promptId, { roomId, intent: command.story, artifacts: [] })
-    console.log('[movie-gateway] chat-drama started room=%s prompt=%s nodes=%d', roomId, result.promptId, workflow.nodes.length)
-  }
-
-  /** Enqueue one `/drama` pass behind the room's prior pass (never interleave). */
-  function handleDramaMessage(message: RoomMessageLike): void {
-    const command = parseDramaCommand(message.body)
-    // Never enqueue ordinary chat: only an explicit `/drama` prefix qualifies.
-    if (command === null) return
-    const roomId = message.roomId
-    const prior = dramaQueues.get(roomId) ?? Promise.resolve()
-    const next = prior.then(
-      (): Promise<void> => runDramaForRoom(message, command),
-      (): Promise<void> => runDramaForRoom(message, command),
-    )
-    dramaQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
-    void next.catch((error: unknown): void => {
-      console.log('[movie-gateway] chat-drama handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
-      logger.warn('[movie-gateway] chat-drama handler failed room=%s: %s', roomId, String(error))
-    })
-  }
-
-  /** Narrate a drama run's terminal frame into its room (done/failed summary). */
-  function tapDramaTerminal(messages: readonly ExecMessage[]): void {
-    if (dramaRuns.size === 0) return
-    for (const message of messages) {
-      const promptId = (message.data as { prompt_id?: string }).prompt_id
-      if (promptId === undefined) continue
-      const roomId = dramaRuns.get(promptId)
-      if (roomId === undefined) continue
-      const locale = memory?.getState(roomId).locale ?? 'en'
-      if (message.type === 'execution_success') {
-        dramaRuns.delete(promptId)
-        const cost = message.data.cost
-        void notifier.postText(roomId, cost !== undefined
-          ? t(locale, 'Drama complete — {0} step(s), {1} model call(s). Your script, storyboard frames and clips are posted above.', cost.executed, cost.modelCalls)
-          : t(locale, 'Drama complete — your script, storyboard frames and clips are posted above.'))
-      } else if (message.type === 'execution_error') {
-        dramaRuns.delete(promptId)
-        void notifier.postText(roomId, t(locale, 'Drama run failed at {0} ({1}): {2}', message.data.node_type, message.data.node_id, message.data.exception_message))
-      } else if (message.type === 'execution_interrupted') {
-        dramaRuns.delete(promptId)
-        void notifier.postText(roomId, t(locale, 'Drama run was interrupted before completing.'))
-      }
-    }
-  }
-
-  // Register the slice-1 chat-drama listener when the switch is on and the room
-  // event source is wired; the unsubscribe runs in `stop()` so a reload never leaks.
-  // Slice-2 director subsumes `/drama`, so this is suppressed while the director is on.
-  const unsubscribeDramaMessages =
-    conversation === undefined && conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
-      ? onRoomMessage(handleDramaMessage)
-      : undefined
-
   // ── Slice 2: conversational collaborative director ──
   // One unified `matrix/room-message` listener that grounds each inbound message
   // in the per-room session memory and routes it to silent/answer/ask/act. ACT
-  // reuses the shared `runActForRoom` graph pipeline; `/drama` stays a
-  // deterministic (no-model) fast-path. Registered INSTEAD of the D7 + chat-drama
-  // listeners so a message is never handled twice.
+  // reuses the shared `runActForRoom` graph pipeline. Registered INSTEAD of the
+  // D7 listener so a message is never handled twice.
   /** Character budget for the assembled memory context fed to the router. */
   const MEMORY_ASSEMBLE_BUDGET = 4000
   /** Fold the log into the summary once this many new entries accumulate. */
   const MEMORY_SUMMARY_EVERY = 24
   /** Per-room serialization so concurrent messages never interleave memory writes. */
   const directorQueues = new Map<string, Promise<void>>()
-
-  /** Collect `artifacts/<file>` refs from one executed frame's output values. */
-  function artifactRefsOf(output: Record<string, unknown>): string[] {
-    const refs: string[] = []
-    const walk = (value: unknown): void => {
-      if (typeof value === 'string') {
-        if (value.startsWith('artifacts/')) refs.push(value)
-        return
-      }
-      if (Array.isArray(value)) {
-        for (const entry of value) walk(entry)
-        return
-      }
-      if (value !== null && typeof value === 'object') {
-        for (const entry of Object.values(value as Record<string, unknown>)) walk(entry)
-      }
-    }
-    walk(output)
-    return refs
-  }
-
-  /** Capture a director-initiated run's artifacts + terminal outcome into memory. */
-  function tapDirectorMemory(messages: readonly ExecMessage[]): void {
-    if (memory === undefined || memoryRuns.size === 0) return
-    for (const message of messages) {
-      const promptId = (message.data as { prompt_id?: string }).prompt_id
-      if (promptId === undefined) continue
-      const run = memoryRuns.get(promptId)
-      if (run === undefined) continue
-      if (message.type === 'executed') {
-        for (const ref of artifactRefsOf(message.data.output)) run.artifacts.push({ stage: message.data.node, ref })
-        continue
-      }
-      if (message.type === 'execution_success') {
-        memoryRuns.delete(promptId)
-        const cost = message.data.cost
-        const text = cost !== undefined ? `run complete: ${cost.executed} step(s), ${cost.modelCalls} model call(s)` : 'run complete'
-        memory.append(run.roomId, { kind: 'exec', text, tag: 'execution_success' })
-        const rev = workflowStore.getHead(run.roomId)?.rev ?? 0
-        for (const artifact of run.artifacts) {
-          memory.indexArtifact(run.roomId, { stage: artifact.stage, intent: run.intent, rev, ref: artifact.ref })
-        }
-        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" ${text}; ${run.artifacts.length} artifact(s) produced.`)
-        memory.putState(run.roomId, { graphRev: rev, story: run.intent })
-      } else if (message.type === 'execution_error') {
-        memoryRuns.delete(promptId)
-        const text = `run failed at ${message.data.node_type} (${message.data.node_id}): ${message.data.exception_message}`
-        memory.append(run.roomId, { kind: 'exec', text, tag: 'execution_error' })
-        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" failed: ${message.data.exception_message}`)
-      } else if (message.type === 'execution_interrupted') {
-        memoryRuns.delete(promptId)
-        memory.append(run.roomId, { kind: 'exec', text: 'run interrupted', tag: 'execution_interrupted' })
-        memory.appendConclusion(run.roomId, `Drama run for "${run.intent}" was interrupted.`)
-      }
-    }
-  }
 
   /**
    * Phase-9 graph-event source (D7): map each exec lifecycle frame of a
@@ -1161,34 +999,59 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     return body === '' ? `[${tag}]` : `[${tag}] ${body}`
   }
 
+  /** Per-room serialization so concurrent `/clear` passes never interleave. */
+  const clearQueues = new Map<string, Promise<void>>()
+
   /**
-   * Handle a host-only `/policy` command: report the current act policy, or
-   * change it (auto|step|ask). Policy CHANGES are host-only because a policy
-   * silently reshapes every future plan's gate; `status` is readable by anyone.
+   * Handle the host-only `/clear` | `/clean` room reset: commit an EMPTY graph
+   * as a new HEAD (open canvases redraw blank via the usual `committed` frame),
+   * drop the bot's per-room session memory + clarify belief card, then redact
+   * the visible Matrix conversation as the room host. The confirmation is
+   * posted AFTER the redaction so it survives the clear.
    * @param message - the inbound command message.
-   * @param command - the parsed `/policy` verb.
    */
-  async function runPolicyCommand(message: RoomMessageLike, command: PolicyCommand): Promise<void> {
-    if (memory === undefined) return
+  async function runClearCommand(message: RoomMessageLike): Promise<void> {
     const roomId = message.roomId
-    const locale = memory.getState(roomId).locale ?? 'en'
-    if (command.verb === null) {
-      await notifier.postText(roomId, t(locale, 'Usage: /policy auto|step|ask|status — "auto" runs every plan step automatically, "step" asks the host before each step, "ask" posts the plan and lets the host choose. Policy changes are host-only.'))
-      return
-    }
-    if (command.verb === 'status') {
-      const current = memory.getState(roomId).actPolicy ?? 'ask'
-      await notifier.postText(roomId, t(locale, 'Current act policy: {0}.', current))
-      return
-    }
+    // Read the locale BEFORE wiping state (the clear deletes state.json).
+    const locale = memory?.getState(roomId).locale ?? 'en'
     const host = await identity.roomHost(roomId)
     if (host === null || host !== message.senderId) {
-      await notifier.postText(roomId, t(locale, 'Only the room host{0} can change the act policy.', host === null ? '' : ` (${host})`))
+      await notifier.postText(roomId, t(locale, 'Only the room host{0} can clear the room.', host === null ? '' : ` (${host})`))
       return
     }
-    memory.putState(roomId, { actPolicy: command.verb })
-    memory.appendConclusion(roomId, `Host set the act policy to "${command.verb}".`)
-    await notifier.postText(roomId, t(locale, 'Act policy set to "{0}".', command.verb))
+    // 1) Canvas graph: forward-commit an EMPTY graph so HEAD is blank and every
+    //    open Studio canvas redraws from the broadcast (history stays immutable).
+    const head = workflowStore.getHead(roomId)
+    const empty: WorkflowGraph = { last_node_id: 0, last_link_id: 0, nodes: [], links: [], groups: [], version: 0.4 }
+    const commit = workflowStore.putGraph(roomId, empty, host, head?.rev, 'room clear')
+    if (commit.ok) {
+      broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: host })
+    } else {
+      logger.warn('[movie-gateway] clear commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+    }
+    // 2) Bot session memory + clarify belief card (full forget).
+    memory?.clearRoom(roomId)
+    // 3) Visible Matrix conversation (host-brokered redaction; degrades to 0).
+    const redacted = await identity.clearRoomMessages(roomId)
+    console.log('[movie-gateway] room clear room=%s redacted=%d', roomId, redacted)
+    // 4) Confirmation, posted after the redaction so it is not itself erased.
+    await notifier.postText(roomId, t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.', String(redacted)))
+  }
+
+  /** Enqueue one `/clear` pass behind the room's prior pass (never interleave). */
+  function handleClearMessage(message: RoomMessageLike): void {
+    if (parseClearCommand(message.body) === null) return
+    const roomId = message.roomId
+    const prior = clearQueues.get(roomId) ?? Promise.resolve()
+    const next = prior.then(
+      (): Promise<void> => runClearCommand(message),
+      (): Promise<void> => runClearCommand(message),
+    )
+    clearQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    void next.catch((error: unknown): void => {
+      console.log('[movie-gateway] clear handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] clear handler failed room=%s: %s', roomId, String(error))
+    })
   }
 
   /**
@@ -1258,26 +1121,14 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // Never route our own narration (defensive; the bot is already filtered out).
     // A media message may carry an empty caption, so only drop empty TEXT bodies.
     if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
+    // The host-only `/clear` fast-path owns this message; never route it to the model.
+    if (parseClearCommand(body) !== null) return
 
     // Lazily expire a zombie plan gate on room activity (no room enumeration).
     planExecutor?.sweepExpired(roomId)
 
     const utterance = envelopeUtterance(message, body)
     memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
-
-    // Deterministic fast-paths: explicit commands bypass the model.
-    const command = parseDramaCommand(body)
-    if (command !== null) {
-      await runDramaForRoom(message, command)
-      await maybeSummarize(roomId)
-      return
-    }
-    const policyCommand = parsePolicyCommand(body)
-    if (policyCommand !== null) {
-      await runPolicyCommand(message, policyCommand)
-      await maybeSummarize(roomId)
-      return
-    }
 
     // A plan `ask` step awaits ANY member's answer; route it straight to the
     // executor rather than the model.
@@ -1349,10 +1200,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
   /**
    * Run one controller pass for a room (Phase-9 consumer path). Mirrors the
-   * director's pre-processing — narration filter, envelope utterance, and the
-   * deterministic `/drama` + `/policy` fast-paths — then hands the message to the
-   * controller's ECA rule table instead of `routeTurn`. The controller appends the
-   * inbound utterance itself, so the fast-paths (which bypass it) append manually.
+   * director's pre-processing — narration filter and envelope utterance — then
+   * hands the message to the controller's ECA rule table instead of `routeTurn`.
+   * The controller appends the inbound utterance itself.
    * @param message - the inbound room message.
    */
   async function runControllerForRoom(message: RoomMessageLike): Promise<void> {
@@ -1362,25 +1212,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // Never route our own narration; a media message may carry an empty caption,
     // so only drop empty TEXT bodies (identical guard to the director path).
     if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
+    // The host-only `/clear` fast-path owns this message; never route it to the model.
+    if (parseClearCommand(body) !== null) return
     // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
     // controller also sweeps inside its turn).
     planExecutor?.sweepExpired(roomId)
     const utterance = envelopeUtterance(message, body)
-    // Deterministic fast-paths bypass the model + the controller entirely.
-    const command = parseDramaCommand(body)
-    if (command !== null) {
-      memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
-      await runDramaForRoom(message, command)
-      await maybeSummarize(roomId)
-      return
-    }
-    const policyCommand = parsePolicyCommand(body)
-    if (policyCommand !== null) {
-      memory.append(roomId, { kind: 'inbound', text: utterance, by: message.senderId })
-      await runPolicyCommand(message, policyCommand)
-      await maybeSummarize(roomId)
-      return
-    }
     const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
     const phase = transition.dialogue.phase
     if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
@@ -1427,7 +1264,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     console.log('[movie-gateway] conversation controller armed (proactive sweeper every %dms)', SWEEP_MS)
   }
 
-  // Register the slice-2 director listener INSTEAD of D7 + chat-drama when the
+  // Register the slice-2 director listener INSTEAD of D7 when the
   // switch is on and the full seam (memory + router + event source) is wired.
   // The Phase-9 controller supersedes it, so it is suppressed while one is active.
   const unsubscribeDirectorMessages =
@@ -1441,6 +1278,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     conversation !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleControllerMessage)
       : undefined
+  // The host-only `/clear` | `/clean` reset is independent of EVERY voice switch:
+  // always armed when the room event source is wired, while each voice path
+  // early-returns on it so the message is never handled twice nor routed to a model.
+  const unsubscribeClearMessages =
+    onRoomMessage !== undefined ? onRoomMessage(handleClearMessage) : undefined
   if (conversation !== undefined) startSweeper()
   // Operability: state WHICH rung of the voice ladder actually owns the room
   // reply (the master switch arms all three; precedence picks one).
@@ -1459,10 +1301,6 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     for (const client of execClients) {
       for (const message of messages) sendExec(client, message)
     }
-    // Slice 1: narrate a chat-drama run's terminal frame back to its room.
-    tapDramaTerminal(messages)
-    // Slice 2: capture a director-initiated run's artifacts + outcome into memory.
-    tapDirectorMemory(messages)
     // Slice 3: resolve a plan `run` step awaiting its terminal frame.
     planExecutor?.notifyExec(messages)
     // Phase-9: fan the exec lifecycle into controller graph turns (checkpoints,
@@ -2621,7 +2459,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * the executor deps → schedule the `movie-exec` job. When `deps.jobs` is absent
    * — or job admission throws — it falls back to the canned lifecycle so
    * `verify-comfy-bridge` stays green. Extracted verbatim from
-   * {@link handlePromptPost} (slice-1 Task 2) so the chat-drama path can trigger
+   * {@link handlePromptPost} (slice-1 Task 2) so a non-HTTP caller can trigger
    * a run without an HTTP surface; the HTTP handler now just maps this result to
    * a response, so its 400/503/200 behavior is unchanged.
    * @param prompt - the flattened execution graph to run.
@@ -3160,9 +2998,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     },
     async stop(): Promise<void> {
       unsubscribeRoomMessages?.()
-      unsubscribeDramaMessages?.()
       unsubscribeDirectorMessages?.()
       unsubscribeControllerMessages?.()
+      unsubscribeClearMessages?.()
       // Phase-9: clear the ONE proactive sweeper and drop the controller state so
       // a host reload never leaks a timer or a stale room mapping (R1).
       if (sweepTimer !== undefined) {

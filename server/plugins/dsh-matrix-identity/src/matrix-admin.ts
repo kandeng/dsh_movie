@@ -570,6 +570,88 @@ export async function sendTextAs(
   }
 }
 
+/** Upper bound on backwards-pagination pages per clear (bounds a huge room). */
+const REDACT_MAX_PAGES = 50
+
+/** Page size when walking a room's history backwards for redaction. */
+const REDACT_PAGE_SIZE = 100
+
+/**
+ * Redact every `m.room.message` event in a room (the chat "clear"), acting with
+ * `actorToken` — which must belong to a user holding the room's redact power
+ * (the host seat) so other members' messages are covered too. Synapse is
+ * append-only, so redaction is the only supported way to make history vanish;
+ * clients that filter redacted events (ours does) then show an empty timeline.
+ *
+ * Walks `/messages?dir=b` from the newest event backwards, collecting message
+ * event ids, then issues one `PUT .../redact/<eventId>/<txn>` per id. Degrades
+ * rather than throws: any pagination or redaction failure stops the walk and
+ * returns the count redacted so far.
+ *
+ * @param endpoint - resolved Synapse endpoint.
+ * @param logger - diagnostics sink.
+ * @param roomId - the room whose message history is cleared.
+ * @param actorToken - access token of the redacting user (the room host).
+ * @returns the number of events successfully redacted.
+ */
+export async function redactRoomMessages(
+  endpoint: MatrixEndpoint,
+  logger: AdminLogger,
+  roomId: MatrixRoomId,
+  actorToken: string,
+): Promise<number> {
+  const ids: string[] = []
+  let from: string | undefined = undefined
+  for (let page = 0; page < REDACT_MAX_PAGES; page += 1) {
+    const url = `${endpoint.baseUrl}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages`
+      + `?dir=b&limit=${REDACT_PAGE_SIZE}`
+      + (from === undefined ? '' : `&from=${encodeURIComponent(from)}`)
+    let chunk: unknown[] = []
+    let end: string | undefined = undefined
+    try {
+      const response = await fetch(url, { headers: authHeaders(actorToken) })
+      if (!response.ok) {
+        logger.warn(`[matrix] redactRoomMessages ${roomId} page ${page} -> HTTP ${response.status}: ${await bodyPreview(response)}`)
+        break
+      }
+      const data = await response.json() as { chunk?: unknown; end?: unknown }
+      chunk = Array.isArray(data.chunk) ? data.chunk : []
+      end = typeof data.end === 'string' ? data.end : undefined
+    } catch (error) {
+      logger.warn(`[matrix] redactRoomMessages ${roomId} page ${page} failed: ${String(error)}`)
+      break
+    }
+    for (const entry of chunk) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const event = entry as { type?: unknown; event_id?: unknown }
+      if (event.type === 'm.room.message' && typeof event.event_id === 'string') ids.push(event.event_id)
+    }
+    // Stop when the page was empty or the server gave no further cursor.
+    if (chunk.length === 0 || end === undefined || end === from) break
+    from = end
+  }
+
+  let redacted = 0
+  for (const eventId of ids) {
+    const txn = `dsh_clear_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+    try {
+      const response = await fetch(
+        `${endpoint.baseUrl}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}`
+        + `/redact/${encodeURIComponent(eventId)}/${encodeURIComponent(txn)}`,
+        { method: 'PUT', headers: authHeaders(actorToken), body: '{}' },
+      )
+      if (response.ok) {
+        redacted += 1
+      } else {
+        logger.warn(`[matrix] redact ${eventId} in ${roomId} -> HTTP ${response.status}: ${await bodyPreview(response)}`)
+      }
+    } catch (error) {
+      logger.warn(`[matrix] redact ${eventId} in ${roomId} failed: ${String(error)}`)
+    }
+  }
+  return redacted
+}
+
 /**
  * Sync a display name and/or avatar into a Matrix account's profile. The avatar
  * arrives as a data URI: it is uploaded to the media store to obtain an

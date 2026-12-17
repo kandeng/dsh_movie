@@ -140,6 +140,14 @@ export interface MatrixIdentity {
    * degraded/refused.
    */
   transferHost(roomId: MatrixRoomId, actingToken: string, targetUserId: MatrixUserId): Promise<MatrixUserId | null>
+  /**
+   * Clear a room's visible conversation: redact every `m.room.message` event,
+   * acting as the room HOST (brokering its token) so other members' messages
+   * are covered too. Synapse is append-only, so redaction is the only supported
+   * "clear"; clients that filter redacted events then show an empty timeline.
+   * @returns the number of events redacted; `0` when degraded or nothing to do.
+   */
+  clearRoomMessages(roomId: MatrixRoomId): Promise<number>
 }
 
 declare module '@deepseek-ai/cordis' {

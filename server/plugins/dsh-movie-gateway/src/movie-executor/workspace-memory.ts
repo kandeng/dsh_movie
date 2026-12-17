@@ -70,9 +70,10 @@ export interface ProjectState {
   /** Named entities to keep consistent (characters, places, props). */
   entities: string[]
   /**
-   * Plan-execution gate policy (host-only via `/policy`): `'ask'` (default,
-   * absent) posts the checklist + mode question per plan; `'auto'` executes
-   * immediately; `'step'` executes with per-step host approval.
+   * Plan-execution gate policy: `'ask'` (default, absent) posts the checklist +
+   * mode question per plan; `'auto'` executes immediately; `'step'` executes with
+   * per-step host approval. Read with a per-path default by the plan executor /
+   * controller; no chat command sets it any more.
    */
   actPolicy?: ActPolicy
   /**
@@ -259,6 +260,14 @@ export interface WorkspaceMemory {
   writeDialogue(roomId: string, state: DialogueState): void
   /** Drop the dialogue state (terminal cleanup). */
   clearDialogue(roomId: string): void
+  /**
+   * Full per-room session reset: drop EVERY memory sidecar (write-ahead log,
+   * project state, summary, conclusions, artifact index, open questions, plan,
+   * dialogue) plus the clarify belief card (`clarify.json`) that lives in the
+   * same `memory/` directory. Used by the host-only `/clear` chat command so
+   * the bot fully forgets the room. Degrades safely (never throws).
+   */
+  clearRoom(roomId: string): void
   /**
    * Assemble ONE bounded context blob for the router prompt: project state +
    * summary + recent conclusions + artifact refs + open questions + a recent
@@ -498,6 +507,31 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
         rmSync(join(memoryDir(roomId), 'dialogue.json'), { force: true })
       } catch {
         // Degrade-safe: a failed removal never throws into the relay path.
+      }
+    },
+
+    clearRoom(roomId: string): void {
+      const dir = memoryDir(roomId)
+      // Every sidecar this store owns, plus the clarify belief card that shares
+      // the directory (the clarify store keeps no in-memory cache, so removing
+      // the file is a full reset).
+      const files = [
+        'log.jsonl',
+        'state.json',
+        'summary.json',
+        'conclusions.json',
+        'artifact-index.json',
+        'questions.json',
+        'plan.json',
+        'dialogue.json',
+        'clarify.json',
+      ]
+      for (const file of files) {
+        try {
+          rmSync(join(dir, file), { force: true })
+        } catch {
+          // Degrade-safe: a failed removal never throws into the relay path.
+        }
       }
     },
 

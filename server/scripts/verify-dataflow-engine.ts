@@ -24,7 +24,6 @@ import { runDataflowPrompt, execRuntimeFromEnv, type DataflowJobHooks, type RunD
 import { createBadgeTracker } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/badges.ts'
 import { topoSort, topoSortGuarded } from '../plugins/dsh-movie-gateway/src/movie-executor/topo.ts'
 import { validatePromptGraph } from '../plugins/dsh-movie-gateway/src/movie-executor/validate.ts'
-import { parseDramaCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-drama.ts'
 import { compileSubroutine, checkSubroutineArity, type Subroutine } from '../plugins/dsh-movie-gateway/src/movie-executor/subroutine.ts'
 import { createSubroutineRunner } from '../plugins/dsh-movie-gateway/src/movie-executor/dataflow/subroutine-runner.ts'
 // Side-effect import: registers the built-in D4 handlers (TextInput, Cache, …).
@@ -2130,22 +2129,6 @@ async function main(): Promise<void> {
     check('T48 Storyboard fanned the 3-line shot plan into 3 frames', imageCalls === 3, `imageCalls=${String(imageCalls)}`)
     check('T48 VideoGenerator rendered one clip per frame (3)', videoCalls === 3, `videoCalls=${String(videoCalls)}`)
     check('T48 the single-slot SaveOutput fired once per clip (3)', recorder.executed.filter((node): boolean => node === '7').length === 3, JSON.stringify(recorder.executed))
-  }
-
-  // T48b — the pure `/drama` command parser: an explicit leading prefix (case-
-  // insensitive, whitespace-trimmed) with a word boundary; ordinary chat and
-  // look-alike prefixes never misfire (the whole point of an explicit trigger).
-  {
-    const knight = parseDramaCommand('/drama a knight rescues a dragon, style: watercolor')
-    check('T48b a leading /drama prefix parses the story prose', knight !== null && knight.story === 'a knight rescues a dragon, style: watercolor', JSON.stringify(knight))
-    const padded = parseDramaCommand('   /DRAMA    watercolor test   ')
-    check('T48b the prefix is case-insensitive and the prose is trimmed', padded !== null && padded.story === 'watercolor test', JSON.stringify(padded))
-    const bare = parseDramaCommand('/drama')
-    check('T48b a bare /drama prefix parses with an empty story', bare !== null && bare.story === '', JSON.stringify(bare))
-    check('T48b a look-alike prefix (/dramatic) is not a command', parseDramaCommand('/dramatic story') === null)
-    check('T48b a mid-message /drama is not a command', parseDramaCommand('hello /drama world') === null)
-    check('T48b ordinary chat is not a command', parseDramaCommand('just talking about a film') === null)
-    check('T48b an empty body is not a command', parseDramaCommand('   ') === null)
   }
 
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)

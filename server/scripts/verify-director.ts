@@ -37,7 +37,7 @@ import {
 } from '../plugins/dsh-movie-gateway/src/movie-executor/llm-text.ts'
 import type { ClassifyContext } from '../plugins/dsh-movie-gateway/src/movie-executor/conversation-controller.ts'
 import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/dsh-movie-gateway/src/canvas-agent.ts'
-import { parsePolicyCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-policy.ts'
+import { parseClearCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-clear.ts'
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
@@ -350,15 +350,27 @@ async function run(): Promise<void> {
     check('a gate-active prompt names approve/veto', gatePrompt.includes('"approve"') && gatePrompt.includes('"veto"'))
     check('a non-gate prompt omits approve/veto', !buildDirectorRouterPrompt('hi', '', false).includes('"veto"'))
 
-    process.stdout.write('\n— /policy command parser —\n')
-    check('parses /policy auto', parsePolicyCommand('/policy auto')?.verb === 'auto')
-    check('parses /policy STEP (case-insensitive)', parsePolicyCommand('  /policy STEP')?.verb === 'step')
-    check('parses /policy ask', parsePolicyCommand('/policy ask')?.verb === 'ask')
-    check('parses /policy status', parsePolicyCommand('/policy status')?.verb === 'status')
-    check('bare /policy has a null verb', parsePolicyCommand('/policy')?.verb === null)
-    check('an unknown verb has a null verb', parsePolicyCommand('/policy turbo')?.verb === null)
-    check('/policyfoo is not a command', parsePolicyCommand('/policyfoo') === null)
-    check('ordinary chat is not a command', parsePolicyCommand('what is the policy?') === null)
+    process.stdout.write('\n— /clear + /clean command parser —\n')
+    check('parses /clear', parseClearCommand('/clear')?.spelling === '/clear')
+    check('parses /clean', parseClearCommand('/clean')?.spelling === '/clean')
+    check('parses /CLEAR (case-insensitive)', parseClearCommand('  /CLEAR')?.spelling === '/clear')
+    check('parses /ClEaN (mixed case)', parseClearCommand('/ClEaN')?.spelling === '/clean')
+    check('trailing args are ignored', parseClearCommand('/clear everything now')?.spelling === '/clear')
+    check('/clearly is not a command', parseClearCommand('/clearly wrong') === null)
+    check('a mid-message /clear is not a command', parseClearCommand('please /clear this') === null)
+    check('ordinary chat is not a clear command', parseClearCommand('let us clear this up') === null)
+    check('an empty body is not a clear command', parseClearCommand('   ') === null)
+
+    process.stdout.write('\n— workspace memory clearRoom (full forget) —\n')
+    const clearRoom = '!verify-clear:localhost'
+    memory.putState(clearRoom, { story: 'a storm at sea', style: 'noir', shotCount: 2 })
+    memory.writePlan(clearRoom, makeRecord({ goal: 'a pending plan', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
+    check('state is present before clearRoom', memory.getState(clearRoom).story === 'a storm at sea')
+    check('plan is present before clearRoom', memory.readPlan(clearRoom) !== null)
+    memory.clearRoom(clearRoom)
+    check('clearRoom wipes the project state', memory.getState(clearRoom).story === '')
+    check('clearRoom drops the plan record', memory.readPlan(clearRoom) === null)
+    check('clearRoom is idempotent (a second call never throws)', (() => { try { memory.clearRoom(clearRoom); return true } catch { return false } })())
 
     process.stdout.write('\n— planner output validators —\n')
     const directOut = validatePlannerOutput({ mode: 'direct', ops: [{ op: 'view.fit', payload: {} }] })

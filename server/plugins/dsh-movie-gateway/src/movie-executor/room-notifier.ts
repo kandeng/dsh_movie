@@ -173,8 +173,8 @@ export interface RoomNotifier {
    */
   narrateTxn(roomId: string, summary: string): Promise<void>
   /**
-   * Post a plain narration line into the room (slice-1 chat-drama). Unlike
-   * {@link narrateTxn} this carries NO system sentinel, so it renders as an
+   * Post a plain narration line into the room. Unlike {@link narrateTxn} this
+   * carries NO system sentinel, so it renders as an
    * ordinary bot message the user reads as progress / result chatter.
    * @param roomId - the room to post into (empty → log-only degrade).
    * @param body - the message text (empty → no-op).
@@ -394,7 +394,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     },
     async postText(roomId: string, body: string): Promise<void> {
       if (body === '') return
-      await post(roomId, body, 'chat-drama narration (slice 1)')
+      await post(roomId, body, 'plain narration')
     },
     async postMention(roomId: string, body: string, mxids: readonly string[]): Promise<void> {
       if (body === '') return

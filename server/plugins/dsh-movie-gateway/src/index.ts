@@ -143,29 +143,6 @@ export function canvasD7Enabled(serverRoot: string): boolean {
 }
 
 /**
- * Slice-1 chat-driven drama switch, ON by default.
- *
- * A deterministic `/drama <story>` command materializes the short-drama graph,
- * commits it to the room workspace, executes it, and narrates results back to the
- * room. Unlike D7's free-form intent miner it has NO misclassification surface
- * (ordinary chat never starts with `/drama`), so it is safe to leave on. Set
- * `MOVIE_CHAT_DRAMA=0` (live env or `server/.env`) to disable the listener.
- *
- * The name deliberately avoids the `DSH_` prefix for the same reason as
- * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
- * a `DSH_*` var, so a `DSH_`-prefixed switch documented as a `server/.env` entry
- * would stop the gateway from booting at all.
- *
- * @param serverRoot - absolute path to the `server/` directory.
- * @returns true unless the switch is explicitly disabled.
- */
-export function chatDramaEnabled(serverRoot: string): boolean {
-  const raw = readEnvVar(serverRoot, 'MOVIE_CHAT_DRAMA').toLowerCase()
-  if (raw === '') return true
-  return !(raw === '0' || raw === 'false' || raw === 'no' || raw === 'off')
-}
-
-/**
  * Master switch for the conversational AI voice, OFF by default.
  *
  * ONE switch arms the whole precedence ladder of room "voices" — the slice-2
@@ -177,9 +154,8 @@ export function chatDramaEnabled(serverRoot: string): boolean {
  * loses no capability. When ON (and the text seam is present) the best-available
  * voice OWNS the room reply (the matrix-chat generic auto-reply must be off to
  * avoid a double voice) and drives the graph from free-form chatter; the D7 miner
- * and the slice-1 `/drama` listener are suppressed while a voice is armed. When
- * OFF there is no conversational voice; the deterministic `/drama` command and
- * the Studio Run button remain available.
+ * is suppressed while a voice is armed. When OFF there is no conversational
+ * voice; the Studio Run button remains available.
  *
  * The name deliberately avoids the `DSH_` prefix for the same reason as
  * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
@@ -356,20 +332,10 @@ export function apply(ctx: Context, config: Config): void {
       bailianKey === '' ? 'missing' : 'set',
       subagents === undefined ? 'missing' : 'present',
     )
-    // Slice-1 chat-driven drama: an explicit `/drama <story>` command builds +
-    // runs the short-drama graph and narrates back to the room. Default ON (an
-    // explicit prefix has no misclassification surface); state the decision once
-    // at boot on stdout for operability.
-    const chatDramaSwitch = chatDramaEnabled(serverRoot)
-    console.log(
-      '[movie-gateway] chat-drama /drama command %s (switch=%s)',
-      chatDramaSwitch ? 'armed' : 'OFF',
-      chatDramaSwitch ? 'on' : 'off',
-    )
     // Conversational AI voice master switch: arms the whole precedence ladder
     // (clarify > conversation controller > director; the gateway picks the
     // topmost whose seam is wired). OFF by default; mutually exclusive with
-    // D7 + slice-1 /drama (both suppressed while a voice is armed). The memory
+    // D7 (suppressed while a voice is armed). The memory
     // store is cheap to build, so it is constructed unconditionally and only
     // injected when the voice is fully armed below.
     const aiVoiceSwitch = aiVoiceEnabled(serverRoot)
@@ -700,15 +666,12 @@ export function apply(ctx: Context, config: Config): void {
         ...(llmText === undefined || !d7Switch ? {} : { intentMiner: llmText }),
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
-        // Slice-1 chat-driven drama listener gate (independent of D7 above; an
-        // explicit `/drama` prefix has no misclassification surface, default ON).
-        chatDrama: chatDramaSwitch,
         // Conversational AI voice gate: arm the WHOLE precedence ladder (director
         // + controller + clarify) ONLY when the master switch is on AND the real
         // router exists; the gateway then selects the topmost voice whose seam is
         // wired (clarify > controller > director). With any piece absent nothing
-        // is injected, so the gateway never registers a voice listener and D7 +
-        // /drama keep their own behavior (a voice never silently mutes the room).
+        // is injected, so the gateway never registers a voice listener and D7
+        // keeps its own behavior (a voice never silently mutes the room).
         ...(aiVoiceSwitch && llmText !== undefined
           ? { conversationalDirector: true, conversationController: true, clarifyController: true, memory, router: llmText, reportRouterReachability }
           : {}),

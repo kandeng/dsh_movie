@@ -27,6 +27,7 @@ import {
   ensureUser,
   hostFromPowerLevels,
   passwordLogin,
+  redactRoomMessages,
   roomCreator,
   roomMembers,
   roomPowerLevels,
@@ -260,6 +261,18 @@ export function apply(ctx: Context, config: Config): void {
       if (endpoint === null) return null
       const next = await setRoomHostAs(endpoint, ctx.logger, roomId, actingToken, targetUserId)
       return next === '' ? null : next
+    },
+
+    async clearRoomMessages(roomId: MatrixRoomId): Promise<number> {
+      const endpoint = await resolveEndpoint()
+      if (endpoint === null) return 0
+      // Redact AS the room host: only a redact-power holder (the host seat) can
+      // erase other members' messages, and the host's token is brokerable here.
+      const host = await resolveHost(endpoint, roomId)
+      if (host === '') return 0
+      const creds = await adminBrokerToken(endpoint, ctx.logger, host)
+      if (creds === null) return 0
+      return redactRoomMessages(endpoint, ctx.logger, roomId, creds.accessToken)
     },
   }
 

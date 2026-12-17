@@ -320,7 +320,7 @@ export function materializeMoviePipeline(seed: { story: string; maxShots?: numbe
   const nodes: WorkflowNode[] = []
   for (const spec of specs) {
     const schema = SCHEMA_BY_TYPE.get(spec.classType)
-    if (schema === undefined) throw new Error(`chat-drama graph references unknown class_type ${spec.classType}`)
+    if (schema === undefined) throw new Error(`movie pipeline graph references unknown class_type ${spec.classType}`)
     const widgets = seedWidgets(schema, spec.widgets)
     prompt[String(spec.id)] = {
       class_type: spec.classType,
@@ -344,7 +344,7 @@ export function materializeMoviePipeline(seed: { story: string; maxShots?: numbe
     const schema = SCHEMA_BY_TYPE.get(target.class_type) as MovieNodeSchema
     const slot = schema.inputs[link.toSlot]
     if (slot === undefined) {
-      throw new Error(`chat-drama link ${link.id} targets an out-of-range slot on ${schema.classType}`)
+      throw new Error(`movie pipeline link ${link.id} targets an out-of-range slot on ${schema.classType}`)
     }
     target.inputs[slot.name] = [String(link.from), link.fromSlot]
   }
