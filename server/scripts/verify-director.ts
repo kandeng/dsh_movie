@@ -18,7 +18,7 @@
  *    `buildConsumerClassifierPrompt`): the six turn kinds, slot-value
  *    extraction, fence/prose tolerance, degrade-to-`chatter`, and the
  *    dialogue/gate/checkpoint state + template slot schema in the prompt;
- *  - the `MOVIE_DIRECTOR` env switch (`directorEnabled`) defaults OFF.
+ *  - the `MOVIE_AI_VOICE` master switch (`aiVoiceEnabled`) defaults OFF.
  *
  * Run from the `server/` directory:
  *   npx tsx scripts/verify-director.ts
@@ -41,7 +41,7 @@ import { parsePolicyCommand } from '../plugins/dsh-movie-gateway/src/movie-execu
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
-import { directorEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
+import { aiVoiceEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
 
 let failures = 0
 function check(label: string, ok: boolean, detail = ''): void {
@@ -317,22 +317,22 @@ async function run(): Promise<void> {
     check('the directive keeps English jargon allowed', localizedPrompt.includes('keep the term in English'))
     check('no locale keeps the historical user-language rule', cPrompt.includes('in the user language') && !cPrompt.includes('OUTPUT LANGUAGE'))
 
-    process.stdout.write('\n— MOVIE_DIRECTOR env switch —\n')
-    const saved = process.env['MOVIE_DIRECTOR']
+    process.stdout.write('\n— MOVIE_AI_VOICE master switch —\n')
+    const saved = process.env['MOVIE_AI_VOICE']
     try {
-      delete process.env['MOVIE_DIRECTOR']
-      check('director is OFF by default', directorEnabled(envRoot) === false)
-      process.env['MOVIE_DIRECTOR'] = '1'
-      check('MOVIE_DIRECTOR=1 arms it', directorEnabled(envRoot) === true)
-      process.env['MOVIE_DIRECTOR'] = 'on'
-      check('MOVIE_DIRECTOR=on arms it', directorEnabled(envRoot) === true)
-      process.env['MOVIE_DIRECTOR'] = '0'
-      check('MOVIE_DIRECTOR=0 keeps it off', directorEnabled(envRoot) === false)
-      process.env['MOVIE_DIRECTOR'] = 'off'
-      check('MOVIE_DIRECTOR=off keeps it off', directorEnabled(envRoot) === false)
+      delete process.env['MOVIE_AI_VOICE']
+      check('the AI voice is OFF by default', aiVoiceEnabled(envRoot) === false)
+      process.env['MOVIE_AI_VOICE'] = '1'
+      check('MOVIE_AI_VOICE=1 arms it', aiVoiceEnabled(envRoot) === true)
+      process.env['MOVIE_AI_VOICE'] = 'on'
+      check('MOVIE_AI_VOICE=on arms it', aiVoiceEnabled(envRoot) === true)
+      process.env['MOVIE_AI_VOICE'] = '0'
+      check('MOVIE_AI_VOICE=0 keeps it off', aiVoiceEnabled(envRoot) === false)
+      process.env['MOVIE_AI_VOICE'] = 'off'
+      check('MOVIE_AI_VOICE=off keeps it off', aiVoiceEnabled(envRoot) === false)
     } finally {
-      if (saved === undefined) delete process.env['MOVIE_DIRECTOR']
-      else process.env['MOVIE_DIRECTOR'] = saved
+      if (saved === undefined) delete process.env['MOVIE_AI_VOICE']
+      else process.env['MOVIE_AI_VOICE'] = saved
     }
 
     process.stdout.write('\n— router reply parser: gate approve/veto —\n')

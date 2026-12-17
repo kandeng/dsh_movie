@@ -166,16 +166,20 @@ export function chatDramaEnabled(serverRoot: string): boolean {
 }
 
 /**
- * Slice-2 conversational director switch, OFF by default.
+ * Master switch for the conversational AI voice, OFF by default.
  *
- * Generalizes the binary D7 intent miner into a single room "voice" that reads
- * each turn and routes it to one of four actions — stay silent, answer, ask a
- * clarifying question, or act on the canvas graph — backed by the per-room
- * session memory sidecar. Because it OWNS the room reply (the matrix-chat
- * generic auto-reply must be off to avoid a double voice) and drives the graph
- * from free-form chatter, it is opt-in: set `MOVIE_DIRECTOR=ON` (live env or
- * `server/.env`) to arm it. It is mutually exclusive with the D7 miner and the
- * slice-1 `/drama` listener — the gateway suppresses both while it is armed.
+ * ONE switch arms the whole precedence ladder of room "voices" — the slice-2
+ * conversational director, the Phase-9 consumer conversation controller, and the
+ * general clarification controller. They are mutually exclusive at runtime (the
+ * gateway selects the topmost whose seam is wired: clarify > controller >
+ * director), so arming them individually only ever changed WHICH one spoke,
+ * never whether the room had an AI voice at all; a single master switch therefore
+ * loses no capability. When ON (and the text seam is present) the best-available
+ * voice OWNS the room reply (the matrix-chat generic auto-reply must be off to
+ * avoid a double voice) and drives the graph from free-form chatter; the D7 miner
+ * and the slice-1 `/drama` listener are suppressed while a voice is armed. When
+ * OFF there is no conversational voice; the deterministic `/drama` command and
+ * the Studio Run button remain available.
  *
  * The name deliberately avoids the `DSH_` prefix for the same reason as
  * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
@@ -185,22 +189,8 @@ export function chatDramaEnabled(serverRoot: string): boolean {
  * @param serverRoot - absolute path to the `server/` directory.
  * @returns true only when the switch is explicitly enabled.
  */
-export function directorEnabled(serverRoot: string): boolean {
-  const raw = readEnvVar(serverRoot, 'MOVIE_DIRECTOR').toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
-}
-
-/**
- * Phase-9: whether the CONSUMER conversation controller is armed via
- * `MOVIE_CONVERSATION_CONTROLLER` (default OFF). When ON (and the text seam is
- * present) it supersedes the slice-2 director message path: a template-first ECA
- * rule table decides when to say what, plus proactive timer/graph turns. Uses the
- * `MOVIE_` prefix for the same `DSH_*` boot-throw reason as {@link directorEnabled}.
- * @param serverRoot - absolute path to the `server/` directory.
- * @returns true only when the switch is explicitly enabled.
- */
-export function conversationControllerEnabled(serverRoot: string): boolean {
-  const raw = readEnvVar(serverRoot, 'MOVIE_CONVERSATION_CONTROLLER').toLowerCase()
+export function aiVoiceEnabled(serverRoot: string): boolean {
+  const raw = readEnvVar(serverRoot, 'MOVIE_AI_VOICE').toLowerCase()
   return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
 }
 
@@ -376,15 +366,13 @@ export function apply(ctx: Context, config: Config): void {
       chatDramaSwitch ? 'armed' : 'OFF',
       chatDramaSwitch ? 'on' : 'off',
     )
-    // Slice-2 conversational director: a single room "voice" routing each turn
-    // to silent/answer/ask/act, backed by the per-room session memory sidecar
-    // (`<workspace>/room-<id>/memory`). OFF by default; mutually exclusive with
-    // D7 + slice-1 /drama (both suppressed while it is armed). The memory store
-    // is cheap to build, so it is constructed unconditionally and only injected
-    // when the director is fully armed below.
-    const directorSwitch = directorEnabled(serverRoot)
-    // Phase-9 consumer controller switch (supersedes the director message path).
-    const controllerSwitch = conversationControllerEnabled(serverRoot)
+    // Conversational AI voice master switch: arms the whole precedence ladder
+    // (clarify > conversation controller > director; the gateway picks the
+    // topmost whose seam is wired). OFF by default; mutually exclusive with
+    // D7 + slice-1 /drama (both suppressed while a voice is armed). The memory
+    // store is cheap to build, so it is constructed unconditionally and only
+    // injected when the voice is fully armed below.
+    const aiVoiceSwitch = aiVoiceEnabled(serverRoot)
     const memory = createWorkspaceMemory(workspaceRoot)
     // The real text seam activates only with BOTH the subagent runtime and
     // a Bailian key; without either the adapters fall back to their honest canned
@@ -409,19 +397,13 @@ export function apply(ctx: Context, config: Config): void {
     // real text seam (subagents + Bailian key) present to route turns; state the
     // arm decision once at boot on stdout for operability.
     console.log(
-      '[movie-gateway] conversational director %s (switch=%s, router=%s)',
-      !directorSwitch || llmText === undefined ? 'OFF' : 'armed',
-      directorSwitch ? 'on' : 'off',
+      '[movie-gateway] AI voice %s (switch=%s, router=%s)',
+      !aiVoiceSwitch || llmText === undefined ? 'OFF' : 'armed',
+      aiVoiceSwitch ? 'on' : 'off',
       llmText === undefined ? 'missing' : 'present',
     )
-    console.log(
-      '[movie-gateway] conversation controller %s (switch=%s, router=%s)',
-      !controllerSwitch || llmText === undefined ? 'OFF' : 'armed',
-      controllerSwitch ? 'on' : 'off',
-      llmText === undefined ? 'missing' : 'present',
-    )
-    if ((directorSwitch || controllerSwitch) && llmText !== undefined) {
-      ctx.logger.warn('[movie-gateway] %s OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice', controllerSwitch ? 'conversation controller' : 'conversational director')
+    if (aiVoiceSwitch && llmText !== undefined) {
+      ctx.logger.warn('[movie-gateway] the AI voice OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice')
     }
     const videoConfig = videoConfigFromEnv(bailianEnv)
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
@@ -467,8 +449,20 @@ export function apply(ctx: Context, config: Config): void {
       bailianImage: bailianImageProvider !== undefined,
       comfyConfigured: comfyProvider !== undefined,
     }
+    // Deployment-wide default model per modality (DSH_IMAGE_MODEL /
+    // DSH_VIDEO_MODEL / DSH_TTS_MODEL, exported by start.sh from comfy.env).
+    // backendForModel treats an EMPTY pin as "ComfyUI first", which would send
+    // pin-less generator nodes to the GPU engine even when a Bailian default is
+    // configured; substituting the default pin here makes the configured default
+    // actually select its Bailian leg (and keeps the pre-run ComfyUI health gate
+    // from blocking graphs whose generators all ride Bailian).
+    const DEFAULT_PIN_OF_MODALITY: Readonly<Record<RoutableModality, string | undefined>> = {
+      image: bailianImageConfig?.model.trim() || undefined,
+      video: videoConfig?.model.trim() || undefined,
+      audio: ttsConfig?.defaultModel.trim() || undefined,
+    }
     const resolveModel = (pin: string | undefined, modality: RoutableModality): BackendFamily | undefined =>
-      backendForModel(pin, modality, resolveOpts)
+      backendForModel(pin?.trim() || DEFAULT_PIN_OF_MODALITY[modality], modality, resolveOpts)
     // Route functional generators (D15 + P8 D2) by class AND by the node's
     // configured model pin: `image`/`video`/`audio` are the ComfyUI legs,
     // `bailianVideo`/`bailianTts` the Bailian legs a pin can select. `resolve`
@@ -709,18 +703,15 @@ export function apply(ctx: Context, config: Config): void {
         // Slice-1 chat-driven drama listener gate (independent of D7 above; an
         // explicit `/drama` prefix has no misclassification surface, default ON).
         chatDrama: chatDramaSwitch,
-        // Slice-2 conversational director gate: inject the memory sidecar + the
-        // text seam as the 4-way router ONLY when the switch is on AND the real
-        // router exists. With any piece absent nothing is injected, so the
-        // gateway never registers the director listener and D7 + /drama keep
-        // their own behavior (the director never silently mutes the room).
-        ...(directorSwitch && llmText !== undefined ? { conversationalDirector: true, memory, router: llmText, reportRouterReachability } : {}),
-        // Phase-9 consumer controller gate: inject the memory sidecar + the text
-        // seam (as the classifyTurn-capable router) ONLY when the switch is on AND
-        // the real router exists. It supersedes the director message path in the
-        // gateway, so with any piece absent nothing is injected and today's
-        // behavior is unchanged.
-        ...(controllerSwitch && llmText !== undefined ? { conversationController: true, memory, router: llmText, reportRouterReachability } : {}),
+        // Conversational AI voice gate: arm the WHOLE precedence ladder (director
+        // + controller + clarify) ONLY when the master switch is on AND the real
+        // router exists; the gateway then selects the topmost voice whose seam is
+        // wired (clarify > controller > director). With any piece absent nothing
+        // is injected, so the gateway never registers a voice listener and D7 +
+        // /drama keep their own behavior (a voice never silently mutes the room).
+        ...(aiVoiceSwitch && llmText !== undefined
+          ? { conversationalDirector: true, conversationController: true, clarifyController: true, memory, router: llmText, reportRouterReachability }
+          : {}),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
         // Audio Generator editor 试听: wire the audition seam only when a
         // Bailian TTS key is configured (ttsConfig present); otherwise the
@@ -738,7 +729,7 @@ export function apply(ctx: Context, config: Config): void {
       // or is unreachable (the gateway feeds reachability back through
       // reportRouterReachability). Event-driven, no polling and no boot broadcast,
       // so idle rooms stay quiet. Only when armed.
-      if ((directorSwitch || controllerSwitch) && llmText !== undefined) {
+      if (aiVoiceSwitch && llmText !== undefined) {
         offStatus = ctx.on('matrix/room-message', (message): void => { onRoomMessageStatus(message.roomId) })
         void warmUpRouter(llmText).catch((error: unknown): void => {
           console.warn('[movie-gateway] director router warm-up failed: %s', String(error))

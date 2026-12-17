@@ -369,7 +369,7 @@ graph LR
 
 ## 10. Conversation controller & graph builder facade (Phase 9)
 
-Phase 9 targets a **non-professional user chatting from a phone** (WeChat/Telegram-style) who rarely or never opens the canvas. The canvas graph stays the executable projection of intent (§8.6), but the *conversation* becomes the primary surface. The design question is **“when to say what”** — and the answer is a deterministic decision core, not a freer-wheeling LLM. The whole path is opt-in behind `MOVIE_CONVERSATION_CONTROLLER` (default off), so the shipped director behaviour (§8.1, §8.6) is unchanged until the switch is enabled.
+Phase 9 targets a **non-professional user chatting from a phone** (WeChat/Telegram-style) who rarely or never opens the canvas. The canvas graph stays the executable projection of intent (§8.6), but the *conversation* becomes the primary surface. The design question is **“when to say what”** — and the answer is a deterministic decision core, not a freer-wheeling LLM. The whole path is opt-in behind the `MOVIE_AI_VOICE` master switch (default off), so the shipped director behaviour (§8.1, §8.6) is unchanged until the switch is enabled.
 
 ### 10.1 The ECA rule table: “LLM proposes, template state disposes”
 

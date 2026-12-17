@@ -1,0 +1,218 @@
+/**
+ * The clarify controller's voice (Tasks 4 + 6 + 7 rendering).
+ *
+ * Every outbound line is a pure function of the card/schema/action, localized
+ * through `bot-i18n.t(locale, key, ...args)` with canonical-English keys. The
+ * en catalog is the identity mapping with per-key English fallback, so these
+ * keys need ZERO catalog edits for P0 — other locales fall back to English per
+ * key until translated.
+ *
+ * Question labels and option ids coming from the family schema are themselves
+ * canonical-English keys and go through `t()` too, so a translated catalog can
+ * localize the whole questionnaire without touching the schema files.
+ *
+ * @module dsh-movie-gateway/movie-executor/clarify/render
+ */
+
+import { t } from '../bot-i18n.ts'
+import type { CommitResult } from './belief.ts'
+import type { FamilySchema, RequiredModality } from './family-schema.ts'
+
+/** Render a numbered option list (1-based) under a question line. */
+function numbered(question: string, options: readonly string[], locale: string): string {
+  return [question, ...options.map((option, index): string => `${index + 1}. ${t(locale, option)}`)].join('\n')
+}
+
+/**
+ * The forced-choice ask (Task 4): the question plus every live option
+ * numbered, inviting a bare number reply.
+ * @param schema - the active family schema.
+ * @param questionId - the axis being asked.
+ * @param options - the live option list (schema + custom).
+ * @param locale - the room locale.
+ * @returns the ask text.
+ */
+export function renderChoiceAsk(schema: FamilySchema, questionId: string, options: readonly string[], locale: string): string {
+  const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
+  const label = t(locale, question?.label ?? questionId)
+  return numbered(label, options, locale)
+}
+
+/**
+ * The contrastive-preview ask (Task 4): two stills are posted right after this
+ * line, so the text only frames the choice ("1 = …, 2 = …").
+ * @param schema - the active family schema.
+ * @param questionId - the axis being asked.
+ * @param options - the two contrasted options.
+ * @param locale - the room locale.
+ * @returns the caption text.
+ */
+export function renderContrastAsk(schema: FamilySchema, questionId: string, options: readonly [string, string], locale: string): string {
+  void schema
+  void questionId
+  return [
+    t(locale, 'I made two quick previews so you can just look:'),
+    `1. ${t(locale, options[0])}`,
+    `2. ${t(locale, options[1])}`,
+    t(locale, 'Which one feels right — 1 or 2? (reply with a number)'),
+  ].join('\n')
+}
+
+/**
+ * The text-only fallback caption when still generation failed: the contrast is
+ * described in words instead of shown.
+ * @param schema - the active family schema.
+ * @param questionId - the axis being asked.
+ * @param options - the two contrasted options.
+ * @param locale - the room locale.
+ * @returns the degraded ask text.
+ */
+export function renderContrastFallback(schema: FamilySchema, questionId: string, options: readonly [string, string], locale: string): string {
+  return renderChoiceAsk(schema, questionId, options, locale)
+}
+
+/**
+ * The open-axis ask (Task 4): one short, easy-to-answer invitation.
+ * @param schema - the active family schema.
+ * @param questionId - the axis being asked.
+ * @param locale - the room locale.
+ * @returns the ask text.
+ */
+export function renderOpenAsk(schema: FamilySchema, questionId: string, locale: string): string {
+  const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
+  const label = t(locale, question?.label ?? questionId)
+  return `${label}\n${t(locale, 'A sentence or two is plenty — I will take it from there.')}`
+}
+
+/**
+ * The draft-plan packet (Task 4): the drafted outlines numbered for a bare
+ * number pick, plus the escape hatch to refine instead.
+ * @param outlines - the drafted outline candidates (1–3).
+ * @param locale - the room locale.
+ * @returns the packet text.
+ */
+export function renderOutlinePacket(outlines: readonly string[], locale: string): string {
+  return numbered(t(locale, 'Here is your story sketched out — which version should I film?'), outlines, locale) +
+    `\n${t(locale, 'Or tell me what to change and I will redraft.')}`
+}
+
+/**
+ * The outline draft-failure line: keep the conversation moving with the plain
+ * open ask instead of stalling on a silent LLM failure.
+ * @param locale - the room locale.
+ * @returns the fallback text.
+ */
+export function renderDraftFailed(locale: string): string {
+  return t(locale, 'I could not sketch your story just now — tell me a bit more about it and I will try again.')
+}
+
+/**
+ * The honest decline (Task 5): a missing capability is named plainly, followed
+ * by the capability menu.
+ * @param missing - the unavailable modalities.
+ * @param menu - the pre-rendered capability menu (menuQuestion).
+ * @param locale - the room locale.
+ * @returns the decline text.
+ */
+export function renderDecline(missing: readonly RequiredModality[], menu: string, locale: string): string {
+  const named = missing.map((modality): string => t(locale, modality)).join(', ')
+  return `${t(locale, 'I cannot make that yet — the {0} capability is not available right now.', named)}\n${menu}`
+}
+
+/**
+ * The universal-family decline (no pipeline for this goal kind): honest +
+ * menu, with no assumption manifest (nothing was ever going to run).
+ * @param menu - the pre-rendered capability menu.
+ * @param locale - the room locale.
+ * @returns the decline text.
+ */
+export function renderUniversalDecline(menu: string, locale: string): string {
+  return `${t(locale, 'I understand what you are after, but I cannot make that kind of thing yet.')}\n${menu}`
+}
+
+/**
+ * The commit message (Task 6): the assumption manifest in the open — every
+ * answer, the agent-assumed subset flagged with "tell me if that is wrong",
+ * then the hand-off to the host-gated plan approval.
+ * @param schema - the active family schema.
+ * @param commit - the collapsed card.
+ * @param mode - the recommended execution mode.
+ * @param locale - the room locale.
+ * @returns the manifest text.
+ */
+export function renderCommitManifest(schema: FamilySchema, commit: CommitResult, mode: 'auto' | 'step', locale: string): string {
+  void schema
+  const lines: string[] = [t(locale, 'Here is what I understood — tell me if anything is wrong:')]
+  for (const answer of commit.answers) {
+    const label = t(locale, answer.label)
+    const value = answer.value === '' ? t(locale, '(left open)') : t(locale, answer.value)
+    const mark = answer.route === 'agent' && answer.value !== '' ? ` ${t(locale, '(my guess)')}` : ''
+    lines.push(`- ${label}: ${value}${mark}`)
+  }
+  if (commit.assumptions.length === 0) {
+    lines.push(t(locale, 'Everything above came from you.'))
+  } else {
+    lines.push(
+      t(
+        locale,
+        'I filled the items marked "(my guess)" myself — say the word and I will change any of them.',
+      ),
+    )
+  }
+  lines.push(
+    mode === 'auto'
+      ? t(locale, 'I am confident enough to run this start to finish on my own. Approve below and I will begin.')
+      : t(locale, 'I will check with you at each step. Approve below and I will begin.'),
+  )
+  return lines.join('\n')
+}
+
+/**
+ * The commit line for the universal family: no manifest (nothing ran), just
+ * the honest decline + menu.
+ * @param menu - the pre-rendered capability menu.
+ * @param locale - the room locale.
+ * @returns the text.
+ */
+export function renderUniversalCommit(menu: string, locale: string): string {
+  return renderUniversalDecline(menu, locale)
+}
+
+/**
+ * The silence nudge (Task 7): one gentle re-ask of the pending question.
+ * @param locale - the room locale.
+ * @returns the nudge text.
+ */
+export function renderNudge(locale: string): string {
+  return t(locale, 'Still there? Just reply with a number or a word — or say "skip" and I will decide for you.')
+}
+
+/**
+ * The force-commit line (Task 7): after a second silence the bot stops asking
+ * and hands a step-mode plan to the host instead of looping.
+ * @param locale - the room locale.
+ * @returns the text.
+ */
+export function renderForceCommit(locale: string): string {
+  return t(locale, 'No reply for a while, so I prepared everything with my own choices — nothing will run until you approve it below.')
+}
+
+/** The execution heartbeat line while a committed plan runs. */
+export function renderHeartbeat(locale: string): string {
+  return t(locale, 'Still working on it — I will let you know the moment there is something to show.')
+}
+
+/** The all-done line when the committed run succeeds. */
+export function renderDone(locale: string): string {
+  return t(locale, 'All done — your work is posted above.')
+}
+
+/** The node-error report line (mirrors the classic controller's recovery voice). */
+export function renderNodeError(nodeLabel: string, message: string, locale: string): string {
+  return t(locale, 'Something went wrong while making "{0}" ({1}). I will pick it back up — tell me if you want changes.', nodeLabel, message)
+}
+
+/** The run-error report line. */
+export function renderRunError(message: string, locale: string): string {
+  return t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message)
+}

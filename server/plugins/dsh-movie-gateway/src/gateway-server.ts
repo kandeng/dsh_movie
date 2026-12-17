@@ -94,6 +94,9 @@ import {
   type ClassifyContext,
   type TurnClassification,
 } from './movie-executor/conversation-controller.ts'
+import { ClarifyController } from './movie-executor/clarify/controller.ts'
+import { createClarifyStore } from './movie-executor/clarify/store.ts'
+import { loadFamilySchemas } from './movie-executor/clarify/family-schema.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
 import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
 import type { JobId, JobRegistry } from '@deepseek-ai/dsh-jobs'
@@ -229,8 +232,8 @@ export interface GatewayServerDeps {
    */
   chatDrama?: boolean | undefined
   /**
-   * Optional slice-2 conversational director switch (`MOVIE_DIRECTOR`, default
-   * OFF). When true the gateway registers a UNIFIED `matrix/room-message`
+   * Optional slice-2 conversational director layer of the AI voice ladder
+   * (`MOVIE_AI_VOICE` master switch, default OFF). When true the gateway registers a UNIFIED `matrix/room-message`
    * listener that routes each message to silent/answer/ask/act using the
    * per-room session memory + the router seam, and REPLACES the D7 miner and
    * chat-drama listeners (mutually exclusive, so a message is never handled
@@ -247,6 +250,17 @@ export interface GatewayServerDeps {
    * listeners are suppressed so a message is never handled twice).
    */
   conversationController?: boolean | undefined
+  /**
+   * General clarification controller layer of the AI voice ladder
+   * (`MOVIE_AI_VOICE` master switch, default OFF). When true the gateway arms the belief-card {@link ClarifyController}
+   * INSTEAD of the classic Phase-9 controller: a menu-first, schema-driven
+   * questionnaire that commits through the same host-gated plan approval.
+   * Requires {@link GatewayServerDeps.memory}, a {@link GatewayServerDeps.router}
+   * exposing `clarifyTurn`, and the plan executor; takes precedence over
+   * {@link GatewayServerDeps.conversationController} when both are armed. Absent/
+   * false → the classic controller path is unchanged.
+   */
+  clarifyController?: boolean | undefined
   /** Optional slice-2 per-room session memory store (`room-<id>/memory/`). */
   memory?: WorkspaceMemory | undefined
   /** Optional slice-2 director router + memory summarizer seam. */
@@ -354,6 +368,13 @@ export interface DirectorRouter {
    * vocabulary + extracted slot values. `LlmTextAgent.classifyTurn` satisfies it.
    */
   classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification>
+  /**
+   * General clarification controller seam: run ONE pre-built clarify prompt
+   * (belief-update classification or outline drafting) and return its raw text.
+   * Optional — only the clarify controller needs it; `LlmTextAgent.clarifyTurn`
+   * satisfies it. Absent → the clarify controller is not constructed.
+   */
+  clarifyTurn?(prompt: string, label: string): Promise<string>
 }
 
 /**
@@ -559,7 +580,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, conversationController, memory, router, reportRouterReachability } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, chatDrama, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -645,33 +666,74 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // a message is never handled twice. It reuses `notifier` (postText), the plan
   // executor (ACT + gate delegation, its OWN queue — D10), and a thin committer
   // over `putGraph` + `broadcastWatch` (the same txn/fanout the ACT path uses).
+  // A thin graph-committer over `putGraph` + `broadcastWatch` (the same txn/fanout
+  // the ACT path uses). Shared by BOTH the classic controller and the clarify
+  // controller so a commit fans out to watchers identically.
+  const controllerCommitter = {
+    commitGraph: async (
+      roomId: string,
+      author: MatrixUserId,
+      graph: WorkflowGraph,
+      message: string,
+    ): Promise<{ committed: boolean; rev: number | undefined }> => {
+      const head = workflowStore.getHead(roomId)
+      const commit = workflowStore.putGraph(roomId, graph, author, head?.rev, message)
+      if (!commit.ok) {
+        logger.warn('[movie-gateway] controller commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+        return { committed: false, rev: undefined }
+      }
+      broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
+      return { committed: true, rev: commit.record.rev }
+    },
+  }
   const controller = conversationController === true && memory !== undefined && router !== undefined && planExecutor !== undefined
     ? new ConversationController({
         memory,
         notifier,
         executor: planExecutor,
-        committer: {
-          commitGraph: async (
-            roomId: string,
-            author: MatrixUserId,
-            graph: WorkflowGraph,
-            message: string,
-          ): Promise<{ committed: boolean; rev: number | undefined }> => {
-            const head = workflowStore.getHead(roomId)
-            const commit = workflowStore.putGraph(roomId, graph, author, head?.rev, message)
-            if (!commit.ok) {
-              logger.warn('[movie-gateway] controller commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
-              return { committed: false, rev: undefined }
-            }
-            broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: author })
-            return { committed: true, rev: commit.record.rev }
-          },
-        },
+        committer: controllerCommitter,
         classify: (utterance: string, context: ClassifyContext): Promise<TurnClassification> => router.classifyTurn(utterance, context),
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         logger,
       })
     : undefined
+  // ── General clarification controller (belief-card questionnaire) ──
+  // Constructed only when its switch is armed AND the full seam is wired (memory
+  // + a `clarifyTurn`-capable router + the plan executor). It takes precedence
+  // over the classic controller (`conversation = clarify ?? controller` below),
+  // reuses the SAME committer/executor/notifier, and adds a stills leg (the media
+  // provider + matrix media posting) for contrastive previews. Family schemas are
+  // loaded + validated once at boot; validation failures are logged operator-
+  // visible but never block the switch (a broken family is simply skipped).
+  const clarifyRegistry = loadFamilySchemas()
+  for (const failure of clarifyRegistry.errors) {
+    logger.warn('[clarify] family schema skipped %s: %s', failure.file, failure.errors.join('; '))
+  }
+  const clarify = clarifyController === true && memory !== undefined && router?.clarifyTurn !== undefined && planExecutor !== undefined
+    ? new ClarifyController({
+        memory,
+        notifier: {
+          postText: (roomId: string, body: string): Promise<void> => notifier.postText(roomId, body),
+          ...(matrixChat?.postMedia !== undefined
+            ? { postMedia: (roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined> => matrixChat.postMedia!(roomId, bytes, filename, mime) }
+            : {}),
+        },
+        executor: planExecutor,
+        committer: controllerCommitter,
+        llm: { clarifyTurn: (prompt: string, label: string): Promise<string> => router.clarifyTurn!(prompt, label) },
+        availability: executorAvailability,
+        store: createClarifyStore(workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces')),
+        registry: clarifyRegistry,
+        ...(mediaProvider !== undefined ? { stills: mediaProvider } : {}),
+        roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
+        logger,
+      })
+    : undefined
+  // The ACTIVE conversation surface: the clarify controller when armed, else the
+  // classic Phase-9 controller, else undefined (director/D7/chat-drama paths).
+  // Every routing site below references `conversation` so exactly one owns a
+  // message and the sweeper/graph taps drive whichever is live.
+  const conversation = clarify ?? controller
   /**
    * Rooms with a live dialogue the proactive sweeper ticks (D7). Added on a
    * controller message/graph turn, removed once the dialogue goes idle/done so
@@ -831,7 +893,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // event source) AND the slice-2 director is off (the director subsumes D7, so
   // both never run); the unsubscribe runs in `stop()` so a host reload never leaks.
   const unsubscribeRoomMessages =
-    controller === undefined && conversationalDirector !== true && canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
+    conversation === undefined && conversationalDirector !== true && canvasAgent !== undefined && intentMiner !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleRoomMessage)
       : undefined
 
@@ -928,7 +990,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // event source is wired; the unsubscribe runs in `stop()` so a reload never leaks.
   // Slice-2 director subsumes `/drama`, so this is suppressed while the director is on.
   const unsubscribeDramaMessages =
-    controller === undefined && conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
+    conversation === undefined && conversationalDirector !== true && chatDrama === true && onRoomMessage !== undefined
       ? onRoomMessage(handleDramaMessage)
       : undefined
 
@@ -1012,7 +1074,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * @param messages - the exec lifecycle frames just broadcast.
    */
   function tapControllerGraph(messages: readonly ExecMessage[]): void {
-    if (controller === undefined || controllerRuns.size === 0) return
+    if (conversation === undefined || controllerRuns.size === 0) return
     // Resolve HEAD at most once per room per broadcast (bounded synchronous IO).
     const heads = new Map<string, WorkflowGraph | null>()
     const nodeMeta = (roomId: string, nodeId: string): { title?: string; classType?: string } => {
@@ -1044,7 +1106,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         if (meta.classType !== undefined) event.classType = meta.classType
       }
       activeRooms.add(roomId)
-      void controller.submit({ kind: 'graph', roomId, event })
+      void conversation.submit({ kind: 'graph', roomId, event })
       if (message.type === 'execution_success' || message.type === 'execution_error' || message.type === 'execution_interrupted') {
         controllerRuns.delete(promptId)
       }
@@ -1294,7 +1356,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * @param message - the inbound room message.
    */
   async function runControllerForRoom(message: RoomMessageLike): Promise<void> {
-    if (controller === undefined || memory === undefined) return
+    if (conversation === undefined || memory === undefined) return
     const roomId = message.roomId
     const body = message.body.trim()
     // Never route our own narration; a media message may carry an empty caption,
@@ -1319,7 +1381,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       await maybeSummarize(roomId)
       return
     }
-    const transition = await controller.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
+    const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
     const phase = transition.dialogue.phase
     if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
     else activeRooms.add(roomId)
@@ -1328,7 +1390,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
   /** Enqueue one controller pass behind the room's prior pass (never interleave). */
   function handleControllerMessage(message: RoomMessageLike): void {
-    if (controller === undefined || memory === undefined || onRoomMessage === undefined) return
+    if (conversation === undefined || memory === undefined || onRoomMessage === undefined) return
     const roomId = message.roomId
     const prior = directorQueues.get(roomId) ?? Promise.resolve()
     const next = prior.then(
@@ -1350,11 +1412,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * blocks the event loop (R1). A no-op when the controller is not wired.
    */
   function startSweeper(): void {
-    if (controller === undefined || sweepTimer !== undefined) return
+    if (conversation === undefined || sweepTimer !== undefined) return
     sweepTimer = setInterval((): void => {
       if (activeRooms.size === 0) return
       for (const roomId of activeRooms) {
-        void controller.submit({ kind: 'timer', roomId }).then((transition): void => {
+        void conversation.submit({ kind: 'timer', roomId }).then((transition): void => {
           const phase = transition.dialogue.phase
           if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
         }, (): void => undefined)
@@ -1369,17 +1431,23 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // switch is on and the full seam (memory + router + event source) is wired.
   // The Phase-9 controller supersedes it, so it is suppressed while one is active.
   const unsubscribeDirectorMessages =
-    controller === undefined && conversationalDirector === true && memory !== undefined && router !== undefined && onRoomMessage !== undefined
+    conversation === undefined && conversationalDirector === true && memory !== undefined && router !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleDirectorMessage)
       : undefined
 
   // Register the Phase-9 controller listener INSTEAD of every other room-message
   // path when it is active, then arm the proactive sweeper.
   const unsubscribeControllerMessages =
-    controller !== undefined && onRoomMessage !== undefined
+    conversation !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleControllerMessage)
       : undefined
-  if (controller !== undefined) startSweeper()
+  if (conversation !== undefined) startSweeper()
+  // Operability: state WHICH rung of the voice ladder actually owns the room
+  // reply (the master switch arms all three; precedence picks one).
+  console.log(
+    '[movie-gateway] AI voice live=%s',
+    clarify !== undefined ? 'clarify' : controller !== undefined ? 'conversation-controller' : unsubscribeDirectorMessages !== undefined ? 'director' : 'none',
+  )
 
   /** Send one lifecycle message to a socket when it is open. */
   function sendExec(socket: WebSocket, message: ExecMessage): void {
@@ -2609,7 +2677,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
     // Phase-9: arm the controller graph-turn routing for a room-bound run so its
     // exec lifecycle frames (node-complete/error, run-success) drive checkpoints.
-    if (controller !== undefined && roomId !== '') controllerRuns.set(promptId, roomId)
+    if (conversation !== undefined && roomId !== '') controllerRuns.set(promptId, roomId)
 
     // Phase-7 D7 mode-2: arm the run-time skill remedy only when a marketplace
     // bridge is wired AND the run carries a room (the skill files live in the
@@ -3104,6 +3172,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       activeRooms.clear()
       controllerRuns.clear()
       controller?.dispose()
+      clarify?.dispose()
       planExecutor?.dispose()
       for (const client of execWs.clients) client.terminate()
       for (const client of muxWs.clients) client.terminate()

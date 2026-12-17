@@ -755,6 +755,26 @@ export class LlmTextAgent {
   }
 
   /**
+   * General clarification controller seam: run ONE pre-built clarify prompt
+   * (belief-update classification or outline drafting) and return its raw text.
+   * The caller owns prompt construction and JSON parsing, so this stays a thin,
+   * bounded, serialized turn. A model failure or timeout degrades to `''` (never
+   * throws), which the caller treats as an unusable reply and moves on.
+   * @param prompt - the fully-built clarify prompt.
+   * @param label - telemetry label.
+   * @returns the raw reply text ('' on failure/timeout).
+   */
+  clarifyTurn(prompt: string, label: string): Promise<string> {
+    return this.enqueue(async (): Promise<string> => {
+      try {
+        return await this.runTurn(prompt, label, '', [], ROUTER_TURN_TIMEOUT_MS)
+      } catch {
+        return ''
+      }
+    })
+  }
+
+  /**
    * Slice-2 memory compression: fold a recent conversation window into concise
    * key points, merging the prior summary. On failure the prior summary is
    * returned unchanged so compression never loses what was already remembered.

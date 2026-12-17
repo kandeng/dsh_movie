@@ -1,0 +1,57 @@
+---
+name: movie
+kind: family-schema
+version: 1
+description: Generate a short multi-shot film from a story idea.
+---
+
+# Movie family questionnaire
+
+The film pipeline this family commits into is the shipped six-step short-drama
+template: literary script → character/scene sheets → storyboard → clips →
+montage. The questions below are the clarification axes; the policy loop only
+asks the ones whose answers are expensive to get wrong and still uncertain.
+
+## Classifier guidance
+
+- Map vague aesthetic words onto the `style` options: "cinematic", "film look",
+  "like a real movie" → `realistic`; "cartoon", "animation" → `anime`; "dark",
+  "moody", "black and white" → `noir`; "painting", "soft", "picture-book" →
+  `watercolor`. If the user's wording fits none of them, add it as a custom
+  option instead of forcing the nearest one.
+- Duration/length wording feeds `shotCount`: "short", "quick", "under a minute"
+  → 4 shots; "longer", "more scenes" → 8 shots.
+- Count constraints ("six shots", "about 8 scenes") fill `shotCount` directly.
+- Any hard requirement ("no dialogue", "must end at sunrise", "vertical video")
+  is a CONSTRAINT, not an axis answer — collect it verbatim in `constraints`.
+- The `story` axis is open: extract the user's story idea verbatim (trim only).
+  Never invent story content the user did not say.
+
+## Question phrasings
+
+- style: "Which visual style fits your film best?"
+- shotCount: "How long should the film be (how many shots)?"
+- story: "What is your story about? One or two sentences is plenty."
+
+## Draft-plan guidance
+
+When asked to draft outline candidates, produce at most three SHORT beat
+outlines (3–6 beats each, one line per beat) that all honour the user's story
+and constraints but differ in structure (e.g. linear rise, in-medias-res,
+bookended). Number them. Do not add beats that contradict a constraint.
+
+```json
+{
+  "displayName": "Short Film",
+  "hints": ["movie", "film", "drama", "short", "story", "video", "clip", "scene", "cinema", "电影", "短片", "剧", "故事", "影片", "视频"],
+  "requires": ["text", "image", "video"],
+  "budget": { "asks": 3, "previewCredits": 120, "stillsPerTurn": 2 },
+  "thresholds": { "commit": 0.35, "auto": 0.2, "diminishing": 0.05 },
+  "planTemplate": "short-drama",
+  "questions": [
+    { "id": "story", "label": "the story", "kind": "open", "weight": 0.9, "medium": "text", "cost": 1, "options": [], "default": "", "slot": "story" },
+    { "id": "style", "label": "visual style", "kind": "choice", "weight": 0.8, "medium": "image", "cost": 8, "options": ["watercolor", "noir", "anime", "realistic"], "default": "realistic", "slot": "style" },
+    { "id": "shotCount", "label": "number of shots", "kind": "choice", "weight": 0.4, "medium": "text", "cost": 1, "options": ["4", "6", "8"], "default": "6", "slot": "shotCount" }
+  ]
+}
+```
