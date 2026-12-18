@@ -204,6 +204,13 @@
         <span class="quotePreviewText"><b>{{ pendingQuote.senderName }}: </b>{{ pendingQuote.body }}</span>
         <button type="button" class="quotePreviewClose" :aria-label="translate('取消引用')" :title="translate('取消引用')" @click="pendingQuote = null">×</button>
       </div>
+      <!-- ACT: 待发送截图缩略图行：视频舞台附加的标注帧，点 × 移除，随发送一并 flush。 -->
+      <div v-if="pendingShots.length" class="shotThumbs">
+        <div v-for="shot in pendingShots" :key="shot.id" class="shotThumb">
+          <img :src="shot.url" :alt="shot.file.name" />
+          <button type="button" class="shotRemove" :aria-label="translate('移除')" :title="translate('移除')" @click="removePendingShot(shot.id)">×</button>
+        </div>
+      </div>
       <div class="composerMain">
         <el-input
           v-model="draft"
@@ -214,8 +221,9 @@
           :placeholder="translate('输入消息，Enter 发送，Shift+Enter 换行')"
           :aria-label="translate('消息输入')"
           @input="noteTyping"
+          @paste="onComposerPaste"
           @keydown.enter.exact.prevent="send" />
-        <el-button class="sendButton" type="primary" :disabled="!ready || !activeRoomId || !draft.trim()" :aria-label="translate('发送')" :title="translate('发送')" @click="send">
+        <el-button class="sendButton" type="primary" :disabled="!ready || !activeRoomId || (!draft.trim() && !pendingShots.length)" :aria-label="translate('发送')" :title="translate('发送')" @click="send">
           <icon-send :size="18" aria-hidden="true" />
         </el-button>
       </div>
@@ -299,6 +307,20 @@ const {
 } = useMatrixChat();
 
 const draft = ref("");
+// ACT: 待发送附件暂存（参考 mesh ChatPanel 的 pending 模型）：视频舞台「截图并附加」把标注后的
+// 帧压入这里，在输入框上方渲染可移除缩略图；点发送时随文本一并 flush（先图后文）。
+interface PendingShot { id: number; file: File; url: string }
+const pendingShots = ref<PendingShot[]>([]);
+let pendingSeq = 0;
+function attachFile(file: File) {
+  pendingShots.value.push({ id: ++pendingSeq, file, url: URL.createObjectURL(file) });
+}
+function removePendingShot(id: number) {
+  const idx = pendingShots.value.findIndex(s => s.id === id);
+  if (idx < 0) return;
+  URL.revokeObjectURL(pendingShots.value[idx].url);
+  pendingShots.value.splice(idx, 1);
+}
 const scroller = ref<ScrollbarInstance>();
 const fileInput = ref<HTMLInputElement>();
 const createVisible = ref(false);
@@ -472,6 +494,8 @@ onBeforeUnmount(() => {
   if (anchorTimer) clearTimeout(anchorTimer);
   window.removeEventListener("click", closeQuoteMenu);
   window.removeEventListener("keydown", onQuoteMenuKey);
+  // ACT: 卸载时释放所有未发送暂存截图的 blob URL，避免泄漏。
+  for (const shot of pendingShots.value) URL.revokeObjectURL(shot.url);
 });
 
 function formatTime(ts: number) {
@@ -509,13 +533,21 @@ async function scrollToBottom() {
 
 async function send() {
   const text = draft.value.trim();
-  if (!text || !ready.value || !activeRoomId.value) return;
+  const shots = pendingShots.value;
+  if ((!text && shots.length === 0) || !ready.value || !activeRoomId.value) return;
   draft.value = "";
+  pendingShots.value = [];
   try {
-    await sendText(text);
+    // ACT: 先逐个发暂存截图（sendFile 按 MIME 分发），再发文本，保证图在文字之前。
+    for (const shot of shots) {
+      await sendFile(shot.file);
+    }
+    if (text) await sendText(text);
     await scrollToBottom();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : "发送失败");
+  } finally {
+    for (const shot of shots) URL.revokeObjectURL(shot.url);
   }
 }
 
@@ -741,6 +773,29 @@ async function onPickFiles(event: Event) {
   }
 }
 
+// ACT: 粘贴截图/图片到输入框：剪贴板里的文件项（如标注后的截图）直接走 sendFile，
+// 与「上传文件」按钮同路（按 MIME 分发 m.image/m.video/m.file）。无文件项时不拦截，
+// 普通文本粘贴仍由 textarea 自行处理。
+async function onComposerPaste(event: ClipboardEvent): Promise<void> {
+  const items = event.clipboardData?.items;
+  if (items === undefined) return;
+  const files: File[] = [];
+  for (const item of items) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file !== null) files.push(file);
+  }
+  if (files.length === 0) return;
+  event.preventDefault();
+  for (const file of files) {
+    try {
+      await sendFile(file);
+    } catch (err) {
+      ElMessage.error(err instanceof Error ? err.message : translate("上传失败，请稍后重试"));
+    }
+  }
+}
+
 // ACT: 文件卡片点击：按原文件名落盘；blob 已经鉴权媒体解析，直接交给 anchor 下载。
 function downloadFile(msg: ChatMessage) {
   if (!msg.url) return;
@@ -769,7 +824,8 @@ onMounted(async () => {
   await start();
 });
 
-defineExpose({ scrollToBottom, activeRoomId });
+// ACT: attachFile 供页面（视频舞台截图）经模板 ref 调用，把标注帧压入待发送暂存。
+defineExpose({ scrollToBottom, activeRoomId, attachFile });
 // props 目前仅用于模板分支；显式引用避免未使用告警。
 void props;
 </script>
@@ -1423,6 +1479,45 @@ void props;
       &:disabled { opacity: 0.5; cursor: not-allowed; }
       &.danger { color: var(--el-color-danger); }
     }
+  }
+
+  // ACT: 待发送截图缩略图行（输入框上方）：横向滚动，右上角 × 移除。
+  .shotThumbs {
+    display: flex;
+    gap: 8px;
+    padding: 6px 0;
+    overflow-x: auto;
+  }
+
+  .shotThumb {
+    position: relative;
+    flex: 0 0 auto;
+
+    img {
+      display: block;
+      width: 72px;
+      height: 54px;
+      object-fit: cover;
+      border: 1px solid var(--el-border-color);
+      border-radius: 4px;
+      background: var(--el-fill-color-light);
+    }
+  }
+
+  .shotRemove {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: var(--el-color-danger);
+    color: #fff;
+    font-size: 12px;
+    line-height: 18px;
+    cursor: pointer;
   }
 
   .composerMain {

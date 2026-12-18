@@ -97,6 +97,13 @@ function goLogin() {
 // preserved when navigating to/from the Studio page.
 const chatEl = ref<HTMLElement>();
 const { chatWidth, resizing, onResizeDown } = useChatSplitWidth(chatEl);
+
+// ACT: 视频舞台「截图并附加」：标注后的帧以 File 形式经 attachFile 压入聊天框的
+// 待发送暂存（输入框上方缩略图），随下一次发送一并 flush。
+const chatBox = ref<InstanceType<typeof groupChat>>();
+function onAttachShot(file: File) {
+  chatBox.value?.attachFile(file);
+}
 </script>
 
 <template>
@@ -111,7 +118,7 @@ const { chatWidth, resizing, onResizeDown } = useChatSplitWidth(chatEl);
     <template v-else>
       <!-- Left column: the video-play & screenshot stage; clicking an image or a
            previewable attachment swaps the same slot to image / text display. -->
-      <videoStage :items="videoItems" v-model="selectedVideoId" :play-token="playToken" :image="stageImage" :text="stageText" />
+      <videoStage :items="videoItems" v-model="selectedVideoId" :play-token="playToken" :image="stageImage" :text="stageText" @attach-shot="onAttachShot" />
 
       <!-- In-place mode switcher: one-shot (this page) ↔ step-by-step (/studio),
            floating over the horizontal center of the stage without affecting the grid. -->
@@ -124,6 +131,7 @@ const { chatWidth, resizing, onResizeDown } = useChatSplitWidth(chatEl);
            Image/text preview now happens in the main panel, not overlaid here. -->
       <div class="chatColumn">
         <groupChat
+          ref="chatBox"
           mode="one-shot"
           @select-video="onSelectVideo"
           @play-video="onPlayVideo"

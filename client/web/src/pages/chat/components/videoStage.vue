@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
 import { translate } from "@dsh-movie/i18n/vue";
-import { useMatrixChat } from "@/composables/useMatrixChat";
 // ACT: 播放/暂停字形取自 src/icons 的描边 SVG（与画笔工具箱同 1.9 描边），经 mask + currentColor 着色。
 import iconVideoPlay from "@/icons/video_play.svg";
 import iconVideoPause from "@/icons/video_pause.svg";
@@ -23,9 +21,9 @@ import iconEmptyFilm from "@/icons/canvas_film.svg";
 export type StageVideo = { id: string; url: string; name: string };
 
 const props = defineProps<{ items: StageVideo[]; modelValue: string; playToken?: number; image?: { url: string; name: string } | null; text?: { name: string; content: string; kind: "text" | "json" | "markdown" | "html" } | null }>();
-const emit = defineEmits<{ "update:modelValue": [id: string] }>();
+const emit = defineEmits<{ "update:modelValue": [id: string]; "attach-shot": [file: File] }>();
 
-const { ready, activeRoomId, sendImage } = useMatrixChat();
+// ACT: 舞台不直接发消息：截图以 attach-shot 事件上交页面，由聊天框暂存到输入框并随文字一同发送。
 
 // ── 选择：用户未点选时自动跟随最新一条 ──
 const current = computed(() => props.items.find(item => item.id === props.modelValue) ?? null);
@@ -203,17 +201,8 @@ function panMove(event: PointerEvent) {
 }
 function panUp() { panning.value = false; }
 
-// The Chat main panel is a pure viewer: the left and right mouse buttons do
-// nothing on the media surface — no drag-pan, no ink start, no native context
-// menu. Stopping the pointerdown in the capture phase keeps it from ever
-// reaching the img/ink handlers on the children; the control-bar buttons stay
-// the only interaction path.
-function onSurfacePointerDown(event: PointerEvent): void {
-  if (event.button === 0 || event.button === 2) {
-    event.preventDefault();
-    event.stopPropagation();
-  }
-}
+// ACT: 画笔可用：持笔时墨层（pointerEvents auto）接管指针落笔；未持笔时墨层 click-through，
+// 指针落到图片（缩放平移）或视频上。原生右键菜单仍由 section 的 contextmenu.prevent 吞掉。
 
 // ACT: 换图/收回图片都重置缩放、平移与笔迹（标记属于当前展示内容）；canvas 尺寸补测一次。
 watch(() => props.image, img => {
@@ -499,16 +488,17 @@ async function capture(): Promise<{ blob: Blob; width: number; height: number } 
   return blob ? { blob, width: out.width, height: out.height } : null;
 }
 
-async function screenshot() {
+// ACT: 截图不再直发群聊：合成带笔迹的 PNG 后以 attach-shot 上交，由聊天框暂存到输入框
+// （缩略图可移除），用户可补一段文字后与图一同发送——与 mesh-controller-codegen 的
+// ChatPanel「capture 进 pending」同一模型。
+async function attachShot() {
   if (busy.value) return;
-  const shot = await capture();
-  if (!shot) return;
   busy.value = true;
   try {
+    const shot = await capture();
+    if (!shot) return;
     const name = `vidsay-frame-${new Date().toISOString().replace(/[:.]/g, "-")}.png`;
-    await sendImage(new File([shot.blob], name, { type: "image/png" }), name, shot.width, shot.height);
-  } catch (err) {
-    ElMessage.error(err instanceof Error ? err.message : translate("上传失败，请稍后重试"));
+    emit("attach-shot", new File([shot.blob], name, { type: "image/png" }));
   } finally {
     busy.value = false;
   }
@@ -557,8 +547,7 @@ onBeforeUnmount(() => {
         ref="boxRef"
         class="stageBox"
         :class="{ empty: !current && !image && !text, imageMode: !!image, textMode: !!text }"
-        :style="boxStyle"
-        @pointerdown.capture="onSurfacePointerDown">
+        :style="boxStyle">
         <!-- ACT: 图片模式：与视频同盒同位；transform 先平移后缩放，zoom>1 时指针拖拽平移。 -->
         <img
           v-if="image"
@@ -734,10 +723,10 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="penButton"
-        :disabled="(!current && !image && !textCapturable) || busy || !ready || !activeRoomId"
-        :title="translate('截图并发送到群聊')"
-        :aria-label="translate('截图并发送到群聊')"
-        @click="screenshot">
+        :disabled="(!current && !image && !textCapturable) || busy"
+        :title="translate('截图并附加到输入框')"
+        :aria-label="translate('截图并附加到输入框')"
+        @click="attachShot">
         <svg class="pic" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path v-for="(path, index) in GLYPHS.camera" :key="index" :d="path" />
         </svg>
