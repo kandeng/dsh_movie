@@ -117,8 +117,9 @@ export interface ClassifyContext {
   locale?: string
 }
 
-/** The injected classifier (real impl: `llm-text.classifyTurn`, P9-M5). */
-export type TurnClassifier = (utterance: string, context: ClassifyContext) => Promise<TurnClassification>
+/** The injected classifier (real impl: `llm-text.classifyTurn`, P9-M5). The
+ *  roomId selects that room's dedicated executor session ('' = the global scope). */
+export type TurnClassifier = (utterance: string, context: ClassifyContext, roomId: string) => Promise<TurnClassification>
 
 /* -------------------------------------------------------------------------- */
 /* Decisions (the ECA rule table's verdict).                                   */
@@ -524,7 +525,7 @@ export class ConversationController {
         gateActive: gate === 'awaiting-mode' || gate === 'awaiting-step',
         awaitingReview: dialogue.phase === 'review' && dialogue.pendingCheckpoint !== '',
         locale: this.roomLocale(roomId),
-      })
+      }, roomId)
     }
 
     const transition = evaluateController({ event, dialogue, gate, ...(classification === undefined ? {} : { classification }), now, locale: this.roomLocale(roomId) })

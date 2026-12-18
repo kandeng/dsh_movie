@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: tắt",
   "ComfyUI: online": "ComfyUI: trực tuyến",
   "ComfyUI: starting": "ComfyUI: đang khởi động",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: chưa kết nối.",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: đã kết nối (đồng bộ {0}, {1} phòng).",
   " Tell me a story idea to begin.": " Hãy kể cho tôi một ý tưởng câu chuyện để bắt đầu.",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " Tôi vẫn đang khởi động kết nối mô hình nên chưa thể trả lời tin nhắn này. Tôi sẽ phản hồi ngay khi sẵn sàng.",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " Hiện tại tôi không thể kết nối với nhà cung cấp AI nên không xử lý được tin nhắn này. Vui lòng thử lại sau ít phút.",

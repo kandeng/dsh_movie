@@ -9,15 +9,21 @@
  *    text a `TextGenerator` node describes, folding its resolved upstream
  *    sections + prompt widget into the instruction.
  *
- * The Leg B `/prompt` surface is room-agnostic, so a single shared executor agent
- * is lazily created and every turn is serialized behind one queue — concurrent
- * runs never interleave a turn. When the agent runtime is unavailable the gateway
- * simply does not inject these seams and the adapters fall back to their canned
- * paths (unchanged behavior).
+ * Each room gets its OWN dedicated durable executor session (keyed by a stable
+ * sha1 digest of the room id, mirroring the canvas-script / movie-director
+ * convention), so one room's LLM context can never pollute or saturate another's
+ * and `/clear` forgets exactly one room's history. A room-less caller (warm-up,
+ * an offline run) falls back to the shared global scope. Every turn is still
+ * serialized behind one queue — concurrent runs never interleave a turn. When the
+ * agent runtime is unavailable the gateway simply does not inject these seams and
+ * the adapters fall back to their canned paths (unchanged behavior).
  *
  * @module dsh-movie-gateway/movie-executor/llm-text
  */
 
+import { createHash } from 'node:crypto'
+import { readdirSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type AgentOptions } from '@deepseek-ai/dsh-agent'
 import { admitEncodedImages, type AttachmentStore, type ImageMediaType } from '@deepseek-ai/dsh-attachment'
@@ -65,21 +71,97 @@ export interface LlmTextDeps {
   logger: LlmTextLogger
 }
 
-/** The stable session id for the single shared executor text agent. */
-function executorSession(): SessionId {
-  return brandString<SessionId>('movie-executor-text')
+/**
+ * The literal id prefix shared by every durable executor session: the global
+ * base id, every per-room `-<digest>` id, and all `:model` / `~genN` variants.
+ * The storage backend escapes `:` and `~` in the on-disk directory name but never
+ * this leading literal (nor the hex room digest), so it is a safe prefix match
+ * for reclaiming executor logs — workspace-wide, or one room's via its digest.
+ */
+const EXECUTOR_SESSION_PREFIX = 'movie-executor-text'
+
+/** Separator for the composite (scope, model) in-memory cache key. A NUL byte
+ *  never occurs in a Matrix room id or a model id, so the split is unambiguous. */
+const SCOPE_KEY_SEP = '\u0000'
+
+/** The composite in-memory cache key for one (scope, model) executor route. */
+function scopeKey(scope: string, model: string): string {
+  return `${scope}${SCOPE_KEY_SEP}${model}`
 }
 
 /**
- * The stable session id for a per-model executor text agent (Phase-1 model
- * selector). A node that pins a specific model id gets its OWN durable session
- * so its turns never share a log with the default-model agent, and the session
- * still outlives a plugin reload / host restart (reused/resumed by that id).
- * @param model - the pinned model id (non-empty).
- * @returns the branded session id for that model.
+ * The stable 32-hex digest that namespaces one room's executor session id. It
+ * mirrors the room-scoped convention already used by `canvas-agent.ts`
+ * (`canvas-script-<digest>`) and `movie-team/director.ts`
+ * (`movie-director-<digest>`): filesystem-safe, fixed-length, and deterministic
+ * across restarts.
+ * @param scope - the room id (non-empty).
+ * @returns the hex digest suffix.
  */
-function executorModelSession(model: string): SessionId {
-  return brandString<SessionId>(`movie-executor-text:${model}`)
+function executorScopeDigest(scope: string): string {
+  return createHash('sha1').update(`${EXECUTOR_SESSION_PREFIX}-${scope}`).digest('hex').slice(0, 32)
+}
+
+/**
+ * The base durable session id for one scope. `scope === ''` selects the shared
+ * global/default agent (warm-up, room-less offline runs); a roomId selects that
+ * room's DEDICATED session, so its turns never share a log with any other room.
+ * @param scope - the room id, or `''` for the global scope.
+ * @returns the branded base session id for that scope.
+ */
+function executorScopeSession(scope: string): SessionId {
+  return scope === ''
+    ? brandString<SessionId>(EXECUTOR_SESSION_PREFIX)
+    : brandString<SessionId>(`${EXECUTOR_SESSION_PREFIX}-${executorScopeDigest(scope)}`)
+}
+
+/**
+ * Delete durable executor-session log directories on disk. With no `scope` it
+ * reclaims EVERY executor log (the global base id and all per-room `-<digest>`
+ * ids, plus their `:model` / `~genN` variants — all share the literal
+ * {@link EXECUTOR_SESSION_PREFIX}); with a roomId it reclaims ONLY that room's
+ * logs (base + variants all share its `-<digest>` prefix, which never matches the
+ * global base or another room). The session store exposes no delete API, so the
+ * room-clear path reclaims the on-disk history directly: afterwards the next
+ * turn's `create` starts an EMPTY log, and a host restart can no longer resume the
+ * stale (possibly context-saturated) history. Degrades to 0 removed when the
+ * sessions root is absent or unreadable.
+ * @param cwd - the executor's working directory (fallback for the `.dsh` home).
+ * @param scope - the room id to reclaim, or `undefined`/`''` for all rooms.
+ * @returns the number of session log directories removed.
+ */
+function deleteExecutorSessionLogs(cwd: string, scope?: string): number {
+  const home = process.env.DSH_HOME
+  const root = resolve(home !== undefined && home !== '' ? home : join(cwd, '.dsh'), 'sessions')
+  const matchPrefix = scope === undefined || scope === ''
+    ? EXECUTOR_SESSION_PREFIX
+    : `${EXECUTOR_SESSION_PREFIX}-${executorScopeDigest(scope)}`
+  let workspaces: string[]
+  try {
+    workspaces = readdirSync(root)
+  } catch {
+    return 0
+  }
+  let removed = 0
+  for (const workspace of workspaces) {
+    const workspaceDir = join(root, workspace)
+    let entries: string[]
+    try {
+      entries = readdirSync(workspaceDir)
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.startsWith(matchPrefix)) continue
+      try {
+        rmSync(join(workspaceDir, entry), { recursive: true, force: true })
+        removed += 1
+      } catch {
+        // Degrade-safe: an unremovable log never throws into the room-clear path.
+      }
+    }
+  }
+  return removed
 }
 
 /** Coerce one value to a display string. */
@@ -135,6 +217,27 @@ async function admitImageBlocks(attachments: AttachmentStore, urls: string[], lo
     }
   }
   return blocks
+}
+
+/**
+ * Whether any turn since `firstSeq` ended with the `max-tokens` reason: the
+ * context window ran out mid-reply. Combined with "no assistant text and no
+ * error" this identifies a SATURATED durable session (history grown into the
+ * model's context window), which otherwise looks like an opaque provider
+ * outage: every turn dies at 1 reasoning token and the seam degrades to ''.
+ * @param session - the agent's durable session.
+ * @param firstSeq - the log offset captured before the turn was submitted.
+ */
+function turnHitMaxTokens(session: Session, firstSeq: number): boolean {
+  const length = Number(session.seq)
+  for (let seq = firstSeq; seq < length; seq++) {
+    const event = session.eventAt(SessionSeq(seq)) as
+      | { type: string; data?: { reason?: { kind?: string } } }
+      | undefined
+    if (event === undefined) break
+    if (event.type === 'turn/end' && event.data?.reason?.kind === 'max-tokens') return true
+  }
+  return false
 }
 
 /**
@@ -642,8 +745,17 @@ const ROUTER_TURN_TIMEOUT_MS = 120_000
  * serialized text-generation turns for the Leg B `/prompt` path.
  */
 export class LlmTextAgent {
-  /** Per-model agent cache keyed by model id ('' = the default-model agent). */
+  /** Per-(scope, model) agent cache keyed by {@link scopeKey} ('' scope = the
+   *  shared global agent; a roomId scope = that room's dedicated agent). */
   private readonly agents = new Map<string, Agent>()
+  /**
+   * Per-(scope, model) session rotation generation (0 = the stable base id).
+   * Bumped when a turn proves the durable session's context saturated
+   * (max-tokens end with no text), so the retry — and every later turn in this
+   * process — opens a fresh `~genN` session instead of re-poisoning the saturated
+   * one. Scoped per room so one room's saturation never rotates another's.
+   */
+  private readonly sessionGen = new Map<string, number>()
   private queue: Promise<void> = Promise.resolve()
   private readonly deps: LlmTextDeps
   private closed = false
@@ -659,9 +771,10 @@ export class LlmTextAgent {
    * Generate the text artifact for one `generator/text` node.
    * @param classType - the node class (e.g. `TextGenerator`).
    * @param inputs - the node's resolved inputs (`prompt` widget + `resolved` sections).
+   * @param roomId - the room this node runs in (its dedicated session scope; '' = global).
    * @returns the generated text.
    */
-  text(classType: string, inputs: Record<string, unknown>): Promise<string> {
+  text(classType: string, inputs: Record<string, unknown>, roomId = ''): Promise<string> {
     // Phase-1 model selector: a node's `model` widget (forwarded through the
     // adapter's resolved inputs) pins the LLM route for THIS turn. Empty = the
     // executor's default-model agent (unchanged behavior).
@@ -684,7 +797,7 @@ export class LlmTextAgent {
             : `\n\n(NOTE: ${urls.length} linked image(s) failed to load; answer from the text alone.)`
         }
       }
-      return this.runTurn(prompt, `text:${classType}`, model, images)
+      return this.runTurn(prompt, `text:${classType}`, model, images, undefined, roomId)
     })
   }
 
@@ -697,10 +810,10 @@ export class LlmTextAgent {
    * @param utterance - the inbound human message body.
    * @returns the distilled graph-edit intent, or `null` when none was requested.
    */
-  mineIntent(utterance: string): Promise<string | null> {
+  mineIntent(utterance: string, roomId = ''): Promise<string | null> {
     return this.enqueue(async (): Promise<string | null> => {
       try {
-        const reply = await this.runTurn(buildIntentRouterPrompt(utterance), 'intent-router')
+        const reply = await this.runTurn(buildIntentRouterPrompt(utterance), 'intent-router', '', [], undefined, roomId)
         return parseIntentRouterReply(reply)
       } catch {
         return null
@@ -720,10 +833,10 @@ export class LlmTextAgent {
    *   unlocks the gate-only `approve`/`veto` decisions in the prompt.
    * @returns the decision plus whether the model was reachable.
    */
-  routeTurn(utterance: string, memoryContext: string, gateActive = false): Promise<DirectorRouteResult> {
+  routeTurn(utterance: string, memoryContext: string, gateActive = false, roomId = ''): Promise<DirectorRouteResult> {
     return this.enqueue(async (): Promise<DirectorRouteResult> => {
       try {
-        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext, gateActive), 'director-router', '', [], ROUTER_TURN_TIMEOUT_MS)
+        const reply = await this.runTurn(buildDirectorRouterPrompt(utterance, memoryContext, gateActive), 'director-router', '', [], ROUTER_TURN_TIMEOUT_MS, roomId)
         return { decision: parseDirectorRouterReply(reply), reachable: true }
       } catch {
         return { decision: { action: 'silent' }, reachable: false }
@@ -743,10 +856,10 @@ export class LlmTextAgent {
    * @param context - the dialogue/gate/review state to respect.
    * @returns the structured classification.
    */
-  classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification> {
+  classifyTurn(utterance: string, context: ClassifyContext, roomId = ''): Promise<TurnClassification> {
     return this.enqueue(async (): Promise<TurnClassification> => {
       try {
-        const reply = await this.runTurn(buildConsumerClassifierPrompt(utterance, context), 'consumer-classifier', '', [], ROUTER_TURN_TIMEOUT_MS)
+        const reply = await this.runTurn(buildConsumerClassifierPrompt(utterance, context), 'consumer-classifier', '', [], ROUTER_TURN_TIMEOUT_MS, roomId)
         return parseConsumerClassifierReply(reply)
       } catch {
         return { kind: 'chatter' }
@@ -764,11 +877,15 @@ export class LlmTextAgent {
    * @param label - telemetry label.
    * @returns the raw reply text ('' on failure/timeout).
    */
-  clarifyTurn(prompt: string, label: string): Promise<string> {
+  clarifyTurn(prompt: string, label: string, roomId = ''): Promise<string> {
     return this.enqueue(async (): Promise<string> => {
       try {
-        return await this.runTurn(prompt, label, '', [], ROUTER_TURN_TIMEOUT_MS)
-      } catch {
+        return await this.runTurn(prompt, label, '', [], ROUTER_TURN_TIMEOUT_MS, roomId)
+      } catch (error) {
+        // Operator-visible: a failed clarify turn otherwise degrades to a
+        // SILENT bot (the clarify controller treats '' as chatter), and
+        // ctx.logger never reaches logs/gateway.log.
+        console.log('[movie-gateway] clarify turn failed label=%s: %s', label, error instanceof Error ? error.message : String(error))
         return ''
       }
     })
@@ -782,10 +899,10 @@ export class LlmTextAgent {
    * @param priorSummary - the existing summary text (may be empty).
    * @returns the compressed summary text.
    */
-  summarize(windowText: string, priorSummary: string): Promise<string> {
+  summarize(windowText: string, priorSummary: string, roomId = ''): Promise<string> {
     return this.enqueue(async (): Promise<string> => {
       try {
-        return await this.runTurn(buildSummaryPrompt(windowText, priorSummary), 'memory-summary', '', [], ROUTER_TURN_TIMEOUT_MS)
+        return await this.runTurn(buildSummaryPrompt(windowText, priorSummary), 'memory-summary', '', [], ROUTER_TURN_TIMEOUT_MS, roomId)
       } catch {
         return priorSummary
       }
@@ -806,7 +923,11 @@ export class LlmTextAgent {
       try {
         await this.runTurn('Reply with exactly: ok', 'warmup')
         return true
-      } catch {
+      } catch (error) {
+        // Operator-visible: the warm-up result line in gateway.log says ONLY
+        // failed/complete; this carries the upstream reason (403 entitlement,
+        // UNKNOWN_MODEL, timeout, ...) that ctx.logger would hide.
+        console.log('[movie-gateway] text/router warm-up turn failed: %s', error instanceof Error ? error.message : String(error))
         return false
       }
     })
@@ -820,12 +941,14 @@ export class LlmTextAgent {
     return run
   }
 
-  /** Get the executor agent for one model id, reusing/resuming/creating its stable
-   *  session. `model === ''` selects the shared default-model agent. */
-  private async ensureAgent(model = ''): Promise<Agent> {
-    const cached = this.agents.get(model)
+  /** Get the executor agent for one (scope, model) route, reusing/resuming/creating
+   *  its stable session. `scope === ''` selects the shared global agent; a roomId
+   *  selects that room's dedicated agent. `model === ''` selects the default model. */
+  private async ensureAgent(scope: string, model = ''): Promise<Agent> {
+    const key = scopeKey(scope, model)
+    const cached = this.agents.get(key)
     if (cached !== undefined) return cached
-    const sessionId = model === '' ? executorSession() : executorModelSession(model)
+    const sessionId = this.sessionIdFor(scope, model)
     const selection = this.deps.agentDefaultModel.currentSelection()
     // A pinned model overrides just the route's model id; the provider + any
     // reasoning effort come from the default selection (same Bailian provider).
@@ -841,7 +964,7 @@ export class LlmTextAgent {
     // and every text/review/intent turn fails.
     const live = this.deps.agents.get(sessionId)
     if (live !== undefined) {
-      this.agents.set(model, live)
+      this.agents.set(key, live)
       return live
     }
     let agent: Agent
@@ -861,9 +984,60 @@ export class LlmTextAgent {
       agent = (await this.deps.agents.resume({ resumeSessionId: sessionId, agentOptions, setup })).agent
     }
     await agent.whenIdle()
-    this.agents.set(model, agent)
-    this.deps.logger.info('[movie-executor] text agent opened (model: %s)', model === '' ? 'default' : model)
+    this.agents.set(key, agent)
+    this.deps.logger.info('[movie-executor] text agent opened (scope: %s, model: %s)', scope === '' ? 'global' : scope, model === '' ? 'default' : model)
     return agent
+  }
+
+  /** The durable session id for one (scope, model) route, honoring rotation. */
+  private sessionIdFor(scope: string, model: string): SessionId {
+    const base = executorScopeSession(scope)
+    const withModel = model === '' ? base : brandString<SessionId>(`${base}:${model}`)
+    const gen = this.sessionGen.get(scopeKey(scope, model)) ?? 0
+    return gen === 0 ? withModel : brandString<SessionId>(`${withModel}~gen${gen}`)
+  }
+
+  /** Retire one (scope, model) saturated session: the next ensureAgent opens a
+   *  fresh `~genN` one. Scoped so one room's saturation never rotates another's. */
+  private rotateSession(scope: string, model: string): void {
+    const key = scopeKey(scope, model)
+    this.sessionGen.set(key, (this.sessionGen.get(key) ?? 0) + 1)
+    this.agents.delete(key)
+  }
+
+  /**
+   * Room-clear hook: forget ONE room's durable executor session history (or, with
+   * no `roomId`, every room's). Each in-use model route for the scope is rotated
+   * to a fresh `~genN` id (so the next turn opens an EMPTY context even though the
+   * core registry still caches the prior live session under the old id), the
+   * in-memory agents are dropped, and the scope's on-disk logs are deleted so a
+   * host restart cannot resume the stale history either.
+   *
+   * Sessions are per-room (see the module header), so this resets ONLY the text/
+   * router context of the room whose host ran `/clear` — other rooms are untouched.
+   * Serialized behind the turn queue so it never interleaves an in-flight turn.
+   * @param roomId - the room to forget, or `''` for every room (global reset).
+   * @returns the number of on-disk session log directories removed.
+   */
+  clearSessions(roomId = ''): Promise<number> {
+    return this.enqueue(async (): Promise<number> => {
+      // Rotate every in-process route for this scope (all scopes when roomId is
+      // ''), plus the scope's default-model route, so the next turn opens a
+      // brand-new id with neither a live registry entry nor a durable log.
+      const keys = new Set<string>()
+      for (const key of this.agents.keys()) {
+        if (roomId === '' || key.startsWith(`${roomId}${SCOPE_KEY_SEP}`)) keys.add(key)
+      }
+      keys.add(scopeKey(roomId, ''))
+      for (const key of keys) {
+        this.sessionGen.set(key, (this.sessionGen.get(key) ?? 0) + 1)
+        this.agents.delete(key)
+      }
+      const removed = deleteExecutorSessionLogs(this.deps.cwd, roomId === '' ? undefined : roomId)
+      // Operator-visible (ctx.logger never reaches logs/gateway.log).
+      console.log('[movie-executor] session history cleared scope=%s (rotated %d route(s), removed %d durable log dir(s))', roomId === '' ? '<global>' : roomId, keys.size, removed)
+      return removed
+    })
   }
 
   /**
@@ -874,8 +1048,8 @@ export class LlmTextAgent {
    * underlying turn is not cancellable — on timeout it is simply abandoned (the
    * caller degrades) and may still warm the agent cache in the background.
    */
-  private runTurn(prompt: string, label: string, model = '', images: readonly ImageBlock[] = [], timeoutMs?: number): Promise<string> {
-    const inner = this.runTurnInner(prompt, label, model, images)
+  private runTurn(prompt: string, label: string, model = '', images: readonly ImageBlock[] = [], timeoutMs?: number, scope = ''): Promise<string> {
+    const inner = this.runTurnInner(prompt, label, model, images, false, scope)
     if (timeoutMs === undefined || timeoutMs <= 0) return inner
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout((): void => {
@@ -889,9 +1063,9 @@ export class LlmTextAgent {
   }
 
   /** The un-timed turn body: create/resume the agent, submit, drive to idle. */
-  private async runTurnInner(prompt: string, label: string, model = '', images: readonly ImageBlock[] = []): Promise<string> {
+  private async runTurnInner(prompt: string, label: string, model = '', images: readonly ImageBlock[] = [], retried = false, scope = ''): Promise<string> {
     if (this.closed) throw new Error('executor text agent disposed')
-    const agent = await this.ensureAgent(model)
+    const agent = await this.ensureAgent(scope, model)
     const firstSeq = Number(agent.session.seq)
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: prompt }, ...images],
@@ -912,7 +1086,18 @@ export class LlmTextAgent {
       // is the only place the operator sees why a text step failed.
       const failure = turnFailure(agent.session, firstSeq)
       const detail = failure === null ? '' : `: ${failure.slice(0, 300)}`
+      // Context-saturation self-heal: a durable session whose history has grown
+      // into the model's context window ends EVERY turn at max-tokens with no
+      // text (indistinguishable from an outage upstream). Rotate to a fresh
+      // session and retry ONCE; the rotated id persists for the process life.
+      if (!retried && failure === null && turnHitMaxTokens(agent.session, firstSeq)) {
+        console.log('[movie-executor] %s hit a saturated session context (max-tokens, no text); rotating session and retrying once', label)
+        this.rotateSession(scope, model)
+        return this.runTurnInner(prompt, label, model, images, true, scope)
+      }
       this.deps.logger.warn('[movie-executor] %s produced no text%s', label, detail)
+      // Operator-visible twin of the warn above (gateway.log never shows ctx.logger).
+      console.log('[movie-executor] %s produced no text%s', label, detail)
       throw new Error(`${label} produced no text${detail}`)
     }
     return text

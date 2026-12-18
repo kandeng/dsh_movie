@@ -83,6 +83,7 @@ import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { parseClearCommand } from './movie-executor/chat-clear.ts'
 import { buildHelpText, parseHelpCommand } from './movie-executor/chat-help.ts'
+import { parseStatusCommand } from './movie-executor/chat-status.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { t } from './movie-executor/bot-i18n.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -263,6 +264,24 @@ export interface GatewayServerDeps {
    * the turn the human message itself triggered). Absent → no status reporting.
    */
   reportRouterReachability?: ((roomId: string, reachable: boolean) => void) | undefined
+  /**
+   * `/status` body builder (owned by the plugin closure in `index.ts`, which
+   * holds the live router state + backend presence + the matrix-chat service
+   * handle). Absent → the `/status` listener is not registered (the voice-path
+   * guards still swallow the command so no model ever sees it).
+   */
+  statusText?: ((locale: string) => string) | undefined
+  /**
+   * `/clear` executor-session reset hook (owned by the plugin closure in
+   * `index.ts`, which holds the LlmTextAgent). Wipes the durable text/router
+   * session history for ONE room so a room clear forgets that room's LLM context
+   * too, not just its per-room memory + canvas. Sessions are per-room, so other
+   * rooms' text/router context is untouched.
+   * Absent (no text seam) → nothing extra is wiped.
+   * @param roomId - the room whose dedicated executor session is forgotten.
+   * @returns the number of on-disk session log directories removed.
+   */
+  resetExecutorSession?: ((roomId: string) => Promise<number>) | undefined
 }
 
 /**
@@ -307,9 +326,10 @@ export interface IntentMiner {
    * Decide whether an utterance asks to edit the canvas graph, and if so distill
    * it into one imperative intent.
    * @param utterance - the inbound human message body.
+   * @param roomId - the room the utterance arrived in (its dedicated executor session scope).
    * @returns the distilled intent, or `null` when no graph edit was requested.
    */
-  mineIntent(utterance: string): Promise<string | null>
+  mineIntent(utterance: string, roomId: string): Promise<string | null>
 }
 
 /**
@@ -350,22 +370,23 @@ export type RoomMessageSubscribe = (handler: (message: RoomMessageLike) => void)
  * interface so the gateway never depends on the concrete Bailian class.
  */
 export interface DirectorRouter {
-  /** Route one inbound message; reports the decision + whether the model was reachable. */
-  routeTurn(utterance: string, memoryContext: string, gateActive?: boolean): Promise<DirectorRouteResult>
+  /** Route one inbound message; reports the decision + whether the model was
+   *  reachable. The roomId selects that room's dedicated executor session. */
+  routeTurn(utterance: string, memoryContext: string, gateActive?: boolean, roomId?: string): Promise<DirectorRouteResult>
   /** Compress a recent conversation window into the running summary. */
-  summarize(windowText: string, priorSummary: string): Promise<string>
+  summarize(windowText: string, priorSummary: string, roomId: string): Promise<string>
   /**
    * Phase-9 consumer classifier: map one utterance onto the controller's turn
    * vocabulary + extracted slot values. `LlmTextAgent.classifyTurn` satisfies it.
    */
-  classifyTurn(utterance: string, context: ClassifyContext): Promise<TurnClassification>
+  classifyTurn(utterance: string, context: ClassifyContext, roomId: string): Promise<TurnClassification>
   /**
    * General clarification controller seam: run ONE pre-built clarify prompt
    * (belief-update classification or outline drafting) and return its raw text.
    * Optional — only the clarify controller needs it; `LlmTextAgent.clarifyTurn`
    * satisfies it. Absent → the clarify controller is not constructed.
    */
-  clarifyTurn?(prompt: string, label: string): Promise<string>
+  clarifyTurn?(prompt: string, label: string, roomId: string): Promise<string>
 }
 
 /**
@@ -571,7 +592,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability, statusText, resetExecutorSession } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -683,7 +704,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         notifier,
         executor: planExecutor,
         committer: controllerCommitter,
-        classify: (utterance: string, context: ClassifyContext): Promise<TurnClassification> => router.classifyTurn(utterance, context),
+        classify: (utterance: string, context: ClassifyContext, roomId: string): Promise<TurnClassification> => router.classifyTurn(utterance, context, roomId),
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         logger,
       })
@@ -711,7 +732,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         },
         executor: planExecutor,
         committer: controllerCommitter,
-        llm: { clarifyTurn: (prompt: string, label: string): Promise<string> => router.clarifyTurn!(prompt, label) },
+        llm: { clarifyTurn: (prompt: string, label: string, roomId: string): Promise<string> => router.clarifyTurn!(prompt, label, roomId) },
         availability: executorAvailability,
         store: createClarifyStore(workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces')),
         registry: clarifyRegistry,
@@ -802,7 +823,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const body = message.body.trim()
     // Never mine our own narration (defensive; the bot is already filtered out).
     if (body === '' || parseTxnNarration(body) !== null) return
-    const intent = await intentMiner.mineIntent(body)
+    const intent = await intentMiner.mineIntent(body, message.roomId)
     // ctx.logger.info is filtered at the default level, and a `NONE` classify is
     // otherwise completely silent, so trace the mine decision on stdout.
     console.log('[movie-gateway] D7 mine room=%s intent=%s', message.roomId, intent === null ? 'NONE' : JSON.stringify(intent))
@@ -869,6 +890,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (parseClearCommand(message.body) !== null) return
     // The model-free `/help` fast-path owns this message; never mine it as intent.
     if (parseHelpCommand(message.body) !== null) return
+    // The model-free `/status` fast-path owns this message; never mine it as intent.
+    if (parseStatusCommand(message.body) !== null) return
     const roomId = message.roomId
     const prior = d7Queues.get(roomId) ?? Promise.resolve()
     const next = prior.then(
@@ -964,7 +987,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const windowText = memory.readWindow(roomId, pending)
       .map((entry): string => `${entry.kind}${entry.by !== undefined ? `(${entry.by})` : ''}: ${entry.text}`)
       .join('\n')
-    const next = await router.summarize(windowText, summary.text)
+    const next = await router.summarize(windowText, summary.text, roomId)
     memory.putSummary(roomId, next, total)
     console.log('[movie-gateway] director summarized room=%s entries=%d', roomId, total)
   }
@@ -1034,9 +1057,14 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     // 2) Bot session memory + clarify belief card (full forget).
     memory?.clearRoom(roomId)
+    // 2b) This room's durable executor session history (the text/router LLM
+    //     context). Sessions are per-room, so this forgets ONLY this room's LLM
+    //     history; other rooms are untouched. Degrades to 0 when the text seam is
+    //     absent.
+    const sessionsRemoved = resetExecutorSession !== undefined ? await resetExecutorSession(roomId) : 0
     // 3) Visible Matrix conversation (host-brokered redaction; degrades to 0).
     const redacted = await identity.clearRoomMessages(roomId)
-    console.log('[movie-gateway] room clear room=%s redacted=%d', roomId, redacted)
+    console.log('[movie-gateway] room clear room=%s redacted=%d executor-session-logs=%d', roomId, redacted, sessionsRemoved)
     // 4) Confirmation, posted after the redaction so it is not itself erased.
     await notifier.postText(roomId, t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.', String(redacted)))
   }
@@ -1074,6 +1102,29 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     void runHelpCommand(message).catch((error: unknown): void => {
       console.log('[movie-gateway] /help handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
       logger.warn('[movie-gateway] /help handler failed room=%s: %s', message.roomId, String(error))
+    })
+  }
+
+  /**
+   * `/status`: post the live connection status (AI providers + Matrix/Synapse),
+   * the same content family as the boot status notice. Model-free, read-only
+   * and available to ANY room member, so it posts immediately without a queue.
+   * @param message - the inbound `/status` message.
+   */
+  async function runStatusCommand(message: RoomMessageLike): Promise<void> {
+    const locale = memory?.getState(message.roomId).locale ?? 'en'
+    const body = statusText !== undefined
+      ? statusText(locale)
+      : t(locale, 'Status reporting is unavailable in this deployment.')
+    await notifier.postText(message.roomId, body)
+  }
+
+  /** Fan-out listener: reply to a `/status` command (ignore everything else). */
+  function handleStatusMessage(message: RoomMessageLike): void {
+    if (parseStatusCommand(message.body) === null) return
+    void runStatusCommand(message).catch((error: unknown): void => {
+      console.log('[movie-gateway] /status handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] /status handler failed room=%s: %s', message.roomId, String(error))
     })
   }
 
@@ -1148,6 +1199,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (parseClearCommand(body) !== null) return
     // The model-free `/help` fast-path owns this message; never route it to the model.
     if (parseHelpCommand(body) !== null) return
+    // The model-free `/status` fast-path owns this message; never route it to the model.
+    if (parseStatusCommand(body) !== null) return
 
     // Lazily expire a zombie plan gate on room activity (no room enumeration).
     planExecutor?.sweepExpired(roomId)
@@ -1166,7 +1219,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const gateActive = gate === 'awaiting-mode' || gate === 'awaiting-step'
 
     const context = memory.assemble(roomId, MEMORY_ASSEMBLE_BUDGET)
-    const { decision, reachable } = await router.routeTurn(utterance, context, gateActive)
+    const { decision, reachable } = await router.routeTurn(utterance, context, gateActive, roomId)
     // Reactive AI-connection status: tell the host whether the model was reached
     // so it can report a down/warming line into THIS room (no polling).
     reportRouterReachability?.(roomId, reachable)
@@ -1241,6 +1294,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (parseClearCommand(body) !== null) return
     // The model-free `/help` fast-path owns this message; never route it to the model.
     if (parseHelpCommand(body) !== null) return
+    // The model-free `/status` fast-path owns this message; never route it to the model.
+    if (parseStatusCommand(body) !== null) return
     // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
     // controller also sweeps inside its turn).
     planExecutor?.sweepExpired(roomId)
@@ -1315,6 +1370,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // it so the command is never routed to a model nor handled twice.
   const unsubscribeHelpMessages =
     onRoomMessage !== undefined ? onRoomMessage(handleHelpMessage) : undefined
+  // `/status` needs the live-state hook from the plugin closure; without it the
+  // command stays swallowed by the voice-path guards but answers nothing.
+  const unsubscribeStatusMessages =
+    onRoomMessage !== undefined && statusText !== undefined ? onRoomMessage(handleStatusMessage) : undefined
   if (conversation !== undefined) startSweeper()
   // Operability: state WHICH rung of the voice ladder actually owns the room
   // reply (the master switch arms all three; precedence picks one).
@@ -3034,6 +3093,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       unsubscribeControllerMessages?.()
       unsubscribeClearMessages?.()
       unsubscribeHelpMessages?.()
+      unsubscribeStatusMessages?.()
       // Phase-9: clear the ONE proactive sweeper and drop the controller state so
       // a host reload never leaks a timer or a stale room mapping (R1).
       if (sweepTimer !== undefined) {

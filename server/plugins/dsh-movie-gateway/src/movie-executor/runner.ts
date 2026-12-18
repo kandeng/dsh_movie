@@ -49,10 +49,12 @@ export interface RunnerLogger {
  * to the canned {@link MediaProvider} so the runner still completes.
  * @param classType - the text step's node class (`MovieScript`/`MovieShotPlan`).
  * @param inputs - the node's resolved prompt inputs.
+ * @param roomId - the room this run was triggered from (its dedicated executor
+ *   session scope; `''` = the shared global scope for room-less/offline runs).
  * @returns the generated text artifact.
  */
 export interface StepTextGenerator {
-  (classType: string, inputs: Record<string, unknown>): Promise<string>
+  (classType: string, inputs: Record<string, unknown>, roomId: string): Promise<string>
 }
 
 /**
@@ -282,7 +284,7 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                   return typeof value === 'string' ? value : undefined
                 },
                 availability: deps.availability,
-                ...(deps.stepText === undefined ? {} : { text: deps.stepText }),
+                ...(deps.stepText === undefined ? {} : { text: (classType: string, inputs: Record<string, unknown>): Promise<string> => deps.stepText!(classType, inputs, deps.roomId ?? '') }),
                 media: deps.mediaProvider,
                 // Cache node seams: the card store bound to this room + node, and
                 // the human name resolver for card labels («sourceName» «seq»).
@@ -368,7 +370,7 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                 ...(result.styleWarnings === undefined ? {} : { styleWarnings: result.styleWarnings }),
               }
             } else if (isTextStep(currentType, deps.stepText)) {
-              const text = await deps.stepText?.(currentType, currentInputs)
+              const text = await deps.stepText?.(currentType, currentInputs, deps.roomId ?? '')
               output = { artifact: text ?? '', media: false }
             } else {
               const generation = await deps.mediaProvider.generate(currentType, currentInputs, { signal: controller.signal })

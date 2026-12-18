@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: बंद",
   "ComfyUI: online": "ComfyUI: ऑनलाइन",
   "ComfyUI: starting": "ComfyUI: शुरू हो रहा है",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: कनेक्ट नहीं है।",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: कनेक्ट है (सिंक {0}, {1} कमरे)।",
   " Tell me a story idea to begin.": " शुरुआत करने के लिए मुझे कोई कहानी का विचार बताएँ।",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " मैं अभी भी मॉडल कनेक्शन को वार्म अप कर रहा हूँ, इसलिए मैं इस संदेश का जवाब अभी नहीं दे सका। जैसे ही यह तैयार होगा, मैं उत्तर दूँगा।",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " मैं अभी AI प्रदाता तक नहीं पहुँच पा रहा हूँ, इसलिए मैं इस संदेश को प्रोसेस नहीं कर सका। कृपया कुछ देर बाद फिर से प्रयास करें।",

@@ -73,6 +73,10 @@ export const HELP_ENTRIES: readonly HelpEntry[] = [
     command: '/clear',
     summary: 'Reset this room — redact the chat history, forget the bot memory, and empty the canvas graph (host only; /clean is an alias).',
   },
+  {
+    command: '/status',
+    summary: 'Show the live connection status of the AI providers and Matrix/Synapse.',
+  },
 ]
 
 /**

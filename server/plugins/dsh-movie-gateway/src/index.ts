@@ -568,6 +568,20 @@ export function apply(ctx: Context, config: Config): void {
       void chat.postText(roomId, `${aiStatusLine(state, locale)}\n${tail.trimStart()}`)
     }
     /**
+     * `/status` command body: the SAME AI-status line the boot notice posts,
+     * plus a live Matrix/Synapse transport line read from the matrix-chat
+     * service handle. Built here because `routerState` and the backend
+     * presence live in this closure; the posting glue is the `statusText`
+     * hook handed to the gateway server.
+     */
+    function statusText(locale: string): string {
+      const st = ctx.get('matrixChat')?.status()
+      const matrix = st === undefined || !st.running
+        ? t(locale, 'Matrix/Synapse: not connected.')
+        : t(locale, 'Matrix/Synapse: connected (sync {0}, {1} rooms).', st.syncState ?? 'starting', String(st.joinedRooms))
+      return `${aiStatusLine(routerState, locale)}\n${matrix}`
+    }
+    /**
      * React to an inbound room message. A room always hears its AI status the
      * first time it is alive; afterwards it stays quiet while healthy, but is
      * re-told whenever the router is degraded (warming/unreachable) so the user
@@ -635,7 +649,7 @@ export function apply(ctx: Context, config: Config): void {
         workspaceRoot,
         mediaProvider: routingMediaProvider,
         availability,
-        ...(llmText === undefined ? {} : { stepText: (classType: string, inputs: Record<string, unknown>): Promise<string> => llmText.text(classType, inputs) }),
+        ...(llmText === undefined ? {} : { stepText: (classType: string, inputs: Record<string, unknown>, roomId: string): Promise<string> => llmText.text(classType, inputs, roomId) }),
         matrixChat,
         ...(movieMarket === undefined ? {} : { movieMarket }),
         // P8-M5/P8-M7: pre-run health gate. Uses the cheap cached probe (a
@@ -680,6 +694,16 @@ export function apply(ctx: Context, config: Config): void {
         ...(aiVoiceSwitch && llmText !== undefined
           ? { conversationalDirector: true, conversationController: true, clarifyController: true, memory, router: llmText, reportRouterReachability }
           : {}),
+        // `/status` body builder: always armed (read-only, model-free), even
+        // when the AI voice ladder is off — the status line then simply reports
+        // the router as warming/unreachable and the backend presence.
+        statusText,
+        // `/clear` also wipes THIS room's durable executor session history (the
+        // text/router LLM context), so a room clear forgets the whole session —
+        // conversation, canvas, per-room memory AND the room's LLM log. Sessions
+        // are per-room, so other rooms are untouched. Armed only when the real
+        // text seam exists; degrades to a no-op otherwise.
+        ...(llmText === undefined ? {} : { resetExecutorSession: (roomId: string): Promise<number> => llmText.clearSessions(roomId) }),
         ...(ctx.jobs === undefined ? {} : { jobs: ctx.jobs }),
         // Audio Generator editor 试听: wire the audition seam only when a
         // Bailian TTS key is configured (ttsConfig present); otherwise the

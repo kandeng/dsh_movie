@@ -39,6 +39,7 @@ import type { ClassifyContext } from '../plugins/dsh-movie-gateway/src/movie-exe
 import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/dsh-movie-gateway/src/canvas-agent.ts'
 import { parseClearCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-clear.ts'
 import { buildHelpText, parseHelpCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-help.ts'
+import { parseStatusCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-status.ts'
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
@@ -374,8 +375,18 @@ async function run(): Promise<void> {
     check('help lists /help', helpEn.includes('/help'))
     check('help lists /clear', helpEn.includes('/clear'))
     check('help mentions the /clean alias', helpEn.includes('/clean'))
-    check('help is a header + one line per command', helpEn.split('\n').length === 3, helpEn)
+    check('help lists /status', helpEn.includes('/status'))
+    check('help is a header + one line per command', helpEn.split('\n').length === 4, helpEn)
     check('an unknown locale falls back to English', buildHelpText('zz') === helpEn)
+
+    process.stdout.write('\n— /status command parser —\n')
+    check('parses /status', parseStatusCommand('/status')?.spelling === '/status')
+    check('parses /STATUS (case-insensitive)', parseStatusCommand('  /STATUS')?.spelling === '/status')
+    check('trailing args are ignored', parseStatusCommand('/status please')?.spelling === '/status')
+    check('/statuses is not a command', parseStatusCommand('/statuses list') === null)
+    check('a mid-message /status is not a command', parseStatusCommand('the /status line?') === null)
+    check('ordinary chat is not a status command', parseStatusCommand('what is the status of the run') === null)
+    check('an empty body is not a status command', parseStatusCommand('   ') === null)
 
     process.stdout.write('\n— workspace memory clearRoom (full forget) —\n')
     const clearRoom = '!verify-clear:localhost'

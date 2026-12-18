@@ -22,6 +22,18 @@ if [ -f "$ROOT/server/comfy.env" ]; then
   . "$ROOT/server/comfy.env"
 fi
 
+# The cordis core credentials seam resolves `apiKeyEnv` (BAILIAN_API_KEY) from
+# the PROCESS environment, while the plugin legs read server/.env from disk by
+# themselves. Without exporting .env here the daemonized gateway boots with an
+# empty key: every text/router turn fails (boot warm-up FAILED, silent clarify
+# turns) even though the key itself is valid on the Bailian host.
+if [ -f "$ROOT/server/.env" ]; then
+  # shellcheck disable=SC1091
+  set -a
+  . "$ROOT/server/.env"
+  set +a
+fi
+
 port_up() { ss -ltn 2>/dev/null | grep -q ":$1 "; }
 
 wait_port() { # $1 port, $2 label, $3 timeout seconds

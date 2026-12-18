@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: aus",
   "ComfyUI: online": "ComfyUI: online",
   "ComfyUI: starting": "ComfyUI: wird gestartet",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: nicht verbunden.",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: verbunden (Sync {0}, {1} Räume).",
   " Tell me a story idea to begin.": " Erzähl mir eine Story-Idee, um zu beginnen.",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " Ich bereite die Modellverbindung noch vor und konnte diese Nachricht daher noch nicht beantworten. Ich antworte, sobald alles bereit ist.",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " Ich kann den KI-Anbieter gerade nicht erreichen und konnte diese Nachricht daher nicht verarbeiten. Bitte versuche es gleich noch einmal.",

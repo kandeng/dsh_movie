@@ -27,9 +27,10 @@ export interface ClarifyLlm {
    * Run one bounded clarification turn.
    * @param prompt - the full prompt.
    * @param label - telemetry label.
+   * @param roomId - the room being clarified (its dedicated executor session scope).
    * @returns the raw reply text ('' on failure/timeout).
    */
-  clarifyTurn(prompt: string, label: string): Promise<string>
+  clarifyTurn(prompt: string, label: string, roomId: string): Promise<string>
 }
 
 /** What kind of move the user's message makes. */

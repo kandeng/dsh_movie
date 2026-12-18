@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: dimatikan",
   "ComfyUI: online": "ComfyUI: dalam talian",
   "ComfyUI: starting": "ComfyUI: sedang dimulakan",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: tidak disambungkan.",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: disambungkan (segerak {0}, {1} bilik).",
   " Tell me a story idea to begin.": " Beritahu saya idea cerita untuk bermula.",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " Saya masih memanaskan sambungan model, jadi saya belum dapat menjawab mesej ini. Saya akan membalas sebaik sahaja ia sedia.",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " Saya tidak dapat mencapai penyedia AI sekarang, jadi saya tidak dapat memproses mesej ini. Sila cuba sebentar lagi.",

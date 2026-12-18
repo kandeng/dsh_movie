@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: 꺼짐",
   "ComfyUI: online": "ComfyUI: 온라인",
   "ComfyUI: starting": "ComfyUI: 시작 중",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: 연결되지 않음.",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: 연결됨 (동기화 {0}, {1}개 방).",
   " Tell me a story idea to begin.": " 시작할 이야기 아이디어를 알려주세요.",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " 아직 모델 연결을 준비하는 중이어서 이 메시지에 답변할 수 없습니다. 준비되는 즉시 응답하겠습니다.",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " 지금 AI 제공업체에 연결할 수 없어 이 메시지를 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",

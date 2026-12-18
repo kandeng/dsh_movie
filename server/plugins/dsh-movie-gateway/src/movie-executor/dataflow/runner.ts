@@ -252,7 +252,7 @@ export async function runDataflowPrompt(
     }),
     seams: {
       availability: deps.availability,
-      ...(deps.stepText === undefined ? {} : { text: deps.stepText }),
+      ...(deps.stepText === undefined ? {} : { text: (classType: string, inputs: Record<string, unknown>): Promise<string> => deps.stepText!(classType, inputs, deps.roomId ?? '') }),
       media: deps.mediaProvider,
       ...(deps.tool === undefined ? {} : { tool: deps.tool }),
     },

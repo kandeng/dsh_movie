@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI：關閉",
   "ComfyUI: online": "ComfyUI：上線",
   "ComfyUI: starting": "ComfyUI：啟動中",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse：未連線。",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse：已連線（同步 {0}，{1} 個房間）。",
   " Tell me a story idea to begin.": " 告訴我一個故事點子來開始吧。",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " 我仍在為模型連線進行暖機，因此暫時無法回覆這則訊息。準備好後我會立即回應。",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " 我目前無法連線到 AI 提供者，因此無法處理這則訊息。請稍後再試一次。",

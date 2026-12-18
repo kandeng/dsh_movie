@@ -12,6 +12,8 @@
   "ComfyUI: off": "ComfyUI: kapalı",
   "ComfyUI: online": "ComfyUI: çevrimiçi",
   "ComfyUI: starting": "ComfyUI: başlatılıyor",
+  "Matrix/Synapse: not connected.": "Matrix/Synapse: bağlı değil.",
+  "Matrix/Synapse: connected (sync {0}, {1} rooms).": "Matrix/Synapse: bağlı (senk {0}, {1} oda).",
   " Tell me a story idea to begin.": " Başlamak için bana bir hikaye fikri anlat.",
   " I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.": " Model bağlantısını hâlâ hazırlıyorum, bu yüzden bu mesaja henüz yanıt veremedim. Hazır olur olmaz cevaplayacağım.",
   " I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.": " Şu anda yapay zeka sağlayıcısına ulaşamıyorum, bu nedenle bu mesajı işleyemedim. Lütfen birazdan tekrar deneyin.",

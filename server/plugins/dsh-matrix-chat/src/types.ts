@@ -110,6 +110,8 @@ export interface MatrixChatStatus {
   syncState: string | null
   /** Number of rooms with a live agent inbox. */
   rooms: number
+  /** Number of Matrix rooms the bot client has actually joined. */
+  joinedRooms: number
 }
 
 /**

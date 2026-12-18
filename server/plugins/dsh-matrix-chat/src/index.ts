@@ -122,6 +122,9 @@ export function apply(ctx: Context, config: Config): void {
     botUserId: config.botUserId === '' ? null : config.botUserId,
     syncState,
     rooms: inbox.roomCount,
+    joinedRooms: client === null
+      ? 0
+      : client.getRooms().filter((room) => room.getMyMembership() === 'join').length,
   })
 
   /** Handle one inbound human text message: relay, run the agent, post the reply. */

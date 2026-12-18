@@ -232,7 +232,7 @@ export class ClarifyController {
     }
     if (gate === 'awaiting-mode' || gate === 'awaiting-step') {
       const schema = card === null ? null : this.schemaOf(card)
-      const verdict = await this.classify(schema, card, utterance)
+      const verdict = await this.classify(schema, card, utterance, roomId)
       if (verdict?.kind === 'approve') {
         await this.deps.executor.onGateDecision(roomId, senderId, { action: 'approve' })
         return this.transition('gate-approve', card)
@@ -248,7 +248,7 @@ export class ClarifyController {
     // A card in review absorbs an approve/reject as the checkpoint verdict.
     if (card !== null && card.status === 'review') {
       const schema = this.schemaOf(card)
-      const verdict = await this.classify(schema, card, utterance)
+      const verdict = await this.classify(schema, card, utterance, roomId)
       if (verdict?.kind === 'approve') {
         const done: BeliefCard = { ...card, status: 'done', pendingReview: '', pendingAsk: '', updatedAt: now }
         this.save(roomId, done)
@@ -305,7 +305,7 @@ export class ClarifyController {
     }
 
     // Otherwise run the belief classifier and fold its verdict in.
-    const verdict = await this.classify(schema, card, utterance)
+    const verdict = await this.classify(schema, card, utterance, roomId)
     if (verdict === null || verdict.kind === 'chatter') {
       return this.transition('silent', card)
     }
@@ -465,7 +465,7 @@ export class ClarifyController {
   private async draftPlan(roomId: string, card: BeliefCard, schema: FamilySchema, locale: string, now: number): Promise<ClarifyTransition> {
     let outlines: string[] = []
     try {
-      const reply = await this.deps.llm.clarifyTurn(buildDraftPrompt(schema, card, locale), 'clarify-draft')
+      const reply = await this.deps.llm.clarifyTurn(buildDraftPrompt(schema, card, locale), 'clarify-draft', roomId)
       outlines = parseDraftReply(reply)
     } catch (error) {
       this.deps.logger.warn('[clarify] draft-plan failed room=%s: %s', roomId, error instanceof Error ? error.message : String(error))
@@ -643,10 +643,10 @@ export class ClarifyController {
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
-  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string): Promise<ClarifyVerdict | null> {
+  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string): Promise<ClarifyVerdict | null> {
     if (schema === null) return null
     try {
-      const reply = await this.deps.llm.clarifyTurn(buildBeliefPrompt(schema, card, utterance), 'clarify')
+      const reply = await this.deps.llm.clarifyTurn(buildBeliefPrompt(schema, card, utterance), 'clarify', roomId)
       const verdict = parseBeliefReply(reply, schema)
       if (verdict === null) clarifyMetrics.parseFailures += 1
       return verdict
