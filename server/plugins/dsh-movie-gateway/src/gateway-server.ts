@@ -282,6 +282,26 @@ export interface GatewayServerDeps {
    * @returns the number of on-disk session log directories removed.
    */
   resetExecutorSession?: ((roomId: string) => Promise<number>) | undefined
+  /**
+   * Optional bot room-join subscription (wired from `ctx.on('matrix/room-joined')`).
+   * When present the slash control plane flushes replies it queued while a room
+   * was pre-join, so a `/status` answered before the bot joined still lands in
+   * durable room history exactly once. Absent -> queued mirrors never flush.
+   */
+  onRoomJoined?: RoomJoinedSubscribe | undefined
+  /**
+   * Optional synchronous bot-membership query (wired from `ctx.matrixChat.isJoined`).
+   * The control plane posts a slash reply now when the bot is joined, else queues
+   * it for the join-time flush. Absent -> replies always post immediately
+   * (today's behavior), so an unwired seam never strands a Matrix-ingress reply.
+   */
+  isJoined?: ((roomId: string) => boolean) | undefined
+  /**
+   * Optional bot transport readiness reader (wired from `ctx.matrixChat.status()`).
+   * Backs the Leg C `room/bot-state` out-of-band pre-join banner. Absent -> the
+   * method reports a not-running/zero snapshot.
+   */
+  botState?: (() => MatrixBotStateSnapshot | undefined) | undefined
 }
 
 /**
@@ -356,6 +376,13 @@ export interface RoomMessageLike {
   msgtype?: string | undefined
   /** The `mxc://` content uri for a relayed media message (absent for text). */
   mediaUrl?: string | undefined
+  /**
+   * The control-plane reconciliation key (`dsh.cmdId`) the web UI stamps on a
+   * slash line it also invoked over `room/command`. When present and already
+   * executed, the Matrix-ingress slash listeners skip it so a dual-ingress
+   * command produces exactly one reply.
+   */
+  cmdId?: string | undefined
 }
 
 /**
@@ -363,6 +390,28 @@ export interface RoomMessageLike {
  * `(handler) => ctx.on('matrix/room-message', handler)` satisfies this.
  */
 export type RoomMessageSubscribe = (handler: (message: RoomMessageLike) => void) => () => void
+
+/**
+ * Subscribe to bot room-join transitions; returns an unsubscribe function.
+ * `(handler) => ctx.on('matrix/room-joined', ({ roomId }) => handler(roomId))`
+ * satisfies it. The slash control plane uses it to flush replies it mirrored
+ * into a queue while the room was still pre-join.
+ */
+export type RoomJoinedSubscribe = (handler: (roomId: string) => void) => () => void
+
+/**
+ * A structured snapshot of the bot transport readiness (the pre-join banner).
+ * Structurally the subset of `dsh-matrix-chat`'s `MatrixChatStatus` the Leg C
+ * `room/bot-state` method reports; read out-of-band (never over Matrix).
+ */
+export interface MatrixBotStateSnapshot {
+  /** Whether the bot client is started and syncing. */
+  running: boolean
+  /** Current matrix-js-sdk sync state name, or null when not syncing. */
+  syncState: string | null
+  /** Number of Matrix rooms the bot client has actually joined. */
+  joinedRooms: number
+}
 
 /**
  * The slice-2 conversational director router + memory-summarizer seam. `LlmTextAgent`
@@ -592,7 +641,7 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability, statusText, resetExecutorSession } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, intentMiner, onRoomMessage, movieMarket, beforeRun, audition, conversationalDirector, conversationController, clarifyController, memory, router, reportRouterReachability, statusText, resetExecutorSession, onRoomJoined, isJoined, botState } = deps
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -1026,24 +1075,37 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /** Per-room serialization so concurrent `/clear` passes never interleave. */
-  const clearQueues = new Map<string, Promise<void>>()
+  const clearQueues = new Map<string, Promise<unknown>>()
 
   /**
-   * Handle the host-only `/clear` | `/clean` room reset: commit an EMPTY graph
-   * as a new HEAD (open canvases redraw blank via the usual `committed` frame),
-   * drop the bot's per-room session memory + clarify belief card, then redact
-   * the visible Matrix conversation as the room host. The confirmation is
-   * posted AFTER the redaction so it survives the clear.
-   * @param message - the inbound command message.
+   * Run a `/clear` pass behind the room's prior pass and resolve its reply.
+   * Serializing here (not in each caller) means the Matrix ingress and the
+   * control-plane ingress share ONE queue, so a clear can never interleave.
    */
-  async function runClearCommand(message: RoomMessageLike): Promise<void> {
-    const roomId = message.roomId
+  function serializeClear<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
+    const prior = clearQueues.get(roomId) ?? Promise.resolve()
+    const next = prior.then(fn, fn)
+    clearQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    return next
+  }
+
+  /**
+   * Execute the host-only `/clear` | `/clean` room reset and RETURN the reply
+   * body (the caller delivers it, AFTER the redaction, so it survives the
+   * clear): commit an EMPTY graph as a new HEAD (open canvases redraw blank via
+   * the usual `committed` frame), drop the bot's per-room session memory +
+   * clarify belief card + durable executor session, then redact the visible
+   * Matrix conversation as the room host. A non-host actor gets the refusal line.
+   * @param roomId - the room to reset.
+   * @param actorId - the acting principal (host-seat gate).
+   * @returns the confirmation body, or the host-only refusal body.
+   */
+  async function runClearCommand(roomId: string, actorId: MatrixUserId): Promise<string> {
     // Read the locale BEFORE wiping state (the clear deletes state.json).
     const locale = memory?.getState(roomId).locale ?? 'en'
     const host = await identity.roomHost(roomId)
-    if (host === null || host !== message.senderId) {
-      await notifier.postText(roomId, t(locale, 'Only the room host{0} can clear the room.', host === null ? '' : ` (${host})`))
-      return
+    if (host === null || host !== actorId) {
+      return t(locale, 'Only the room host{0} can clear the room.', host === null ? '' : ` (${host})`)
     }
     // 1) Canvas graph: forward-commit an EMPTY graph so HEAD is blank and every
     //    open Studio canvas redraws from the broadcast (history stays immutable).
@@ -1065,66 +1127,153 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // 3) Visible Matrix conversation (host-brokered redaction; degrades to 0).
     const redacted = await identity.clearRoomMessages(roomId)
     console.log('[movie-gateway] room clear room=%s redacted=%d executor-session-logs=%d', roomId, redacted, sessionsRemoved)
-    // 4) Confirmation, posted after the redaction so it is not itself erased.
-    await notifier.postText(roomId, t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.', String(redacted)))
-  }
-
-  /** Enqueue one `/clear` pass behind the room's prior pass (never interleave). */
-  function handleClearMessage(message: RoomMessageLike): void {
-    if (parseClearCommand(message.body) === null) return
-    const roomId = message.roomId
-    const prior = clearQueues.get(roomId) ?? Promise.resolve()
-    const next = prior.then(
-      (): Promise<void> => runClearCommand(message),
-      (): Promise<void> => runClearCommand(message),
-    )
-    clearQueues.set(roomId, next.then((): void => undefined, (): void => undefined))
-    void next.catch((error: unknown): void => {
-      console.log('[movie-gateway] clear handler failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
-      logger.warn('[movie-gateway] clear handler failed room=%s: %s', roomId, String(error))
-    })
+    // 4) Confirmation body, returned so the caller posts it after the redaction.
+    return t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.', String(redacted))
   }
 
   /**
-   * The model-free `/help` reply: list every chat slash command with a
+   * The model-free `/help` reply body: every chat slash command with a
    * one-sentence explanation. Available to ANY room member (read-only, no host
-   * gate, no destructive effect), so it posts immediately without a queue.
-   * @param message - the inbound `/help` message.
+   * gate, no destructive effect).
+   * @param roomId - the room (its locale selects the rendering).
+   * @returns the help text body.
    */
-  async function runHelpCommand(message: RoomMessageLike): Promise<void> {
-    const locale = memory?.getState(message.roomId).locale ?? 'en'
-    await notifier.postText(message.roomId, buildHelpText(locale))
-  }
-
-  /** Fan-out listener: reply to a `/help` command (ignore everything else). */
-  function handleHelpMessage(message: RoomMessageLike): void {
-    if (parseHelpCommand(message.body) === null) return
-    void runHelpCommand(message).catch((error: unknown): void => {
-      console.log('[movie-gateway] /help handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
-      logger.warn('[movie-gateway] /help handler failed room=%s: %s', message.roomId, String(error))
-    })
+  function runHelpCommand(roomId: string): string {
+    const locale = memory?.getState(roomId).locale ?? 'en'
+    return buildHelpText(locale)
   }
 
   /**
-   * `/status`: post the live connection status (AI providers + Matrix/Synapse),
-   * the same content family as the boot status notice. Model-free, read-only
-   * and available to ANY room member, so it posts immediately without a queue.
-   * @param message - the inbound `/status` message.
+   * The model-free `/status` reply body: the live connection status (AI
+   * providers + Matrix/Synapse), the same content family as the boot status
+   * notice. Read-only and available to ANY room member.
+   * @param roomId - the room (its locale selects the rendering).
+   * @returns the status body (or an unavailable notice when the hook is absent).
    */
-  async function runStatusCommand(message: RoomMessageLike): Promise<void> {
-    const locale = memory?.getState(message.roomId).locale ?? 'en'
-    const body = statusText !== undefined
+  function runStatusCommand(roomId: string): string {
+    const locale = memory?.getState(roomId).locale ?? 'en'
+    return statusText !== undefined
       ? statusText(locale)
       : t(locale, 'Status reporting is unavailable in this deployment.')
-    await notifier.postText(message.roomId, body)
   }
 
-  /** Fan-out listener: reply to a `/status` command (ignore everything else). */
-  function handleStatusMessage(message: RoomMessageLike): void {
-    if (parseStatusCommand(message.body) === null) return
-    void runStatusCommand(message).catch((error: unknown): void => {
-      console.log('[movie-gateway] /status handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
-      logger.warn('[movie-gateway] /status handler failed room=%s: %s', message.roomId, String(error))
+  /**
+   * The SINGLE slash-command executor shared by BOTH ingresses (the Matrix
+   * room-message listeners and the Leg C `room/command` control plane). Parses
+   * the body, enforces roles, runs the command's side effects, and RETURNS the
+   * reply body WITHOUT posting — delivery is the caller's job (`deliverSlash`)
+   * so the control plane can render it immediately and mirror it to the room.
+   * @param roomId - the room the command targets.
+   * @param body - the raw composer line.
+   * @param actorId - the acting principal (host-seat gate for `/clear`).
+   * @returns the reply body, or `null` when the body is not a slash command.
+   */
+  async function runSlashCommand(roomId: string, body: string, actorId: MatrixUserId): Promise<string | null> {
+    if (parseClearCommand(body) !== null) return serializeClear(roomId, (): Promise<string> => runClearCommand(roomId, actorId))
+    if (parseHelpCommand(body) !== null) return runHelpCommand(roomId)
+    if (parseStatusCommand(body) !== null) return runStatusCommand(roomId)
+    return null
+  }
+
+  /**
+   * Slash replies mirrored while a room was still pre-join, keyed by room and
+   * flushed on the `matrix/room-joined` signal so the durable room copy lands
+   * exactly once the bot can post it.
+   */
+  const mirrorQueue = new Map<string, Array<{ reply: string; cmdId?: string }>>()
+
+  /**
+   * Client-generated command ids already executed over the control plane
+   * (bounded). The Matrix-ingress listeners skip a message whose `dsh.cmdId` is
+   * here, so a dual-ingress command produces exactly one reply.
+   */
+  const executedCmdIds = new Set<string>()
+  /** Bound on {@link executedCmdIds} so a long-lived gateway never grows it forever. */
+  const EXECUTED_CMDIDS_CAP = 500
+
+  /** Record an executed cmdId, evicting the oldest beyond the cap. */
+  function rememberCmdId(cmdId: string): void {
+    if (executedCmdIds.has(cmdId)) return
+    executedCmdIds.add(cmdId)
+    while (executedCmdIds.size > EXECUTED_CMDIDS_CAP) {
+      const oldest = executedCmdIds.values().next().value
+      if (oldest === undefined) break
+      executedCmdIds.delete(oldest)
+    }
+  }
+
+  /**
+   * Deliver a slash reply into the room. Posts NOW when the bot has joined
+   * (carrying `dsh.cmdId` so the web can reconcile its pending bubble with the
+   * persisted event); otherwise queues it for the join-time flush.
+   * @param roomId - the target room.
+   * @param reply - the reply body.
+   * @param cmdId - the reconciliation key, when the command came via the web.
+   * @returns true when the reply was posted (durable), false when queued.
+   */
+  async function deliverSlash(roomId: string, reply: string, cmdId?: string): Promise<boolean> {
+    const joined = isJoined === undefined ? true : isJoined(roomId)
+    const options = cmdId === undefined ? undefined : { customContent: { 'dsh.cmdId': cmdId } }
+    if (!joined) {
+      const queued = mirrorQueue.get(roomId) ?? []
+      queued.push(cmdId === undefined ? { reply } : { reply, cmdId })
+      mirrorQueue.set(roomId, queued)
+      console.log('[movie-gateway] slash reply queued for pre-join room=%s cmdId=%s', roomId, cmdId ?? '-')
+      return false
+    }
+    if (matrixChat === undefined) return false
+    try {
+      return await matrixChat.postText(roomId, reply, options)
+    } catch (error) {
+      logger.warn('[movie-gateway] slash reply post failed room=%s: %s', roomId, String(error))
+      return false
+    }
+  }
+
+  /**
+   * Flush a room's queued slash replies now that the bot has joined. Runs on the
+   * `matrix/room-joined` signal; posts each queued reply in order (with its
+   * `dsh.cmdId`) so the pre-join `/status` copy lands in durable history once.
+   * @param roomId - the room the bot just joined.
+   */
+  function flushMirrorQueue(roomId: string): void {
+    const queued = mirrorQueue.get(roomId)
+    mirrorQueue.delete(roomId)
+    if (queued === undefined || queued.length === 0 || matrixChat === undefined) return
+    console.log('[movie-gateway] flushing %d queued slash repl(ies) into joined room=%s', queued.length, roomId)
+    void (async (): Promise<void> => {
+      for (const item of queued) {
+        try {
+          await matrixChat.postText(roomId, item.reply, item.cmdId === undefined ? undefined : { customContent: { 'dsh.cmdId': item.cmdId } })
+        } catch (error) {
+          logger.warn('[movie-gateway] queued slash flush failed room=%s: %s', roomId, String(error))
+        }
+      }
+    })()
+  }
+
+  /**
+   * The UNIFIED Matrix-ingress slash listener: recognizes `/clear`, `/help` and
+   * `/status`, skips a command already executed over the control plane (dual-
+   * ingress dedupe by `dsh.cmdId`), else runs it through the shared executor and
+   * delivers the reply into the room. Registered when the room event source is
+   * wired; every voice path early-returns on these parses so a command is never
+   * routed to a model nor handled twice.
+   * @param message - the inbound room message.
+   */
+  function handleSlashMessage(message: RoomMessageLike): void {
+    const body = message.body
+    if (parseClearCommand(body) === null && parseHelpCommand(body) === null && parseStatusCommand(body) === null) return
+    // Dual-ingress dedupe: the web UI already ran this command over the control
+    // plane (and mirrored/queued the reply), so ignore the Matrix copy.
+    if (message.cmdId !== undefined && executedCmdIds.has(message.cmdId)) return
+    void (async (): Promise<void> => {
+      const reply = await runSlashCommand(message.roomId, body, message.senderId)
+      if (reply === null) return
+      await deliverSlash(message.roomId, reply, message.cmdId)
+    })().catch((error: unknown): void => {
+      console.log('[movie-gateway] slash handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] slash handler failed room=%s: %s', message.roomId, String(error))
     })
   }
 
@@ -1360,20 +1509,18 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     conversation !== undefined && onRoomMessage !== undefined
       ? onRoomMessage(handleControllerMessage)
       : undefined
-  // The host-only `/clear` | `/clean` reset is independent of EVERY voice switch:
-  // always armed when the room event source is wired, while each voice path
-  // early-returns on it so the message is never handled twice nor routed to a model.
-  const unsubscribeClearMessages =
-    onRoomMessage !== undefined ? onRoomMessage(handleClearMessage) : undefined
-  // `/help` is available to EVERY member (read-only, model-free): always armed
-  // when the room event source is wired, while each voice path early-returns on
-  // it so the command is never routed to a model nor handled twice.
-  const unsubscribeHelpMessages =
-    onRoomMessage !== undefined ? onRoomMessage(handleHelpMessage) : undefined
-  // `/status` needs the live-state hook from the plugin closure; without it the
-  // command stays swallowed by the voice-path guards but answers nothing.
-  const unsubscribeStatusMessages =
-    onRoomMessage !== undefined && statusText !== undefined ? onRoomMessage(handleStatusMessage) : undefined
+  // The slash commands (`/clear` | `/clean`, `/help`, `/status`) are independent
+  // of EVERY voice switch: ONE unified listener is always armed when the room
+  // event source is wired, while each voice path early-returns on these parses so
+  // a command is never routed to a model nor handled twice. `/clear` stays
+  // host-only and `/help`+`/status` are member-available inside the executor.
+  const unsubscribeSlashMessages =
+    onRoomMessage !== undefined ? onRoomMessage(handleSlashMessage) : undefined
+  // Flush slash replies mirrored while a room was pre-join on the bot's join
+  // signal, so a `/status` answered before the bot joined still lands in durable
+  // room history exactly once. Armed only when the join source is wired.
+  const unsubscribeRoomJoined =
+    onRoomJoined !== undefined ? onRoomJoined((roomId: string): void => { flushMirrorQueue(roomId) }) : undefined
   if (conversation !== undefined) startSweeper()
   // Operability: state WHICH rung of the voice ladder actually owns the room
   // reply (the master switch arms all three; precedence picks one).
@@ -2284,6 +2431,65 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         sendApi(res, ok(payload))
         return
       }
+      case 'room/command': {
+        // Direct control-plane slash invocation (browser -> gateway). The browser
+        // NEVER runs slash logic; the gateway is the single executor and returns
+        // the reply so the web renders it immediately (even pre-join), then
+        // mirrors/queues it into the room. `cmdId` is the client idempotency key,
+        // recorded here so the same command arriving later over the Matrix
+        // ingress is skipped (a dual-ingress command yields exactly one reply).
+        const roomId = stringParam(params, 'roomId')
+        const body = stringParam(params, 'body')
+        const cmdId = stringParam(params, 'cmdId')
+        if (roomId === undefined || body === undefined || cmdId === undefined || cmdId === '') {
+          sendApi(res, err('bad-request', 'roomId, body and a non-empty cmdId are required'))
+          return
+        }
+        const role = await identity.roomRole(roomId, principal.userId)
+        if (role === 'none') {
+          sendApi(res, err('forbidden', 'role "none" may not run room commands; room membership required'))
+          return
+        }
+        const reply = await runSlashCommand(roomId, body, principal.userId)
+        if (reply === null) {
+          // Not a recognized slash command: tell the client to fall back to a
+          // plain Matrix send (it never executes the logic itself).
+          const notCommand: LegCResponse<'room/command'> = { cmdId, reply: null, mirrored: false, notACommand: true }
+          sendApi(res, ok(notCommand))
+          return
+        }
+        // Record BEFORE delivering so a racing Matrix copy of the same command is
+        // deduped even if it lands while we post.
+        rememberCmdId(cmdId)
+        const mirrored = await deliverSlash(roomId, reply, cmdId)
+        const payload: LegCResponse<'room/command'> = { cmdId, reply, mirrored, notACommand: false }
+        sendApi(res, ok(payload))
+        return
+      }
+      case 'room/bot-state': {
+        // Out-of-band bot-transport readiness for the pre-join banner. Read over
+        // the control plane (never Matrix) so the web can show "bot not joined
+        // yet" during the boot/cold-start window instead of silent nothing.
+        const roomId = stringParam(params, 'roomId')
+        if (roomId === undefined) {
+          sendApi(res, err('bad-request', 'roomId is required'))
+          return
+        }
+        const role = await identity.roomRole(roomId, principal.userId)
+        if (role === 'none') {
+          sendApi(res, err('forbidden', 'role "none" may not read the bot state; room membership required'))
+          return
+        }
+        const snapshot = botState?.()
+        const payload: LegCResponse<'room/bot-state'> = {
+          running: snapshot?.running ?? false,
+          syncState: snapshot?.syncState ?? null,
+          joinedRooms: snapshot?.joinedRooms ?? 0,
+          joined: isJoined === undefined ? false : isJoined(roomId),
+        }
+        sendApi(res, ok(payload))
+        return
+      }
       case 'canvas/script': {
         // P3-M3: a POST triggers generation and returns a txnId; the script
         // itself is delivered over the `canvas/script` mux channel correlated by
@@ -3091,9 +3297,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       unsubscribeRoomMessages?.()
       unsubscribeDirectorMessages?.()
       unsubscribeControllerMessages?.()
-      unsubscribeClearMessages?.()
-      unsubscribeHelpMessages?.()
-      unsubscribeStatusMessages?.()
+      unsubscribeSlashMessages?.()
+      unsubscribeRoomJoined?.()
+      // Drop any pre-join mirrored slash replies + the dedupe set so a host
+      // reload never leaks them into the next process life.
+      mirrorQueue.clear()
+      executedCmdIds.clear()
       // Phase-9: clear the ONE proactive sweeper and drop the controller state so
       // a host reload never leaks a timer or a stale room mapping (R1).
       if (sweepTimer !== undefined) {

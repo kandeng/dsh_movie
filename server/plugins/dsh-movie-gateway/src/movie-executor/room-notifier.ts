@@ -67,6 +67,13 @@ export interface VideoRefEcho {
 export interface PostTextOptions {
   /** Matrix user ids to `@`-mention (notify) alongside the message. */
   mentions?: string[]
+  /**
+   * Extra top-level `m.room.message` content fields (e.g. `{ 'dsh.cmdId': id }`)
+   * merged into the event. The slash control plane uses it so a mirrored reply
+   * carries its reconciliation key into durable room history; structurally
+   * satisfied by `ctx.matrixChat.postText`'s `customContent`.
+   */
+  customContent?: Record<string, unknown>
 }
 
 /** The minimal room-posting seam (`ctx.matrixChat` is structurally compatible). */

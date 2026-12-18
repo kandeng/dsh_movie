@@ -305,6 +305,29 @@ export interface RoomNamespace {
   'room/locale.put': Method<{ roomId: MatrixRoomId; locale: string }, { locale: string }>
   /** Read the room's current bot locale (`'en'` when never set). */
   'room/locale.get': Method<{ roomId: MatrixRoomId }, { locale: string }>
+  /**
+   * Direct control-plane slash-command invocation (browser -> gateway). The
+   * browser NEVER executes slash logic; it posts the raw composer line and the
+   * gateway (the single executor) parses/runs it and returns the reply body so
+   * the web UI can render it immediately, even before the bot has joined the
+   * room. `cmdId` is a client-generated idempotency key: the gateway records it
+   * and skips re-executing the same command when it later arrives over the
+   * Matrix ingress (the web also persists the command line into the room).
+   * `notACommand` tells the client to fall back to a plain Matrix send.
+   */
+  'room/command': Method<
+    { roomId: MatrixRoomId; body: string; cmdId: string },
+    { cmdId: string; reply: string | null; mirrored: boolean; notACommand: boolean }
+  >
+  /**
+   * Out-of-band bot-transport readiness for one room (the pre-join banner).
+   * Read over the control plane (never Matrix) so the web UI can show "bot not
+   * joined yet" during the boot/cold-start window instead of silent nothing.
+   */
+  'room/bot-state': Method<
+    { roomId: MatrixRoomId },
+    { running: boolean; syncState: string | null; joinedRooms: number; joined: boolean }
+  >
 }
 
 /**
@@ -635,6 +658,8 @@ export const IMPLEMENTED_METHODS: readonly LegCMethod[] = [
   'room/transferHost',
   'room/locale.put',
   'room/locale.get',
+  'room/command',
+  'room/bot-state',
   'canvas/script',
   'canvas/result',
   'canvas/replan',

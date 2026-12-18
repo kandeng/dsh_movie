@@ -137,6 +137,13 @@
       <button v-if="quoteMenu.msg.mine" type="button" role="menuitem" class="danger" @click="deleteFromMenu">{{ translate("删除") }}</button>
     </div>
 
+    <!-- ACT: 预入群 readiness 横幅：bot 尚未加入本群时非阻塞提示，说明 /status 等指令结果
+         由网关（唯一执行者）实时返回，房间副本会在 bot 入群后补齐。 -->
+    <div v-if="activeRoomId && !botJoined" class="botBanner" role="status">
+      <icon-bell :size="14" aria-hidden="true" />
+      <span>{{ translate("机器人尚未加入本群；下面的 /status 等指令结果由网关实时返回，房间副本将在其入群后补齐") }}</span>
+    </div>
+
     <footer class="chatComposer">
       <!-- ACT: 团队弹层：花名册（缩小头像+昵称三色）+ 添加/删除队友（两段式确认）；遮罩层点外关闭。 -->
       <div v-if="teamVisible" class="teamBackdrop" @click="teamVisible = false"></div>
@@ -271,6 +278,7 @@ import iconFileUpload from "@/icons/file_upload.svg";
 import { previewKind } from "@/utils/textPreview";
 import { useAuthStore } from "@/stores/auth";
 import { useMatrixChat, type ChatMessage, type TeamMember } from "@/composables/useMatrixChat";
+import { useGatewayCommand } from "@/composables/useGatewayCommand";
 import { artifactStat } from "@/composables/useArtifactStat";
 
 // ACT: 可复用的「房间时间线聊天框」（计划 Task 3）。它是 Chat 页与 Studio 页共用的同一个组件，
@@ -303,8 +311,9 @@ const {
   activeRoomId, isHost, myUserId, timeline, typingNames, pendingQuote,
   teamMembers, inviteTeammate, kickTeammate, transferHost, searchUsers, mediaUrl,
   bootstrap, setActiveRoom, createRoom, acceptInvite,
-  sendText, sendFile, deleteMessage, noteTyping,
+  sendText, sendFile, deleteMessage, noteTyping, notePendingReply,
 } = useMatrixChat();
+const { postCommand, getBotState } = useGatewayCommand();
 
 const draft = ref("");
 // ACT: 待发送附件暂存（参考 mesh ChatPanel 的 pending 模型）：视频舞台「截图并附加」把标注后的
@@ -492,6 +501,7 @@ async function deleteFromMenu() {
 }
 onBeforeUnmount(() => {
   if (anchorTimer) clearTimeout(anchorTimer);
+  stopBotStatePolling();
   window.removeEventListener("click", closeQuoteMenu);
   window.removeEventListener("keydown", onQuoteMenuKey);
   // ACT: 卸载时释放所有未发送暂存截图的 blob URL，避免泄漏。
@@ -542,7 +552,7 @@ async function send() {
     for (const shot of shots) {
       await sendFile(shot.file);
     }
-    if (text) await sendText(text);
+    if (text) await sendMaybeCommand(text);
     await scrollToBottom();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : "发送失败");
@@ -550,6 +560,60 @@ async function send() {
     for (const shot of shots) URL.revokeObjectURL(shot.url);
   }
 }
+
+// ACT: 直接斜杠指令控制平面（计划 Task 5）。浏览器从不执行斜杠逻辑：以 / 开头的整行 POST 给
+// 网关（唯一执行者），网关跑完立即回权威 reply，我们即时渲染为 bot 气泡（cmdId 关联，等真实
+// 镜像事件落地后自动对账去重）；同时把指令行本身持久化进房间历史（带 dsh.cmdId，网关据此对
+// Matrix 入口去重）。非指令 / 网关不可用时回落到普通 Matrix 发送，绝不丢消息。
+async function sendMaybeCommand(text: string) {
+  if (!text.startsWith("/")) { await sendText(text); return; }
+  const roomId = activeRoomId.value;
+  if (!roomId) { await sendText(text); return; }
+  const cmdId = crypto.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    const result = await postCommand(roomId, text, cmdId);
+    if (result.notACommand || result.reply === null) { await sendText(text); return; }
+    // 指令行落库（带 cmdId）；网关镜像回复可能已先落地，二者靠 cmdId 对账。
+    await sendText(text, { "dsh.cmdId": cmdId });
+    // 即时渲染权威回复；真实 bot 事件同步到达后由 refreshTimeline 对账丢弃这条 pending。
+    notePendingReply(roomId, cmdId, result.reply);
+  } catch (err) {
+    console.warn("[chat] 控制平面指令失败，回落普通发送:", err);
+    await sendText(text);
+  }
+}
+
+// ── 预入群 readiness 横幅（计划 Task 5）：轮询 room/bot-state，bot 未入群时提示
+//    「以下指令结果由网关实时返回」，让冷启动/未入群窗口可见而非静默。 ──
+const botJoined = ref(true);
+let botStateTimer: ReturnType<typeof setInterval> | null = null;
+
+async function pollBotState() {
+  const roomId = activeRoomId.value;
+  if (!roomId || !ready.value) { botJoined.value = true; return; }
+  try {
+    const state = await getBotState(roomId);
+    botJoined.value = state.joined;
+  } catch {
+    // 网关瞬时不可达时不打扰用户：默认视为已入群（横幅只在明确 joined=false 时出现）。
+    botJoined.value = true;
+  }
+}
+
+function stopBotStatePolling() {
+  if (botStateTimer !== null) { clearInterval(botStateTimer); botStateTimer = null; }
+}
+
+function startBotStatePolling() {
+  stopBotStatePolling();
+  void pollBotState();
+  botStateTimer = setInterval(() => { void pollBotState(); }, 3000);
+}
+
+watch([activeRoomId, ready], () => {
+  if (ready.value && activeRoomId.value) startBotStatePolling();
+  else { stopBotStatePolling(); botJoined.value = true; }
+}, { immediate: true });
 
 async function submitCreate() {
   if (actionBusy.value || !createName.value.trim()) return;
@@ -1299,6 +1363,21 @@ void props;
     font-size: 14px;
     cursor: pointer;
   }
+}
+
+// ACT: 预入群横幅：输入区上方一条淡警示条，非阻塞（不遮挡发送）。
+.botBanner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 16px;
+  padding: 6px 10px;
+  border: 1px solid var(--el-color-warning-light-5);
+  border-radius: var(--ui-radius, 8px);
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .chatComposer {

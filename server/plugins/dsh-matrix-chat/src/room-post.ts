@@ -58,12 +58,13 @@ export interface RoomPoster {
   sendVideoRef(roomId: string, ref: VideoRefPost, options?: PostOptions): Promise<void>
 }
 
-/** Build the optional relation/mention fields shared by text and file posts. */
+/** Build the optional relation/mention/custom fields shared by text and file posts. */
 function relate(options?: PostOptions): Record<string, unknown> {
   return {
     ...(options?.mentions?.length ? { 'm.mentions': { user_ids: options.mentions } } : {}),
     ...(options?.html ? { format: 'org.matrix.custom.html', formatted_body: options.html } : {}),
     ...(options?.replyTo ? { 'm.relates_to': { 'm.in_reply_to': { event_id: options.replyTo } } } : {}),
+    ...(options?.customContent ?? {}),
   }
 }
 

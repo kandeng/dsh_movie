@@ -24,7 +24,7 @@ import z from '@deepseek-ai/schemastery'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { startGatewayServer, type GatewayHandle } from './gateway-server.ts'
+import { startGatewayServer, type GatewayHandle, type MatrixBotStateSnapshot } from './gateway-server.ts'
 import type { RoomPoster } from './movie-executor/room-notifier.ts'
 import { CanvasScriptAgent } from './canvas-agent.ts'
 import { MovieDirector } from './movie-team/director.ts'
@@ -685,6 +685,18 @@ export function apply(ctx: Context, config: Config): void {
         ...(llmText === undefined || !d7Switch ? {} : { intentMiner: llmText }),
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
+        // Slash control-plane seams: flush pre-join mirrored replies on the bot's
+        // room join, decide post-now vs queue on membership, and read out-of-band
+        // transport readiness for the `room/bot-state` pre-join banner. Resolved
+        // PER CALL so a late matrix-chat activation is survived (same reason as
+        // the `matrixChat` poster above).
+        onRoomJoined: (handler): (() => void) =>
+          ctx.on('matrix/room-joined', (payload): void => { handler(payload.roomId) }),
+        isJoined: (roomId: string): boolean => ctx.get('matrixChat')?.isJoined(roomId) ?? false,
+        botState: (): MatrixBotStateSnapshot | undefined => {
+          const st = ctx.get('matrixChat')?.status()
+          return st === undefined ? undefined : { running: st.running, syncState: st.syncState, joinedRooms: st.joinedRooms }
+        },
         // Conversational AI voice gate: arm the WHOLE precedence ladder (director
         // + controller + clarify) ONLY when the master switch is on AND the real
         // router exists; the gateway then selects the topmost voice whose seam is

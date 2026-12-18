@@ -162,7 +162,7 @@ export function apply(ctx: Context, config: Config): void {
     const sender = event.getSender()
     if (sender === config.botUserId) return null
     if (event.getType() !== 'm.room.message') return null
-    const content = event.getContent<{ msgtype?: string; body?: string; url?: string }>() ?? {}
+    const content = event.getContent<{ msgtype?: string; body?: string; url?: string; 'dsh.cmdId'?: string }>() ?? {}
     const msgtype = content.msgtype
     const isMedia = msgtype === 'm.image' || msgtype === 'm.video' || msgtype === 'm.audio' || msgtype === 'm.file'
     if (msgtype !== 'm.text' && !isMedia) return null
@@ -177,6 +177,12 @@ export function apply(ctx: Context, config: Config): void {
     if (isMedia) {
       message.msgtype = msgtype
       if (typeof content.url === 'string' && content.url !== '') message.mediaUrl = content.url
+    }
+    // Control-plane reconciliation key: the web UI stamps `dsh.cmdId` on a slash
+    // line it also invoked over `room/command`, so the gateway can skip
+    // re-executing an already-run command that arrives here over Matrix.
+    if (typeof content['dsh.cmdId'] === 'string' && content['dsh.cmdId'] !== '') {
+      message.cmdId = content['dsh.cmdId']
     }
     return message
   }
@@ -253,6 +259,10 @@ export function apply(ctx: Context, config: Config): void {
         ctx.logger.warn('[matrix-chat] joinRoom %s failed: %s', roomId, String(error))
         return false
       }
+    },
+    isJoined(roomId: MatrixRoomId): boolean {
+      if (client === null) return false
+      return client.getRoom(roomId)?.getMyMembership() === 'join'
     },
     async postText(roomId: MatrixRoomId, body: string, options?: PostOptions): Promise<boolean> {
       if (poster === null) return false
@@ -379,8 +389,20 @@ export function apply(ctx: Context, config: Config): void {
     // Auto-accept invites: a human who creates a room and invites the bot pulls
     // it in without a host round-trip, which is how "bot joins provisioned
     // rooms" works for user-created rooms. Degrades (logs) rather than throws.
+    // On the join transition itself we (a) signal `matrix/room-joined` so the
+    // gateway can flush slash replies mirrored while the room was pre-join, and
+    // (b) run the bounded+deduped catch-up scan so pre-join human messages from
+    // NON-web ingresses (Element, a probe user) are replayed instead of dropped.
     instance.on(sdk.RoomEvent.MyMembership, (room, membership) => {
-      if (membership !== 'invite' || disposed) return
+      if (disposed) return
+      if (membership === 'join') {
+        ctx.emit('matrix/room-joined', { roomId: room.roomId })
+        void relayMissedMessages(instance).catch((error: unknown) => {
+          ctx.logger.warn('[matrix-chat] join-time catch-up %s failed: %s', room.roomId, String(error))
+        })
+        return
+      }
+      if (membership !== 'invite') return
       void instance.joinRoom(room.roomId).catch((error: unknown) => {
         ctx.logger.warn('[matrix-chat] auto-accept invite %s failed: %s', room.roomId, String(error))
       })

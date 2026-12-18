@@ -41,6 +41,12 @@ export type ChatMessage = {
   // 记录 roomId + 工作区相对路径，url 已改写成网关 Range 流地址（内存态、含当前会话令牌），
   // 卡片据此做 HEAD 探活并渲染可播/不可用状态。普通 mxc 视频消息为 undefined。
   workspaceVideo?: { roomId: string; path: string };
+  // ACT: 直接控制平面（browser→gateway）斜杠指令的回执关联键。bot 镜像回复事件携带
+  // content['dsh.cmdId']；本地即时渲染的 pending 气泡也带同一 cmdId，时间线刷新时据此对账：
+  // 真实事件落地即丢弃 pending 气泡，避免重复。
+  cmdId?: string;
+  // ACT: pendingSync=true 表示这条气泡是控制平面即时返回、尚未在 Matrix 中持久化的回复。
+  pendingSync?: boolean;
 };
 
 // 房间列表项：邀请排在最前，其余按最后一条消息时间倒序。
@@ -77,6 +83,14 @@ const typingNames = ref<string[]>([]);
 // ACT: 待发送的引用（微信式「引用」）：右键消息选「引用」后暂存于此，输入框上方显示引用条；
 // 发送时随 m.relates_to.m.in_reply_to 一起发出并清空；切换房间时一并清空。
 const pendingQuote = ref<ChatMessage["quote"] | null>(null);
+
+/* ─── 控制平面即时回执（直接斜杠指令） ───
+ * ACT: 浏览器从不执行斜杠逻辑；它把整行 POST 给网关，网关（唯一执行者）跑完立即回权威 reply。
+ * 在 bot 尚未入群 / 回复尚未镜像进 Matrix 之前，我们把这条 reply 作为「pending 气泡」即时渲染，
+ * 以 cmdId 为键暂存于此；refreshTimeline 一旦发现携带同一 dsh.cmdId 的真实 bot 事件落地，就丢弃
+ * pending 气泡（对账），保证不重复。key=cmdId。
+ */
+const pendingReplies = new Map<string, { roomId: string; msg: ChatMessage }>();
 
 let client: sdk.MatrixClient | null = null;
 // ACT: client 是普通变量，computed 无法感知它由 null 变成实例。
@@ -241,12 +255,19 @@ function refreshTimeline() {
   if (!room) { timeline.value = []; typingNames.value = []; return; }
   const me = client.getUserId();
   const msgs: ChatMessage[] = [];
+  const seenBotCmdIds = new Set<string>();
   for (const ev of room.getLiveTimeline().getEvents()) {
     if (ev.getType() !== "m.room.message") continue;
     const content = ev.getContent() ?? {};
     const msgtype = typeof content.msgtype === "string" ? content.msgtype : "";
     if (!msgtype) continue;
     const senderId = ev.getSender() ?? "";
+    // ACT: 提取回执关联键 dsh.cmdId（bot 镜像回复与自己持久化的指令行都可能带）。
+    const rawCmdId = content["dsh.cmdId"];
+    const evCmdId = typeof rawCmdId === "string" && rawCmdId !== "" ? rawCmdId : undefined;
+    // ACT: 只有「他人」（bot）发的带 cmdId 事件才算真实回执落地，用于对账 pending 气泡；
+    // 自己发的指令行虽也带 cmdId，但那不是回复，不参与对账。
+    if (evCmdId !== undefined && senderId !== me) seenBotCmdIds.add(evCmdId);
     const mxc = typeof content.url === "string" && content.url.startsWith("mxc://") ? content.url : "";
     // ACT: 媒体消息异步解析成 blob URL（鉴权媒体）；解析完成后会再次刷新时间线。
     if (mxc && !mediaCache.has(mxc)) resolveMedia(mxc);
@@ -281,7 +302,15 @@ function refreshTimeline() {
       mine: senderId === me,
       quote: resolveQuote(room, content),
       workspaceVideo: isWorkspaceVideo ? { roomId: room.roomId, path: relPath } : undefined,
+      cmdId: evCmdId,
     });
+  }
+  // ACT: 对账控制平面 pending 回执：真实 bot 事件（同 cmdId）已落地则丢弃 pending；
+  // 否则把属于本房间的 pending 气泡追加到末尾（它们是刚发出、尚未镜像的最新回复）。
+  const currentRoomId = activeRoomId.value;
+  for (const [cmdId, entry] of pendingReplies) {
+    if (seenBotCmdIds.has(cmdId)) pendingReplies.delete(cmdId);
+    else if (entry.roomId === currentRoomId) msgs.push(entry.msg);
   }
   timeline.value = msgs;
   updateTyping(room);
@@ -463,6 +492,7 @@ function teardown() {
   timeline.value = [];
   videos.value = [];
   typingNames.value = [];
+  pendingReplies.clear();
 }
 
 /* ─── 房间操作 ─── */
@@ -547,25 +577,50 @@ function markRead() {
   if (last) client.sendReadReceipt(last).catch(() => {});
 }
 
-async function sendText(body: string) {
+async function sendText(body: string, extra?: Record<string, unknown>) {
   const text = (body || "").trim();
   if (!client || !activeRoomId.value || !text) return;
   const quote = pendingQuote.value;
   pendingQuote.value = null;
-  if (quote) {
-    // ACT: 引用回复：与服务器侧 roomPost 相同的 m.relates_to.m.in_reply_to 结构；
-    // sendTextMessage 不支持附加 relates_to，故直接发事件（sendEvent 需 bind 保住 this）。
+  // ACT: 需要附加自定义字段（如控制平面指令行的 dsh.cmdId）或引用回复时走 sendEvent；
+  // sendTextMessage 无法携带 relates_to / 自定义 content 字段。sendEvent 需 bind 保住 this。
+  if (quote || extra) {
     const sendEvent = client.sendEvent.bind(client) as unknown as (roomId: string, eventType: string, content: Record<string, unknown>) => Promise<unknown>;
-    await sendEvent(activeRoomId.value, "m.room.message", {
-      msgtype: "m.text",
-      body: text,
-      "m.relates_to": { "m.in_reply_to": { event_id: quote.id } },
-    });
+    const content: Record<string, unknown> = { msgtype: "m.text", body: text, ...(extra ?? {}) };
+    if (quote) content["m.relates_to"] = { "m.in_reply_to": { event_id: quote.id } };
+    await sendEvent(activeRoomId.value, "m.room.message", content);
   } else {
     await client.sendTextMessage(activeRoomId.value, text);
   }
   refreshTimeline();
   refreshRooms();
+}
+
+// ACT: 控制平面即时回执：把网关直接返回的 reply 作为 pending bot 气泡暂存并立即刷新时间线。
+// 以 cmdId 为键；refreshTimeline 一旦发现携带同一 dsh.cmdId 的真实 bot 事件落地即对账丢弃。
+function notePendingReply(roomId: string, cmdId: string, reply: string) {
+  if (!roomId || !cmdId || !reply) return;
+  const botId = botUserId.value;
+  const member = client?.getRoom(roomId)?.getMember(botId);
+  const msg: ChatMessage = {
+    id: `pending-${cmdId}`,
+    senderId: botId,
+    senderName: member?.name || botId,
+    senderAvatar: botAvatarUrl,
+    msgtype: "m.text",
+    body: reply,
+    url: "",
+    mxc: "",
+    thumb: "",
+    mimetype: "",
+    size: 0,
+    ts: Date.now(),
+    mine: false,
+    cmdId,
+    pendingSync: true,
+  };
+  pendingReplies.set(cmdId, { roomId, msg });
+  safe(() => refreshTimeline());
 }
 
 // ACT: 截图发送：上传二进制到 Matrix 内容仓库，再发 m.image 事件。
@@ -781,5 +836,6 @@ export function useMatrixChat() {
     bootstrap, teardown, refreshRooms,
     setActiveRoom, createRoom, joinRoom, acceptInvite,
     sendText, sendImage, sendFile, uploadMedia, deleteMessage, noteTyping, markRead,
+    notePendingReply,
   };
 }

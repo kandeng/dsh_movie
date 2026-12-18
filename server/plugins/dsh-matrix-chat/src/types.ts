@@ -35,6 +35,13 @@ export interface RoomMessage {
   msgtype?: string
   /** The `mxc://` content uri for a relayed media message (absent for text). */
   mediaUrl?: string
+  /**
+   * The control-plane reconciliation key carried on a command line the web UI
+   * also invoked over `room/command` (content field `dsh.cmdId`). When present
+   * and already executed by the gateway, the Matrix ingress skips re-running the
+   * slash command so a dual-ingress command produces exactly one reply.
+   */
+  cmdId?: string
 }
 
 /** An agent reply posted back into a room. */
@@ -57,6 +64,12 @@ export interface PostOptions {
   html?: string
   /** Optional event id to reply to (renders as a quote/thread). */
   replyTo?: string
+  /**
+   * Extra top-level event content fields merged into the `m.room.message`
+   * (e.g. `{ 'dsh.cmdId': id }`). Used by the slash control plane so a mirrored
+   * bot reply carries its reconciliation key into durable room history.
+   */
+  customContent?: Record<string, unknown>
 }
 
 /** A file to post into a room. */
@@ -126,6 +139,12 @@ export interface MatrixChat {
   status(): MatrixChatStatus
   /** Idempotently ensure the bot has joined a room. */
   ensureJoined(roomId: MatrixRoomId): Promise<boolean>
+  /**
+   * Synchronously report whether the bot has ALREADY joined a room (membership
+   * `join`), per the last sync. The slash control plane uses this to decide
+   * whether to post a reply now or queue it for the join-time mirror flush.
+   */
+  isJoined(roomId: MatrixRoomId): boolean
   /** Post an `m.text` message into a room as the bot. */
   postText(roomId: MatrixRoomId, body: string, options?: PostOptions): Promise<boolean>
   /** Upload bytes and post an `m.file` message into a room as the bot. */
@@ -187,5 +206,15 @@ declare module '@deepseek-ai/cordis' {
      * @mode emit
      */
     'matrix/bot-state'(status: MatrixChatStatus): void
+
+    /**
+     * The bot just joined a room (membership transitioned to `join`). Emitted so
+     * the gateway can flush any slash replies mirrored/queued while the room was
+     * still pre-join. A join-time catch-up scan replays pre-join human messages
+     * for non-web ingresses.
+     * @param payload - the room that was joined.
+     * @mode emit
+     */
+    'matrix/room-joined'(payload: { roomId: MatrixRoomId }): void
   }
 }
