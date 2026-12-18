@@ -542,7 +542,12 @@ export function apply(ctx: Context, config: Config): void {
         const readiness = comfyProvider.readiness()
         parts.push(t(locale, readiness.image || readiness.video || readiness.audio ? 'ComfyUI: online' : 'ComfyUI: starting'))
       }
-      return t(locale, 'AI status — {0}.', parts.join(' · '))
+      // Multi-line layout: the localized header sits alone on line 1 and every
+      // backend gets its own line; the template's trailing period closes the
+      // last line. The newlines ride INSIDE {0} so the existing localized
+      // template (header + final period) is reused verbatim and NO new catalog
+      // key is needed.
+      return t(locale, 'AI status — {0}.', `\n${parts.join(',\n')}`)
     }
     /**
      * Post the status line to a room, deduped so one (state, locale) = one line
@@ -560,7 +565,7 @@ export function apply(ctx: Context, config: Config): void {
         : state === 'warming'
           ? ' I am still warming up the model connection, so I could not answer this message yet. I will respond as soon as it is ready.'
           : ' I cannot reach the AI provider right now, so I could not process this message. Please try again in a moment.')
-      void chat.postText(roomId, `${aiStatusLine(state, locale)}${tail}`)
+      void chat.postText(roomId, `${aiStatusLine(state, locale)}\n${tail.trimStart()}`)
     }
     /**
      * React to an inbound room message. A room always hears its AI status the
