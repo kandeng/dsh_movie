@@ -82,6 +82,7 @@ import { SpawnToolStep } from './movie-executor/tool-step.ts'
 import { cannedMediaProvider, type MediaProvider } from './movie-executor/media-provider.ts'
 import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notifier.ts'
 import { parseClearCommand } from './movie-executor/chat-clear.ts'
+import { buildHelpText, parseHelpCommand } from './movie-executor/chat-help.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { t } from './movie-executor/bot-i18n.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -866,6 +867,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (canvasAgent === undefined || intentMiner === undefined || onRoomMessage === undefined) return
     // The host-only `/clear` fast-path owns this message; never mine it as intent.
     if (parseClearCommand(message.body) !== null) return
+    // The model-free `/help` fast-path owns this message; never mine it as intent.
+    if (parseHelpCommand(message.body) !== null) return
     const roomId = message.roomId
     const prior = d7Queues.get(roomId) ?? Promise.resolve()
     const next = prior.then(
@@ -1055,6 +1058,26 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * The model-free `/help` reply: list every chat slash command with a
+   * one-sentence explanation. Available to ANY room member (read-only, no host
+   * gate, no destructive effect), so it posts immediately without a queue.
+   * @param message - the inbound `/help` message.
+   */
+  async function runHelpCommand(message: RoomMessageLike): Promise<void> {
+    const locale = memory?.getState(message.roomId).locale ?? 'en'
+    await notifier.postText(message.roomId, buildHelpText(locale))
+  }
+
+  /** Fan-out listener: reply to a `/help` command (ignore everything else). */
+  function handleHelpMessage(message: RoomMessageLike): void {
+    if (parseHelpCommand(message.body) === null) return
+    void runHelpCommand(message).catch((error: unknown): void => {
+      console.log('[movie-gateway] /help handler failed room=%s: %s', message.roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      logger.warn('[movie-gateway] /help handler failed room=%s: %s', message.roomId, String(error))
+    })
+  }
+
+  /**
    * The director's ACT path (slice 3): one planner turn decides direct vs clarify
    * vs plan. `direct` applies the op-script through the shared ACT pipeline;
    * `clarify` posts the capped questions and opens them in memory; `plan`
@@ -1123,6 +1146,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
     // The host-only `/clear` fast-path owns this message; never route it to the model.
     if (parseClearCommand(body) !== null) return
+    // The model-free `/help` fast-path owns this message; never route it to the model.
+    if (parseHelpCommand(body) !== null) return
 
     // Lazily expire a zombie plan gate on room activity (no room enumeration).
     planExecutor?.sweepExpired(roomId)
@@ -1214,6 +1239,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
     // The host-only `/clear` fast-path owns this message; never route it to the model.
     if (parseClearCommand(body) !== null) return
+    // The model-free `/help` fast-path owns this message; never route it to the model.
+    if (parseHelpCommand(body) !== null) return
     // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
     // controller also sweeps inside its turn).
     planExecutor?.sweepExpired(roomId)
@@ -1283,6 +1310,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // early-returns on it so the message is never handled twice nor routed to a model.
   const unsubscribeClearMessages =
     onRoomMessage !== undefined ? onRoomMessage(handleClearMessage) : undefined
+  // `/help` is available to EVERY member (read-only, model-free): always armed
+  // when the room event source is wired, while each voice path early-returns on
+  // it so the command is never routed to a model nor handled twice.
+  const unsubscribeHelpMessages =
+    onRoomMessage !== undefined ? onRoomMessage(handleHelpMessage) : undefined
   if (conversation !== undefined) startSweeper()
   // Operability: state WHICH rung of the voice ladder actually owns the room
   // reply (the master switch arms all three; precedence picks one).
@@ -3001,6 +3033,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       unsubscribeDirectorMessages?.()
       unsubscribeControllerMessages?.()
       unsubscribeClearMessages?.()
+      unsubscribeHelpMessages?.()
       // Phase-9: clear the ONE proactive sweeper and drop the controller state so
       // a host reload never leaks a timer or a stale room mapping (R1).
       if (sweepTimer !== undefined) {

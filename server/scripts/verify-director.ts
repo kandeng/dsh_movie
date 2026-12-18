@@ -38,6 +38,7 @@ import {
 import type { ClassifyContext } from '../plugins/dsh-movie-gateway/src/movie-executor/conversation-controller.ts'
 import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/dsh-movie-gateway/src/canvas-agent.ts'
 import { parseClearCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-clear.ts'
+import { buildHelpText, parseHelpCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-help.ts'
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
@@ -360,6 +361,21 @@ async function run(): Promise<void> {
     check('a mid-message /clear is not a command', parseClearCommand('please /clear this') === null)
     check('ordinary chat is not a clear command', parseClearCommand('let us clear this up') === null)
     check('an empty body is not a clear command', parseClearCommand('   ') === null)
+
+    process.stdout.write('\n— /help command parser + catalog —\n')
+    check('parses /help', parseHelpCommand('/help')?.spelling === '/help')
+    check('parses /HELP (case-insensitive)', parseHelpCommand('  /HELP')?.spelling === '/help')
+    check('trailing args are ignored', parseHelpCommand('/help me please')?.spelling === '/help')
+    check('/helpful is not a command', parseHelpCommand('/helpful tips') === null)
+    check('a mid-message /help is not a command', parseHelpCommand('can you /help me') === null)
+    check('ordinary chat is not a help command', parseHelpCommand('I need help with the story') === null)
+    check('an empty body is not a help command', parseHelpCommand('   ') === null)
+    const helpEn = buildHelpText('en')
+    check('help lists /help', helpEn.includes('/help'))
+    check('help lists /clear', helpEn.includes('/clear'))
+    check('help mentions the /clean alias', helpEn.includes('/clean'))
+    check('help is a header + one line per command', helpEn.split('\n').length === 3, helpEn)
+    check('an unknown locale falls back to English', buildHelpText('zz') === helpEn)
 
     process.stdout.write('\n— workspace memory clearRoom (full forget) —\n')
     const clearRoom = '!verify-clear:localhost'
