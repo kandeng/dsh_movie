@@ -84,6 +84,14 @@ export interface BeliefCard {
   createdAt: number
   /** Epoch millis of the last transition. */
   updatedAt: number
+  /**
+   * Bounded autonomous-replan counter (the unified {@link MovieAgent} HSM): how
+   * many times a `run-error` observation has reopened the card from EXECUTING
+   * back to THINKING. Capped by `MAX_AGENT_REPLANS` so a persistently failing
+   * pipeline escalates to the host instead of looping forever. Optional and
+   * additive so pre-unification `clarify.json` cards stay loadable (absent = 0).
+   */
+  replanCount?: number | undefined
 }
 
 /** A validated classifier verdict folded into the card. */

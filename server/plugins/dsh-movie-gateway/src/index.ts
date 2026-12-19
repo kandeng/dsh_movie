@@ -93,9 +93,8 @@ function graphNeedsComfyBackend(
  * runtime. The credentials seam (and `llm-pi-ai`'s `apiKeyEnv: BAILIAN_API_KEY`)
  * sources the key from `server/.env`, but DSH does NOT inject that file into
  * `process.env`, so a host launched without the variable exported would read an
- * empty key and silently disable the text seam, the D15 text
- * availability and the D7 intent miner. Prefer the live environment, then fall
- * back to parsing `server/.env`.
+ * empty key and silently disable the text seam and the D15 text availability.
+ * Prefer the live environment, then fall back to parsing `server/.env`.
  *
  * @param serverRoot - absolute path of the `server/` directory.
  * @returns the trimmed key, or `''` when none is configured (key-free degrade).
@@ -118,49 +117,24 @@ function resolveBailianBaseUrl(serverRoot: string): string {
 }
 
 /**
- * D7 (chatroom conversation → canvas graph) master switch, OFF by default.
+ * Master switch for the conversational AI voice, OFF by default.
  *
- * The mined-intent pipeline auto-synthesizes nodes/groups from room chatter —
- * it once turned a single image request into a 17-node "Reference Pack"
- * collection, and chat utterances can never EXECUTE a node, only rebuild the
- * graph. Correct chat→graph semantics (including chat→execute) are a separate,
- * larger redesign, so until then room conversation must not intervene in the
- * workflow graph. Set `MOVIE_CANVAS_D7=1` (live env or `server/.env`) to
- * re-enable the legacy pipeline for experimentation.
+ * ONE switch arms the single per-room `MovieAgent` hierarchical state machine
+ * (IDLE -> THINKING -> TALKING -> EXECUTING over one durable belief card). It
+ * replaced the former three-rung precedence ladder (clarify > conversation
+ * controller > director), the D7 intent-miner, and the slice-1 /drama command,
+ * so there is now exactly ONE conversational voice and this switch simply
+ * decides whether the room has an AI voice at all. When ON (and the text seam is
+ * present) the agent OWNS the room reply (the matrix-chat generic auto-reply
+ * must be off to avoid a double voice) and drives the graph from free-form
+ * chatter. When OFF there is no conversational voice; the Studio Run button
+ * remains available.
  *
  * The name deliberately avoids the `DSH_` prefix: dsh-app-boot treats `DSH_*`
  * as bootstrap-only and THROWS when a discovered `.env` declares one (that is
  * why every `DSH_COMFY_*` launch var lives in `server/comfy.env` instead). A
  * `DSH_`-prefixed switch documented as a `server/.env` entry would therefore
  * stop the gateway from booting at all.
- *
- * @param serverRoot - absolute path to the `server/` directory.
- * @returns true only when the switch is explicitly enabled.
- */
-export function canvasD7Enabled(serverRoot: string): boolean {
-  const raw = readEnvVar(serverRoot, 'MOVIE_CANVAS_D7').toLowerCase()
-  return raw === '1' || raw === 'true' || raw === 'yes' || raw === 'on'
-}
-
-/**
- * Master switch for the conversational AI voice, OFF by default.
- *
- * ONE switch arms the whole precedence ladder of room "voices" — the slice-2
- * conversational director, the Phase-9 consumer conversation controller, and the
- * general clarification controller. They are mutually exclusive at runtime (the
- * gateway selects the topmost whose seam is wired: clarify > controller >
- * director), so arming them individually only ever changed WHICH one spoke,
- * never whether the room had an AI voice at all; a single master switch therefore
- * loses no capability. When ON (and the text seam is present) the best-available
- * voice OWNS the room reply (the matrix-chat generic auto-reply must be off to
- * avoid a double voice) and drives the graph from free-form chatter; the D7 miner
- * is suppressed while a voice is armed. When OFF there is no conversational
- * voice; the Studio Run button remains available.
- *
- * The name deliberately avoids the `DSH_` prefix for the same reason as
- * {@link canvasD7Enabled}: dsh-app-boot THROWS when a discovered `.env` declares
- * a `DSH_*` var, so a `DSH_`-prefixed switch documented as a `server/.env` entry
- * would stop the gateway from booting at all.
  *
  * @param serverRoot - absolute path to the `server/` directory.
  * @returns true only when the switch is explicitly enabled.
@@ -319,25 +293,10 @@ export function apply(ctx: Context, config: Config): void {
       BAILIAN_API_KEY: bailianKey,
       ...(bailianBase === '' ? {} : { BAILIAN_BASE_URL: bailianBase }),
     }
-    // D7 is otherwise invisible when degraded (the listener simply never
-    // registers and ctx.logger.info is filtered at the default level), so state
-    // the arm decision once at boot on stdout for operability. The switch is the
-    // outer gate: chat never touches the graph while it is off, whatever the
-    // credentials say.
-    const d7Switch = canvasD7Enabled(serverRoot)
-    console.log(
-      '[movie-gateway] D7 intent miner %s (switch=%s, key=%s, subagents=%s)',
-      !d7Switch || subagents === undefined || bailianKey === '' ? 'OFF' : 'armed',
-      d7Switch ? 'on' : 'off',
-      bailianKey === '' ? 'missing' : 'set',
-      subagents === undefined ? 'missing' : 'present',
-    )
-    // Conversational AI voice master switch: arms the whole precedence ladder
-    // (clarify > conversation controller > director; the gateway picks the
-    // topmost whose seam is wired). OFF by default; mutually exclusive with
-    // D7 (suppressed while a voice is armed). The memory
-    // store is cheap to build, so it is constructed unconditionally and only
-    // injected when the voice is fully armed below.
+    // Conversational AI voice master switch: arms the unified per-room MovieAgent
+    // hierarchical state machine (the ONE conversational surface). OFF by default.
+    // The memory store is cheap to build, so it is constructed unconditionally and
+    // only injected when the voice is fully armed below.
     const aiVoiceSwitch = aiVoiceEnabled(serverRoot)
     const memory = createWorkspaceMemory(workspaceRoot)
     // The real text seam activates only with BOTH the subagent runtime and
@@ -594,23 +553,6 @@ export function apply(ctx: Context, config: Config): void {
       postAiStatus(roomId, routerState)
     }
     /**
-     * Gateway hook: called after every routing turn with whether Bailian was
-     * reachable. Reactive down/recovery detection (no polling): a failed turn
-     * marks the router down and reports it to that room; a successful turn marks
-     * it ready WITHOUT an extra line (the director already posted the real reply)
-     * and re-arms reporting so a later outage is announced again.
-     */
-    function reportRouterReachability(roomId: string, reachable: boolean): void {
-      statusRooms.add(roomId)
-      if (reachable) {
-        routerState = 'ready'
-        lastStatus.set(roomId, `ready\u0000${memory.getState(roomId).locale ?? 'en'}`)
-        return
-      }
-      routerState = 'down'
-      postAiStatus(roomId, 'down')
-    }
-    /**
      * Absorb the shared text/router cold start at boot, then set `routerState`:
      * 'ready' on success (and give already-alive rooms the ready line) or 'down'
      * if Bailian was unreachable at boot (the next message there reports it).
@@ -675,14 +617,6 @@ export function apply(ctx: Context, config: Config): void {
             }
           },
         }),
-        // P5-M4 D7: conversation → graph, DISABLED by default (canvasD7Enabled).
-        // The Bailian-backed text seam doubles as the cheap intent router
-        // (`mineIntent`); wiring it is what lets room chatter rebuild the canvas,
-        // so the miner is only injected when the master switch is on AND the text
-        // seam exists (no subagents/key → D7 off regardless). With the miner
-        // absent the gateway never registers the `matrix/room-message` listener,
-        // so chat can no longer intervene in the workflow graph at all.
-        ...(llmText === undefined || !d7Switch ? {} : { intentMiner: llmText }),
         onRoomMessage: (handler): (() => void) =>
           ctx.on('matrix/room-message', (message): void => { handler(message) }),
         // Slash control-plane seams: flush pre-join mirrored replies on the bot's
@@ -697,14 +631,12 @@ export function apply(ctx: Context, config: Config): void {
           const st = ctx.get('matrixChat')?.status()
           return st === undefined ? undefined : { running: st.running, syncState: st.syncState, joinedRooms: st.joinedRooms }
         },
-        // Conversational AI voice gate: arm the WHOLE precedence ladder (director
-        // + controller + clarify) ONLY when the master switch is on AND the real
-        // router exists; the gateway then selects the topmost voice whose seam is
-        // wired (clarify > controller > director). With any piece absent nothing
-        // is injected, so the gateway never registers a voice listener and D7
-        // keeps its own behavior (a voice never silently mutes the room).
+        // Conversational AI voice gate: arm the unified per-room MovieAgent HSM
+        // ONLY when the master switch is on AND the real router exists. With any
+        // piece absent nothing is injected, so the gateway never registers a voice
+        // listener (a voice never silently mutes the room).
         ...(aiVoiceSwitch && llmText !== undefined
-          ? { conversationalDirector: true, conversationController: true, clarifyController: true, memory, router: llmText, reportRouterReachability }
+          ? { movieAgent: true, memory, router: llmText }
           : {}),
         // `/status` body builder: always armed (read-only, model-free), even
         // when the AI voice ladder is off — the status line then simply reports
