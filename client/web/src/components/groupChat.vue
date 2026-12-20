@@ -75,7 +75,7 @@
           <!-- 思考链条目：网关「始终下发」并持久化进 Synapse，但默认不渲染；仅当本用户打开
                表头「思考」开关时显示（v-show），未打开的用户「收得到但不显示」。 -->
           <div v-else-if="msg.thinking" v-show="showThinking" class="messageRow thinkingRow" :data-event-id="msg.id">
-            <span class="msgAvatar" aria-label="DSH-Movie"><span class="initial">D</span></span>
+            <span class="msgAvatar" aria-label="DSH-Movie"><img :src="botAvatarUrl" alt="DSH-Movie" /></span>
             <div class="bubble thinkingBubble">
               <div class="meta">
                 <span class="thinkingChip">{{ translate("思考过程") }}</span>
@@ -140,7 +140,7 @@
         </template>
         <!-- 瞬态状态气泡：received/thinking。纯本地渲染，绝不写入 Matrix；真实回复落地后由轮询清空。 -->
         <div v-if="agentStatus !== 'idle'" class="messageRow agentStatusRow" :class="{ thinking: agentStatus === 'thinking' }" role="status" aria-live="polite">
-          <span class="msgAvatar" aria-label="DSH-Movie"><span class="initial">D</span></span>
+          <span class="msgAvatar" aria-label="DSH-Movie"><img :src="botAvatarUrl" alt="DSH-Movie" /></span>
           <div class="bubble statusBubble">
             <p class="text">{{ agentStatus === "received" ? translate("消息已收到。") : translate("思考中…") }}</p>
           </div>
@@ -305,6 +305,7 @@ import { parseTxnNarration } from "@dsh-movie/protocol";
 // ACT: 工具按钮图标统一取自 src/icons（CSS mask + currentColor 着色，与全局外壳一致）。
 import iconUserGroup from "@/icons/user_group.svg";
 import iconFileUpload from "@/icons/file_upload.svg";
+import botAvatarUrl from "@/icons/chatroom_customer_service.svg";
 import { previewKind } from "@/utils/textPreview";
 import { useAuthStore } from "@/stores/auth";
 import { useMatrixChat, type ChatMessage, type TeamMember } from "@/composables/useMatrixChat";
