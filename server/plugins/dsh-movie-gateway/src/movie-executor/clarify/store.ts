@@ -2,10 +2,12 @@
  * Belief-card persistence (Task 1).
  *
  * A deliberately tiny file-backed store: one `clarify.json` sidecar inside each
- * room's existing `memory/` directory, so cards live, die, and get inspected
- * exactly like the dialogue memory next to them. It does NOT extend the
- * {@link WorkspaceMemory} interface — the clarify controller owns this file
- * outright, which keeps the classic controller and memory contract untouched.
+ * FILM's directory (`<root>/room-<id>/memory/films/<filmId>/clarify.json`), so a
+ * room that produces several films — sequentially or intertwined — keeps one
+ * independent card per film and an unfinished film can be picked up again later.
+ * Cards live, die, and get inspected exactly like the film's plan record next to
+ * them. It does NOT extend the {@link WorkspaceMemory} interface — the clarify
+ * controller owns this file outright, which keeps the memory contract untouched.
  *
  * Durability model mirrors `workspace-store.ts`: writes go through a temp file
  * plus atomic rename, and every read degrades to `null` on any failure (a
@@ -18,53 +20,55 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path'
 
 import { sanitizeRoom } from '../../workspace-store.ts'
+import { sanitizeFilm } from '../film-store.ts'
 import type { BeliefCard } from './belief.ts'
 
-/** The per-room belief-card store surface. */
+/** The per-film belief-card store surface. */
 export interface ClarifyStore {
-  /** Read a room's persisted card, or `null` when absent/corrupt. */
-  load(roomId: string): BeliefCard | null
-  /** Persist a room's card atomically. */
-  save(roomId: string, card: BeliefCard): void
-  /** Remove a room's persisted card (no-op when absent). */
-  clear(roomId: string): void
-  /** The absolute file path backing a room's card (for diagnostics/tests). */
-  path(roomId: string): string
+  /** Read one film's persisted card, or `null` when absent/corrupt. */
+  load(roomId: string, filmId: string): BeliefCard | null
+  /** Persist one film's card atomically. */
+  save(roomId: string, filmId: string, card: BeliefCard): void
+  /** Remove one film's persisted card (no-op when absent). */
+  clear(roomId: string, filmId: string): void
+  /** The absolute file path backing one film's card (for diagnostics/tests). */
+  path(roomId: string, filmId: string): string
 }
 
 /**
  * Create a file-backed clarify-card store rooted at the workspace root — the
- * same root the memory manager uses, so cards land in `<root>/room-<id>/memory/
- * clarify.json` beside `dialogue.json`.
+ * same root the memory manager and the film index use, so a card lands in
+ * `<root>/room-<id>/memory/films/<filmId>/clarify.json` beside that film's
+ * `plan.json`.
  * @param root - absolute workspace root directory.
  * @returns the {@link ClarifyStore}.
  */
 export function createClarifyStore(root: string): ClarifyStore {
-  function filePath(roomId: string): string {
-    return join(root, sanitizeRoom(roomId), 'memory', 'clarify.json')
+  function filePath(roomId: string, filmId: string): string {
+    return join(root, sanitizeRoom(roomId), 'memory', 'films', sanitizeFilm(filmId), 'clarify.json')
   }
 
-  function load(roomId: string): BeliefCard | null {
+  function load(roomId: string, filmId: string): BeliefCard | null {
     try {
-      const file = filePath(roomId)
+      const file = filePath(roomId, filmId)
       if (!existsSync(file)) return null
       return JSON.parse(readFileSync(file, 'utf8')) as BeliefCard
     } catch {
-      // Corrupt card: behave as if none exists rather than poisoning the room.
+      // Corrupt card: behave as if none exists rather than poisoning the film.
       return null
     }
   }
 
-  function save(roomId: string, card: BeliefCard): void {
-    const file = filePath(roomId)
+  function save(roomId: string, filmId: string, card: BeliefCard): void {
+    const file = filePath(roomId, filmId)
     mkdirSync(join(file, '..'), { recursive: true })
     const tmp = `${file}.tmp`
     writeFileSync(tmp, JSON.stringify(card), 'utf8')
     renameSync(tmp, file)
   }
 
-  function clear(roomId: string): void {
-    const file = filePath(roomId)
+  function clear(roomId: string, filmId: string): void {
+    const file = filePath(roomId, filmId)
     if (!existsSync(file)) return
     try {
       rmSync(file)

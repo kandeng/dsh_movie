@@ -44,6 +44,8 @@ import type { ClarifyLlm } from '../plugins/dsh-movie-gateway/src/movie-executor
 import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
 import { loadFamilySchemas, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
+import { createFilmStore, type FilmStore } from '../plugins/dsh-movie-gateway/src/movie-executor/film-store.ts'
+import { createBlackboardStore, type BlackboardStore } from '../plugins/dsh-movie-gateway/src/movie-executor/blackboard.ts'
 import {
   type ControllerCommitter,
   type ControllerEvent,
@@ -83,28 +85,36 @@ class FakeNotifier implements AgentNotifier {
 
 class FakeExecutor implements ControllerExecutor {
   gate: PlanGateState = null
-  readonly starts: { roomId: string; author: MatrixUserId; blueprint: PlanBlueprint; policy: ActPolicy }[] = []
-  readonly answers: { roomId: string; senderId: MatrixUserId; body: string }[] = []
-  readonly gateDecisions: { senderId: MatrixUserId; decision: { action: string } }[] = []
+  readonly starts: { roomId: string; filmId: string; author: MatrixUserId; blueprint: PlanBlueprint; policy: ActPolicy }[] = []
+  readonly answers: { roomId: string; filmId: string; senderId: MatrixUserId; body: string }[] = []
+  readonly gateDecisions: { filmId: string; senderId: MatrixUserId; decision: { action: string } }[] = []
   readonly supersedes: string[] = []
+  readonly pauses: string[] = []
+  readonly unpauses: string[] = []
   sweeps = 0
-  pendingGate(_roomId: string): PlanGateState {
+  pendingGate(_roomId: string, _filmId: string): PlanGateState {
     return this.gate
   }
-  async startPlan(roomId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void> {
-    this.starts.push({ roomId, author, blueprint, policy })
+  async startPlan(roomId: string, filmId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void> {
+    this.starts.push({ roomId, filmId, author, blueprint, policy })
   }
-  async answerQuestion(roomId: string, senderId: MatrixUserId, body: string): Promise<void> {
-    this.answers.push({ roomId, senderId, body })
+  async answerQuestion(roomId: string, filmId: string, senderId: MatrixUserId, body: string): Promise<void> {
+    this.answers.push({ roomId, filmId, senderId, body })
   }
-  async onGateDecision(_roomId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void> {
-    this.gateDecisions.push({ senderId, decision })
+  async onGateDecision(_roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void> {
+    this.gateDecisions.push({ filmId, senderId, decision })
   }
-  supersede(_roomId: string, reason: string): void {
+  supersede(_roomId: string, _filmId: string, reason: string): void {
     this.supersedes.push(reason)
   }
-  sweepExpired(_roomId: string): void {
+  sweepExpired(_roomId: string, _filmId: string): void {
     this.sweeps += 1
+  }
+  pause(_roomId: string, filmId: string): void {
+    this.pauses.push(filmId)
+  }
+  unpause(_roomId: string, filmId: string): void {
+    this.unpauses.push(filmId)
   }
 }
 
@@ -150,8 +160,8 @@ const logger: ControllerLogger = { info: (): void => {}, warn: (): void => {} }
 function msg(body: string, roomId: string, senderId: MatrixUserId = USER): ControllerEvent {
   return { kind: 'message', roomId, senderId, body, utterance: body }
 }
-function graphEv(event: GraphEvent, roomId: string): ControllerEvent {
-  return { kind: 'graph', roomId, event }
+function graphEv(event: GraphEvent, roomId: string, filmId: string): ControllerEvent {
+  return { kind: 'graph', roomId, filmId, event }
 }
 function timerEv(roomId: string): ControllerEvent {
   return { kind: 'timer', roomId }
@@ -168,10 +178,29 @@ interface Harness {
   stills: FakeStills
   availability: FakeAvailability
   store: ClarifyStore
+  films: FilmStore
+  blackboard: BlackboardStore
   movie: FamilySchema
   clock(): number
   setClock(value: number): void
   reset(): void
+}
+
+/**
+ * Mint a film for `roomId`, persist `card` under it (mintFilm marks it active),
+ * and return the new filmId — the seed step every pre-arranged scenario uses so
+ * a message/graph/timer turn binds to a known film.
+ */
+function seedFilm(h: Harness, roomId: string, card: BeliefCard): string {
+  const filmId = h.films.mintFilm(roomId, card.goal)
+  h.store.save(roomId, filmId, card)
+  return filmId
+}
+
+/** The room's ACTIVE film card, or null when the room has no active film. */
+function activeCard(h: Harness, roomId: string): BeliefCard | null {
+  const filmId = h.films.activeFilm(roomId)
+  return filmId === null ? null : h.store.load(roomId, filmId)
 }
 
 async function run(): Promise<void> {
@@ -180,6 +209,8 @@ async function run(): Promise<void> {
   try {
     const memory: WorkspaceMemory = createWorkspaceMemory(root)
     const store = createClarifyStore(root)
+    const films = createFilmStore(root)
+    const blackboard = createBlackboardStore(root)
     const registry = loadFamilySchemas()
     const movie = registry.schemas.get('movie')
     if (movie === undefined) throw new Error('movie family schema did not load')
@@ -197,6 +228,8 @@ async function run(): Promise<void> {
       llm,
       availability,
       store,
+      films,
+      blackboard,
       registry,
       stills,
       roomHost: async (): Promise<MatrixUserId | null> => HOST,
@@ -205,7 +238,7 @@ async function run(): Promise<void> {
     })
 
     const harness: Harness = {
-      agent, notifier, executor, committer, llm, stills, availability, store, movie,
+      agent, notifier, executor, committer, llm, stills, availability, store, films, blackboard, movie,
       clock: (): number => clock,
       setClock: (value: number): void => { clock = value },
       reset: (): void => {
@@ -216,6 +249,8 @@ async function run(): Promise<void> {
         executor.answers.length = 0
         executor.gateDecisions.length = 0
         executor.supersedes.length = 0
+        executor.pauses.length = 0
+        executor.unpauses.length = 0
         executor.gate = null
         committer.commits.length = 0
         llm.calls.length = 0
@@ -238,6 +273,9 @@ async function run(): Promise<void> {
     await checkpointReview(harness)
     await replanBounded(harness)
     await silenceLadder(harness)
+    await stopResume(harness)
+    await parkMint(harness)
+    await blackboardProjection(harness)
     restartResume(harness, root)
 
     agent.dispose()
@@ -271,7 +309,7 @@ async function admitDraftPlan(h: Harness): Promise<void> {
   h.llm.belief = JSON.stringify({ kind: 'goal', family: 'movie', axisUpdates: {}, freeText: { story: 'a lighthouse keeper watches the last ship' }, constraints: [], customOptions: {} })
   h.llm.draft = JSON.stringify({ outlines: ['rise -> fall -> dawn', 'flashback -> return -> goodbye', 'storm -> rescue -> calm'] })
   const turn = await h.agent.submit(msg('make a short film about a lighthouse keeper', '!s1'))
-  const card = h.store.load('!s1')
+  const card = activeCard(h, '!s1')
   check('a card was admitted + persisted', card !== null && card.schemaId === 'movie', JSON.stringify(card?.schemaId))
   check('cardsCreated telemetry bumped', agentMetrics.cardsCreated === createdBefore + 1)
   check('a drafted story with no outlines asks for a draft-plan', turn.decision.action === 'draft-plan', JSON.stringify(turn.decision))
@@ -293,7 +331,7 @@ async function numberReplyContrast(h: Harness): Promise<void> {
   check('the settled story + open image axis becomes an ask-contrast', turn.decision.action === 'ask-contrast', JSON.stringify(turn.decision))
   check('two stills were generated', h.stills.calls === 2, String(h.stills.calls))
   check('two previews were posted into the room', h.notifier.media.length === mediaBefore + 2, String(h.notifier.media.length))
-  const card = h.store.load('!s1')
+  const card = activeCard(h, '!s1')
   check('the outline pick folded in + the pending ask is now the style axis', card?.outlineChoice === 0 && card?.pendingKind === 'axis' && card?.pendingOptions.length === 2)
   check('preview credits + asks were spent', card?.previewCreditsUsed === 16 && card?.asksUsed === 2, JSON.stringify({ pc: card?.previewCreditsUsed, asks: card?.asksUsed }))
 }
@@ -308,7 +346,7 @@ async function commitPath(h: Harness): Promise<void> {
   check('a template graph was committed to HEAD', h.committer.commits.length === 1 && h.committer.commits[0]!.graph.nodes.length > 0, JSON.stringify(h.committer.commits.map((c): string => c.message)))
   check("the plan started under the host-gated 'ask' policy as the user", h.executor.starts.length === 1 && h.executor.starts[0]!.policy === 'ask' && h.executor.starts[0]!.author === USER, JSON.stringify(h.executor.starts.map((s): string => `${s.policy}/${s.author}`)))
   check('the assumption manifest was posted', h.notifier.posts.some((p): boolean => p.includes('what I understood')), JSON.stringify(h.notifier.posts))
-  const card = h.store.load('!s3')
+  const card = activeCard(h, '!s3')
   check('the card is executing after commit', card?.status === 'executing', JSON.stringify(card?.status))
   check('the dialogue phase maps to running', turn.dialogue.phase === 'running')
   check('the HSM view is EXECUTING', turn.agent.phase === 'executing', JSON.stringify(turn.agent))
@@ -320,7 +358,7 @@ async function universalDecline(h: Harness): Promise<void> {
   h.llm.belief = JSON.stringify({ kind: 'answer', axisUpdates: { tone: { factual: 1 } }, freeText: { purpose: 'plan a birthday party', audience: 'friends', length: 'one page', format: 'a printed itinerary' }, constraints: [], customOptions: {} })
   const startsBefore = h.executor.starts.length
   const turn = await h.agent.submit(msg('help me plan a birthday party itinerary', '!s4'))
-  const card = h.store.load('!s4')
+  const card = activeCard(h, '!s4')
   check('an unmatched goal falls to the universal floor', card?.schemaId === '_universal', JSON.stringify(card?.schemaId))
   check('the universal card declines instead of running', turn.decision.action === 'decline', JSON.stringify(turn.decision))
   check('no plan was started for an unbuilt kind', h.executor.starts.length === startsBefore && h.committer.commits.length === 0)
@@ -334,12 +372,12 @@ async function universalUpgrade(h: Harness): Promise<void> {
   h.reset()
   h.llm.belief = ''
   const first = await h.agent.submit(msg('are you available?', '!s11'))
-  const floor = h.store.load('!s11')
+  const floor = activeCard(h, '!s11')
   check('chatter admits a universal-floor card', floor !== null && floor.schemaId === '_universal', JSON.stringify(floor?.schemaId))
   check('the chatter turn stays silent', first.decision.action === 'silent', JSON.stringify(first.decision))
   const createdBefore = agentMetrics.cardsCreated
   const second = await h.agent.submit(msg('make a short film about a lighthouse keeper watching the last ship', '!s11'))
-  const upgraded = h.store.load('!s11')
+  const upgraded = activeCard(h, '!s11')
   check('a movie goal upgrades the floor card in place', upgraded?.schemaId === 'movie', JSON.stringify(upgraded?.schemaId))
   check('the upgrade re-seeds the card from the goal (no second admit)', upgraded !== null && upgraded.goal.includes('lighthouse') && agentMetrics.cardsCreated === createdBefore, JSON.stringify(upgraded?.goal))
   check('the upgraded turn stays silent on an unusable belief reply', second.decision.action === 'silent', JSON.stringify(second.decision))
@@ -354,7 +392,7 @@ async function envelopeDecline(h: Harness): Promise<void> {
   const turn = await h.agent.submit(msg('make a short film', '!s5'))
   check('a movie with no video backend declines', turn.decision.action === 'decline', JSON.stringify(turn.decision))
   check('the envelope check runs BEFORE any classifier spend', h.llm.calls.length === callsBefore, String(h.llm.calls.length))
-  check('no card is persisted for an infeasible family', h.store.load('!s5') === null)
+  check('no card is persisted for an infeasible family', activeCard(h, '!s5') === null && h.films.listFilms('!s5').length === 0)
   check('the decline names the missing capability', h.notifier.posts.some((p): boolean => p.includes('cannot make that yet') && p.includes('video')), JSON.stringify(h.notifier.posts))
   check('an infeasible family maps to idle', turn.dialogue.phase === 'idle')
 }
@@ -362,6 +400,7 @@ async function envelopeDecline(h: Harness): Promise<void> {
 async function gateDelegation(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: a live awaiting-answer gate absorbs the message —\n')
   h.reset()
+  seedFilm(h, '!s6', instantiateCard(h.movie, 'a film', h.clock()))
   h.executor.gate = 'awaiting-answer'
   const turn = await h.agent.submit(msg('six shots please', '!s6'))
   check('the message delegates to answerQuestion', turn.decision.action === 'answer-question' && h.executor.answers.length === 1 && h.executor.answers[0]!.body === 'six shots please', JSON.stringify(h.executor.answers))
@@ -371,7 +410,7 @@ async function gateDelegation(h: Harness): Promise<void> {
 async function gateApprove(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: a host mode gate absorbs an approve —\n')
   h.reset()
-  h.store.save('!s7', instantiateCard(h.movie, 'a film', h.clock()))
+  seedFilm(h, '!s7', instantiateCard(h.movie, 'a film', h.clock()))
   h.executor.gate = 'awaiting-mode'
   h.llm.belief = JSON.stringify({ kind: 'approve' })
   const turn = await h.agent.submit(msg('yes go', '!s7'))
@@ -381,10 +420,10 @@ async function gateApprove(h: Harness): Promise<void> {
 async function reviewFinish(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: a checkpoint review approve finishes —\n')
   h.reset()
-  h.store.save('!s8', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'review', pendingReview: 'storyboard' })
+  seedFilm(h, '!s8', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'review', pendingReview: 'storyboard' })
   h.llm.belief = JSON.stringify({ kind: 'approve' })
   const turn = await h.agent.submit(msg('looks great', '!s8'))
-  check('approving a review finishes the card', turn.decision.action === 'finish' && h.store.load('!s8')?.status === 'done', JSON.stringify(turn.decision))
+  check('approving a review finishes the card', turn.decision.action === 'finish' && activeCard(h, '!s8')?.status === 'done', JSON.stringify(turn.decision))
   check('the all-done line was posted', h.notifier.posts.some((p): boolean => p.includes('All done')), JSON.stringify(h.notifier.posts))
   check('the dialogue phase maps to done', turn.dialogue.phase === 'done')
 }
@@ -392,65 +431,65 @@ async function reviewFinish(h: Harness): Promise<void> {
 async function graphLifecycle(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: graph node-error -> review, run-success -> done —\n')
   h.reset()
-  h.store.save('!s9', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
-  const errTurn = await h.agent.submit(graphEv({ type: 'node-error', nodeId: '5', classType: 'VideoGenerator', message: 'model unavailable' }, '!s9'))
-  check('a node error moves the card to review', errTurn.decision.action === 'node-error' && h.store.load('!s9')?.status === 'review', JSON.stringify(h.store.load('!s9')?.status))
+  const f9 = seedFilm(h, '!s9', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  const errTurn = await h.agent.submit(graphEv({ type: 'node-error', nodeId: '5', classType: 'VideoGenerator', message: 'model unavailable' }, '!s9', f9))
+  check('a node error moves the card to review', errTurn.decision.action === 'node-error' && h.store.load('!s9', f9)?.status === 'review', JSON.stringify(h.store.load('!s9', f9)?.status))
   check('the node error was reported to the room', h.notifier.posts.some((p): boolean => p.includes('went wrong')), JSON.stringify(h.notifier.posts))
   // A run-success arriving WHILE a review is open must NOT clobber the review
   // (the Phase-9 fold-in: the user still owes the checkpoint a verdict).
   h.notifier.posts.length = 0
-  const heldTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9'))
-  check('run-success while a review is open is held (silent)', heldTurn.decision.action === 'silent' && h.store.load('!s9')?.status === 'review', JSON.stringify(heldTurn.decision))
+  const heldTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9', f9))
+  check('run-success while a review is open is held (silent)', heldTurn.decision.action === 'silent' && h.store.load('!s9', f9)?.status === 'review', JSON.stringify(heldTurn.decision))
   // A clean run-success on an executing card finishes it.
-  h.store.save('!s9b', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
-  const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9b'))
-  check('run-success on an executing card finishes it', okTurn.decision.action === 'finish' && h.store.load('!s9b')?.status === 'done', JSON.stringify(h.store.load('!s9b')?.status))
+  const f9b = seedFilm(h, '!s9b', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9b', f9b))
+  check('run-success on an executing card finishes it', okTurn.decision.action === 'finish' && h.store.load('!s9b', f9b)?.status === 'done', JSON.stringify(h.store.load('!s9b', f9b)?.status))
   check('the dialogue phase maps to done', okTurn.dialogue.phase === 'done')
 }
 
 async function checkpointReview(h: Harness): Promise<void> {
   process.stdout.write('\n— flow (NEW): a node completing at a DECLARED checkpoint opens a review —\n')
   h.reset()
-  h.store.save('!c1', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  const fc1 = seedFilm(h, '!c1', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
   const checkpointsBefore = agentMetrics.checkpoints
-  const turn = await h.agent.submit(graphEv({ type: 'node-complete', nodeId: '3', title: 'Storyboard' }, '!c1'))
-  const card = h.store.load('!c1')
+  const turn = await h.agent.submit(graphEv({ type: 'node-complete', nodeId: '3', title: 'Storyboard' }, '!c1', fc1))
+  const card = h.store.load('!c1', fc1)
   check('a declared checkpoint opens a review ASK', turn.decision.action === 'checkpoint-review', JSON.stringify(turn.decision))
   check('the card moves to review with the checkpoint pending', card?.status === 'review' && card?.pendingReview === 'storyboard', JSON.stringify({ s: card?.status, p: card?.pendingReview }))
   check('the checkpoint question was posted', h.notifier.posts.some((p): boolean => p.includes('Shall I render the clips')), JSON.stringify(h.notifier.posts))
   check('checkpoint telemetry bumped', agentMetrics.checkpoints === checkpointsBefore + 1)
   check('the HSM view is EXECUTING/review', turn.agent.phase === 'executing' && turn.agent.subphase === 'review', JSON.stringify(turn.agent))
   // An UNDECLARED node completion is ordinary progress (no review).
-  h.store.save('!c2', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
-  const progTurn = await h.agent.submit(graphEv({ type: 'node-complete', nodeId: '2', title: 'Script' }, '!c2'))
-  check('an undeclared node completion is ordinary progress', progTurn.decision.action === 'progress' && h.store.load('!c2')?.status === 'executing', JSON.stringify(progTurn.decision))
+  const fc2 = seedFilm(h, '!c2', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  const progTurn = await h.agent.submit(graphEv({ type: 'node-complete', nodeId: '2', title: 'Script' }, '!c2', fc2))
+  check('an undeclared node completion is ordinary progress', progTurn.decision.action === 'progress' && h.store.load('!c2', fc2)?.status === 'executing', JSON.stringify(progTurn.decision))
 }
 
 async function replanBounded(h: Harness): Promise<void> {
   process.stdout.write('\n— flow (NEW): a run-error triggers a BOUNDED autonomous replan —\n')
   h.reset()
-  h.store.save('!r1', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing', replanCount: 0 })
+  const fr1 = seedFilm(h, '!r1', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing', replanCount: 0 })
   const replansBefore = agentMetrics.replans
-  const turn = await h.agent.submit(graphEv({ type: 'run-error', message: 'the render farm timed out' }, '!r1'))
-  const card = h.store.load('!r1')
+  const turn = await h.agent.submit(graphEv({ type: 'run-error', message: 'the render farm timed out' }, '!r1', fr1))
+  const card = h.store.load('!r1', fr1)
   check('a first run-error reopens the card to THINKING (clarifying)', turn.decision.action === 'run-error' && card?.status === 'clarifying', JSON.stringify({ d: turn.decision, s: card?.status }))
   check('the replan counter incremented', card?.replanCount === 1, String(card?.replanCount))
   check('replan telemetry bumped', agentMetrics.replans === replansBefore + 1)
   check('the reopened HSM view is THINKING', turn.agent.phase === 'thinking', JSON.stringify(turn.agent))
   // Once the cap is exhausted the agent escalates instead of looping forever.
-  h.store.save('!r2', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing', replanCount: MAX_AGENT_REPLANS })
-  const exhausted = await h.agent.submit(graphEv({ type: 'run-error', message: 'still failing' }, '!r2'))
-  check('a run-error at the replan cap escalates (no reopen)', exhausted.decision.action === 'replan-exhausted' && h.store.load('!r2')?.status === 'review', JSON.stringify({ d: exhausted.decision, s: h.store.load('!r2')?.status }))
+  const fr2 = seedFilm(h, '!r2', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing', replanCount: MAX_AGENT_REPLANS })
+  const exhausted = await h.agent.submit(graphEv({ type: 'run-error', message: 'still failing' }, '!r2', fr2))
+  check('a run-error at the replan cap escalates (no reopen)', exhausted.decision.action === 'replan-exhausted' && h.store.load('!r2', fr2)?.status === 'review', JSON.stringify({ d: exhausted.decision, s: h.store.load('!r2', fr2)?.status }))
 }
 
 async function silenceLadder(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: the silence nudge ladder -> a forced step-mode commit —\n')
   h.reset()
   const seeded: BeliefCard = { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'clarifying', pendingAsk: 'style', pendingKind: 'axis', pendingOptions: ['noir', 'anime'], lastNudgeAt: h.clock() - ASK_NUDGE_MS - 1, lastScore: 0.8 }
-  h.store.save('!s10', seeded)
+  const f10 = seedFilm(h, '!s10', seeded)
   const nudgesBefore = agentMetrics.nudges
   const nudgeTurn = await h.agent.submit(timerEv('!s10'))
-  check('the first stalled silence earns one nudge', nudgeTurn.decision.action === 'nudge' && h.store.load('!s10')?.nudges === 1, JSON.stringify(nudgeTurn.decision))
+  check('the first stalled silence earns one nudge', nudgeTurn.decision.action === 'nudge' && h.store.load('!s10', f10)?.nudges === 1, JSON.stringify(nudgeTurn.decision))
   check('the nudge was posted + telemetry bumped', h.notifier.posts.some((p): boolean => p.includes('Still there?')) && agentMetrics.nudges === nudgesBefore + 1)
   // Advance the clock past the idle window and fire again -> force-commit.
   h.notifier.posts.length = 0
@@ -461,14 +500,88 @@ async function silenceLadder(h: Harness): Promise<void> {
   check('a second silence forces a commit', forceTurn.decision.action === 'commit' && agentMetrics.forcedCommits === forcedBefore + 1, JSON.stringify(forceTurn.decision))
   check("the forced commit hands the host an 'ask'-gated plan", h.executor.starts.length === startsBefore + 1 && h.executor.starts[startsBefore]!.policy === 'ask', JSON.stringify(h.executor.starts.map((s): string => s.policy)))
   check('the force-commit line was posted', h.notifier.posts.some((p): boolean => p.includes('No reply for a while')), JSON.stringify(h.notifier.posts))
-  check('the forced card is executing', h.store.load('!s10')?.status === 'executing')
+  check('the forced card is executing', h.store.load('!s10', f10)?.status === 'executing')
+}
+
+async function stopResume(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): host /stop parks a film, /resume restores it —\n')
+  h.reset()
+  const f = seedFilm(h, '!stop1', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  check('a seeded executing film is live', h.agent.hasLiveFilm('!stop1') === true && h.agent.filmStatus('!stop1', f) === 'executing')
+  const stopped = await h.agent.stopFilm('!stop1', f, HOST)
+  check('stopFilm parks a live film', stopped === true && h.store.load('!stop1', f)?.status === 'stopped', JSON.stringify(h.store.load('!stop1', f)?.status))
+  check('stopFilm paused the plan executor', h.executor.pauses.includes(f), JSON.stringify(h.executor.pauses))
+  check('a stopped film is no longer live', h.agent.hasLiveFilm('!stop1') === false)
+  check('stopping an already-stopped film is a no-op', await h.agent.stopFilm('!stop1', f, HOST) === false)
+  const resumed = await h.agent.resumeFilm('!stop1', f, HOST)
+  check('resumeFilm restores the prior status', resumed === true && h.store.load('!stop1', f)?.status === 'executing', JSON.stringify(h.store.load('!stop1', f)?.status))
+  check('resumeFilm un-paused the plan executor', h.executor.unpauses.includes(f), JSON.stringify(h.executor.unpauses))
+  check('a resumed film is live again', h.agent.hasLiveFilm('!stop1') === true)
+  check('an unknown film cannot be stopped', await h.agent.stopFilm('!stop1', 'f-nope', HOST) === false)
+}
+
+async function parkMint(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): a fresh goal PARKS the running film + MINTS a new one —\n')
+  h.reset()
+  // Film A is already executing in the room (its run keeps streaming graph events).
+  const fA = seedFilm(h, '!park', { ...instantiateCard(h.movie, 'the first film', h.clock()), status: 'executing' })
+  // A fresh, unrelated movie goal arrives while A is mid-run.
+  h.llm.belief = JSON.stringify({ kind: 'goal', family: 'movie', axisUpdates: {}, freeText: { story: 'a second, unrelated film' }, constraints: [], customOptions: {} })
+  h.llm.draft = JSON.stringify({ outlines: ['arrive -> search -> depart'] })
+  const turn = await h.agent.submit(msg('now make another short film about a desert road trip', '!park'))
+  const slate = h.films.listFilms('!park')
+  const fB = h.films.activeFilm('!park')
+  check('the fresh goal takes the park-mint path', turn.decision.action === 'park-mint', JSON.stringify(turn.decision))
+  check('the room now holds two films', slate.length === 2, String(slate.length))
+  check('the newly minted film B is now the active film', fB !== null && fB !== fA, JSON.stringify(fB))
+  check('the parked film A KEEPS its executing status', h.store.load('!park', fA)?.status === 'executing', JSON.stringify(h.store.load('!park', fA)?.status))
+  check('film B is a distinct newborn movie card', fB !== null && h.store.load('!park', fB)?.schemaId === 'movie', JSON.stringify(fB === null ? null : h.store.load('!park', fB)?.schemaId))
+  // A graph event addressed to the PARKED film A still binds to A (its run lives on).
+  const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!park', fA))
+  check('a run-success still reaches the parked film A', okTurn.decision.action === 'finish' && h.store.load('!park', fA)?.status === 'done', JSON.stringify(h.store.load('!park', fA)?.status))
+  check('finishing A leaves the active film B untouched', fB !== null && h.store.load('!park', fB)?.status !== 'done', JSON.stringify(fB === null ? null : h.store.load('!park', fB)?.status))
+}
+
+async function blackboardProjection(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): the blackboard projects its owners + lifecycle survives —\n')
+  h.reset()
+  // Admit a movie card THROUGH the agent so save() projects the blackboard and
+  // admit() appends a 'created' lifecycle marker.
+  h.llm.belief = JSON.stringify({ kind: 'goal', family: 'movie', axisUpdates: {}, freeText: { story: 'a cartographer maps a vanishing island' }, constraints: ['no narration'], customOptions: {} })
+  h.llm.draft = JSON.stringify({ outlines: ['arrive -> survey -> vanish'] })
+  await h.agent.submit(msg('make a short film about a cartographer', '!bb'))
+  const f = h.films.activeFilm('!bb')
+  const card = f === null ? null : h.store.load('!bb', f)
+  const bb = f === null ? null : h.blackboard.read('!bb', f)
+  check('a card was admitted for the blackboard room', card !== null && f !== null)
+  check('the blackboard snapshot was projected on save', bb !== null)
+  // The projection EQUALS its owners (round-trip): intent mirrors the card.
+  check('intent projects the card goal/family/status', bb?.intent?.goal === card?.goal && bb?.intent?.family === card?.schemaId && bb?.intent?.status === card?.status, JSON.stringify(bb?.intent))
+  check('story projects the card freeText + constraints', bb?.story?.text === (card?.freeText['story'] ?? '').trim() && JSON.stringify(bb?.story?.constraints) === JSON.stringify(card?.constraints ?? []), JSON.stringify(bb?.story))
+  check('a created lifecycle marker was appended', bb?.lifecycle.length === 1 && bb?.lifecycle[0]?.kind === 'created' && bb?.lifecycle[0]?.note === 'movie', JSON.stringify(bb?.lifecycle))
+  // /stop re-projects intent.status and appends a 'stopped' marker; the prior
+  // 'created' marker SURVIVES (the owned lifecycle is append-only).
+  await h.agent.stopFilm('!bb', f!, HOST)
+  const stoppedBb = h.blackboard.read('!bb', f!)
+  check('stop re-projected intent.status to stopped', stoppedBb?.intent?.status === 'stopped', JSON.stringify(stoppedBb?.intent))
+  check('the created marker survived + a stopped marker was appended', stoppedBb?.lifecycle.length === 2 && stoppedBb?.lifecycle[0]?.kind === 'created' && stoppedBb?.lifecycle[1]?.kind === 'stopped', JSON.stringify(stoppedBb?.lifecycle))
+  check('the stopped marker remembers the prior status in its note', stoppedBb?.lifecycle[1]?.note === 'clarifying', JSON.stringify(stoppedBb?.lifecycle[1]))
+  // /resume restores intent.status and appends a 'resumed' marker; ALL prior
+  // markers survive.
+  await h.agent.resumeFilm('!bb', f!, HOST)
+  const resumedBb = h.blackboard.read('!bb', f!)
+  check('resume restored the projected intent status', resumedBb?.intent?.status === 'clarifying', JSON.stringify(resumedBb?.intent))
+  check('every lifecycle marker survives (created,stopped,resumed)', resumedBb?.lifecycle.length === 3 && resumedBb?.lifecycle.map((e): string => e.kind).join(',') === 'created,stopped,resumed', JSON.stringify(resumedBb?.lifecycle.map((e): string => e.kind)))
 }
 
 function restartResume(h: Harness, root: string): void {
   process.stdout.write('\n— flow: restart-resume through a fresh store —\n')
   const resumed: ClarifyStore = createClarifyStore(root)
-  check('a fresh store re-reads the committed card', resumed.load('!s3')?.status === 'executing', JSON.stringify(resumed.load('!s3')?.status))
-  check('a fresh store re-reads the done card', resumed.load('!s9b')?.status === 'done')
+  const resumedFilms: FilmStore = createFilmStore(root)
+  const s3Film = resumedFilms.activeFilm('!s3')
+  check('a fresh store re-reads the committed card', s3Film !== null && resumed.load('!s3', s3Film)?.status === 'executing', JSON.stringify(s3Film === null ? null : resumed.load('!s3', s3Film)?.status))
+  const s9bFilm = resumedFilms.activeFilm('!s9b')
+  check('a fresh store re-reads the done card', s9bFilm !== null && resumed.load('!s9b', s9bFilm)?.status === 'done')
   check('telemetry accumulated across the run', agentMetrics.messages > 0 && agentMetrics.cardsCreated > 0)
   void h
 }

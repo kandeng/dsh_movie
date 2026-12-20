@@ -18,9 +18,13 @@
  *  - A `run` step converts the committed HEAD workflow to a prompt graph, admits
  *    the run, and awaits its terminal frame via {@link PlanExecutor.notifyExec}.
  *
- * The executor owns its OWN per-room queue: gate answers arrive as routed
- * messages through the director queue, so plan execution must never block that
- * queue or approvals would deadlock.
+ * FILM ADDRESSING: a plan record is FILM-scoped (`films/<filmId>/plan.json`), so
+ * every method takes `(roomId, filmId)`. The executor owns its OWN queue, keyed
+ * by the COMPOSITE `${roomId}#${filmId}` so two films in one room can each drive
+ * a long `run` step without blocking the other (contrast the agent, whose queue
+ * stays per-room). The executor still owns a queue per film because gate answers
+ * arrive as routed messages through the director queue, so plan execution must
+ * never block that queue or approvals would deadlock.
  *
  * @module dsh-movie-gateway/movie-executor/plan-executor
  */
@@ -88,10 +92,11 @@ export interface PlanExecutorDeps {
    */
   editCanvas(roomId: string, author: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }>
   /**
-   * Admit one prompt run for a room.
+   * Admit one prompt run for a film. The `filmId` lets the gateway's live-run
+   * registry scope the run so a host `/stop` can kill exactly this film's jobs.
    * @returns the admitted prompt id, or a rejection message.
    */
-  admitRun(prompt: PromptGraph, roomId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }>
+  admitRun(prompt: PromptGraph, roomId: string, filmId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }>
 }
 
 /** A validated planner `plan` output handed to {@link PlanExecutor.startPlan}. */
@@ -104,10 +109,11 @@ export interface PlanBlueprint {
 
 /**
  * The plan/todo execution engine. One instance is created per gateway; it
- * serializes work per room and persists every transition to `plan.json`.
+ * serializes work per FILM and persists every transition to `plan.json`.
  */
 export class PlanExecutor {
   private readonly deps: PlanExecutorDeps
+  /** Per-FILM serialization queues, keyed by the composite `${roomId}#${filmId}`. */
   private readonly queues = new Map<string, Promise<void>>()
   private readonly runWaits = new Map<string, RunWait>()
   private closed = false
@@ -119,14 +125,20 @@ export class PlanExecutor {
     this.deps = deps
   }
 
+  /** The composite queue key addressing one film's plan. */
+  private key(roomId: string, filmId: string): string {
+    return `${roomId}#${filmId}`
+  }
+
   /**
-   * The gate a room's live plan is suspended on, or null when running freely /
+   * The gate a film's live plan is suspended on, or null when running freely /
    * no plan. The gateway uses this to route inbound messages to the executor.
-   * @param roomId - the room to inspect.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is inspected.
    * @returns the pending gate state (or null).
    */
-  pendingGate(roomId: string): PlanGateState {
-    const record = this.deps.memory.readPlan(roomId)
+  pendingGate(roomId: string, filmId: string): PlanGateState {
+    const record = this.deps.memory.readPlan(roomId, filmId)
     if (record === null) return null
     if (record.state !== 'active' && record.state !== 'suspended') return null
     return record.gateState
@@ -138,12 +150,13 @@ export class PlanExecutor {
   }
 
   /**
-   * Lazily expire a room's pending gate (called on room activity; the stores
-   * have no room enumeration, so expiry is swept per room as messages arrive).
-   * @param roomId - the room to sweep.
+   * Lazily expire a film's pending gate (called on room activity; the stores
+   * have no room enumeration, so expiry is swept per film as messages arrive).
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose gate is swept.
    */
-  sweepExpired(roomId: string): void {
-    const record = this.deps.memory.readPlan(roomId)
+  sweepExpired(roomId: string, filmId: string): void {
+    const record = this.deps.memory.readPlan(roomId, filmId)
     if (record === null) return
     if (record.state !== 'active' && record.state !== 'suspended') return
     if (record.gateState === null || record.gateExpiresAt === 0) return
@@ -152,45 +165,94 @@ export class PlanExecutor {
     record.gateState = null
     record.gateExpiresAt = 0
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" expired at its gate (rev ${record.rev}).`)
     void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'The pending plan "{0}" expired before a decision was made. Ask me again to restart it.', record.goal))
-    this.deps.memory.clearPlan(roomId)
+    this.deps.memory.clearPlan(roomId, filmId)
   }
 
   /**
-   * Cancel any live plan for a room (a new act intent supersedes a pending gate).
-   * @param roomId - the room whose plan is superseded.
+   * Cancel a film's live plan (a new act intent supersedes a pending gate).
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is superseded.
    * @param reason - the human-readable supersede reason.
    */
-  supersede(roomId: string, reason: string): void {
-    const record = this.deps.memory.readPlan(roomId)
+  supersede(roomId: string, filmId: string, reason: string): void {
+    const record = this.deps.memory.readPlan(roomId, filmId)
     if (record === null) return
     if (record.state !== 'active' && record.state !== 'suspended') return
     record.state = 'cancelled'
     record.gateState = null
     record.gateExpiresAt = 0
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" cancelled: ${reason}.`)
     void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Cancelling the pending plan "{0}" ({1}).', record.goal, reason))
-    this.deps.memory.clearPlan(roomId)
+    this.deps.memory.clearPlan(roomId, filmId)
+  }
+
+  /**
+   * Suspend a film's live plan for a host `/stop`: drop any open gate and mark
+   * the record `suspended`, but KEEP its steps and `stepIndex` so `/resume` can
+   * continue exactly where it paused (unlike {@link supersede}, which cancels +
+   * clears). A `run` step already in flight is stopped by the gateway killing
+   * its job; {@link runStep} then sees the suspension and preserves the record.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is paused.
+   */
+  pause(roomId: string, filmId: string): void {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null) return
+    if (record.state !== 'active' && record.state !== 'suspended') return
+    record.state = 'suspended'
+    record.gateState = null
+    record.gateExpiresAt = 0
+    record.updatedAt = Date.now()
+    this.deps.memory.writePlan(roomId, filmId, record)
+    this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" paused by the host (rev ${record.rev}, step ${record.stepIndex + 1}/${record.steps.length}).`)
+  }
+
+  /**
+   * Resume a film's `/stop`-suspended plan: restore it to `active` and continue
+   * from the paused `stepIndex`. A plan that was never approved (no mode yet)
+   * re-opens its mode gate; otherwise the execution loop carries on. Serialized
+   * on the film's own queue.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is resumed.
+   */
+  unpause(roomId: string, filmId: string): void {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null || record.state !== 'suspended') return
+    void this.enqueue(roomId, filmId, async (): Promise<void> => {
+      const fresh = this.deps.memory.readPlan(roomId, filmId)
+      if (fresh === null || fresh.state !== 'suspended') return
+      fresh.updatedAt = Date.now()
+      if (fresh.mode === null) {
+        // Never approved before the pause: re-open the mode gate.
+        await this.openModeGate(roomId, filmId, fresh)
+        return
+      }
+      fresh.state = 'active'
+      this.deps.memory.writePlan(roomId, filmId, fresh)
+      await this.advance(roomId, filmId)
+    })
   }
 
   /**
    * Persist a fresh plan record and open its first gate (or start immediately,
-   * per the room policy). Serialized on the room's own queue.
-   * @param roomId - the room the plan runs in.
+   * per the room policy). Serialized on the film's own queue.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film the plan runs for.
    * @param author - the initiating mxid (edit-step commit attribution).
    * @param blueprint - the validated planner `plan` output.
    * @param policy - the room's act policy (default gate behaviour).
    */
-  startPlan(roomId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void> {
-    return this.enqueue(roomId, async (): Promise<void> => {
+  startPlan(roomId: string, filmId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void> {
+    return this.enqueue(roomId, filmId, async (): Promise<void> => {
       // A new plan supersedes any live one (cancel + report), then start fresh.
-      this.supersede(roomId, 'superseded by a new plan')
+      this.supersede(roomId, filmId, 'superseded by a new plan')
       const now = Date.now()
-      const prior = this.deps.memory.readPlan(roomId)
+      const prior = this.deps.memory.readPlan(roomId, filmId)
       const steps: PlanStep[] = blueprint.steps.map((step): PlanStep => ({ kind: step.kind, param: step.param, status: 'pending' }))
       const record: PlanRecord = {
         rev: (prior?.rev ?? 0) + 1,
@@ -205,35 +267,37 @@ export class PlanExecutor {
         createdAt: now,
         updatedAt: now,
       }
-      this.deps.memory.writePlan(roomId, record)
+      this.deps.memory.writePlan(roomId, filmId, record)
       this.deps.memory.appendConclusion(roomId, `Planned "${blueprint.goal}" (rev ${record.rev}, ${steps.length} step(s), policy ${policy}).`)
-      console.log('[movie-gateway] plan started room=%s rev=%d steps=%d policy=%s', roomId, record.rev, steps.length, policy)
+      console.log('[movie-gateway] plan started room=%s film=%s rev=%d steps=%d policy=%s', roomId, filmId, record.rev, steps.length, policy)
 
       if (policy === 'ask') {
         // Post the checklist + mode question; the host's answer approves AND picks the mode.
-        await this.openModeGate(roomId, record)
+        await this.openModeGate(roomId, filmId, record)
         return
       }
       // policy 'auto' runs every step freely; policy 'step' suspends before the
       // first step (advance opens the per-step gate in step mode).
-      await this.advance(roomId)
+      await this.advance(roomId, filmId)
     })
   }
 
   /**
-   * Handle a host gate decision (approve/veto) for a room's pending gate.
+   * Handle a host gate decision (approve/veto) for a film's pending gate.
    * Non-host senders earn one notice line and leave the gate open.
-   * @param roomId - the room whose gate is answered.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose gate is answered.
    * @param senderId - the answering mxid.
    * @param decision - the router's approve/veto decision payload.
    */
   onGateDecision(
     roomId: string,
+    filmId: string,
     senderId: MatrixUserId,
     decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' },
   ): Promise<void> {
-    return this.enqueue(roomId, async (): Promise<void> => {
-      const record = this.deps.memory.readPlan(roomId)
+    return this.enqueue(roomId, filmId, async (): Promise<void> => {
+      const record = this.deps.memory.readPlan(roomId, filmId)
       if (record === null || (record.state !== 'active' && record.state !== 'suspended') || record.gateState === null) return
       const host = await this.deps.roomHost(roomId)
       if (host === null || host !== senderId) {
@@ -248,10 +312,10 @@ export class PlanExecutor {
         record.gateState = null
         record.gateExpiresAt = 0
         record.updatedAt = Date.now()
-        this.deps.memory.writePlan(roomId, record)
+        this.deps.memory.writePlan(roomId, filmId, record)
         this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" vetoed by the host.`)
         await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Understood — cancelling the plan "{0}".', record.goal))
-        this.deps.memory.clearPlan(roomId)
+        this.deps.memory.clearPlan(roomId, filmId)
         return
       }
 
@@ -262,11 +326,11 @@ export class PlanExecutor {
         record.gateExpiresAt = 0
         record.state = 'active'
         record.updatedAt = Date.now()
-        this.deps.memory.writePlan(roomId, record)
+        this.deps.memory.writePlan(roomId, filmId, record)
         await this.deps.notifier.postText(roomId, record.mode === 'auto'
           ? t(this.roomLocale(roomId), 'Approved — running all {0} step(s) automatically.', record.steps.length)
           : t(this.roomLocale(roomId), 'Approved — I will ask before each step.'))
-        await this.advance(roomId)
+        await this.advance(roomId, filmId)
         return
       }
 
@@ -278,38 +342,39 @@ export class PlanExecutor {
       if (decision.restAuto === true) {
         // Switch the whole remaining plan to automatic and let advance() run it.
         record.mode = 'auto'
-        this.deps.memory.writePlan(roomId, record)
+        this.deps.memory.writePlan(roomId, filmId, record)
         await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Switching the remaining steps to automatic.'))
-        await this.advance(roomId)
+        await this.advance(roomId, filmId)
         return
       }
-      this.deps.memory.writePlan(roomId, record)
+      this.deps.memory.writePlan(roomId, filmId, record)
       const index = record.stepIndex
-      const ok = await this.runStep(roomId, record, index)
-      const fresh = this.deps.memory.readPlan(roomId) ?? record
+      const ok = await this.runStep(roomId, filmId, record, index)
+      const fresh = this.deps.memory.readPlan(roomId, filmId) ?? record
       // A failed step halts the plan; an `ask` step re-suspends on its own gate.
       if (!ok || fresh.state !== 'active') return
       fresh.stepIndex += 1
       fresh.updatedAt = Date.now()
-      this.deps.memory.writePlan(roomId, fresh)
+      this.deps.memory.writePlan(roomId, filmId, fresh)
       if (fresh.stepIndex >= fresh.steps.length) {
-        await this.finalize(roomId, fresh)
+        await this.finalize(roomId, filmId, fresh)
         return
       }
       // STEP mode: suspend before the next step.
-      await this.advance(roomId)
+      await this.advance(roomId, filmId)
     })
   }
 
   /**
-   * Record a member's answer to an `ask` step (any member may answer) and resume.
-   * @param roomId - the room whose ask step is answered.
+   * Record a member's answer to a film's `ask` step (any member may answer) and resume.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose ask step is answered.
    * @param senderId - the answering mxid.
    * @param body - the raw answer text.
    */
-  answerQuestion(roomId: string, senderId: MatrixUserId, body: string): Promise<void> {
-    return this.enqueue(roomId, async (): Promise<void> => {
-      const record = this.deps.memory.readPlan(roomId)
+  answerQuestion(roomId: string, filmId: string, senderId: MatrixUserId, body: string): Promise<void> {
+    return this.enqueue(roomId, filmId, async (): Promise<void> => {
+      const record = this.deps.memory.readPlan(roomId, filmId)
       if (record === null || record.gateState !== 'awaiting-answer') return
       const step = record.steps[record.stepIndex]
       this.deps.memory.append(roomId, { kind: 'inbound', text: body, by: senderId })
@@ -323,14 +388,15 @@ export class PlanExecutor {
       record.gateExpiresAt = 0
       record.state = 'active'
       record.updatedAt = Date.now()
-      this.deps.memory.writePlan(roomId, record)
-      await this.advance(roomId)
+      this.deps.memory.writePlan(roomId, filmId, record)
+      await this.advance(roomId, filmId)
     })
   }
 
   /**
    * Tap an execution lifecycle broadcast to resolve a pending `run` step. Called
-   * from the gateway's `broadcastExec` fan-out.
+   * from the gateway's `broadcastExec` fan-out. Run waits are keyed by the
+   * globally-unique prompt id, so no film scoping is needed here.
    * @param messages - the lifecycle messages just broadcast.
    */
   notifyExec(messages: readonly ExecMessage[]): void {
@@ -370,25 +436,26 @@ export class PlanExecutor {
     wait.resolve(outcome)
   }
 
-  /** Serialize one executor task behind the room's prior task. */
-  private enqueue(roomId: string, task: () => Promise<void>): Promise<void> {
-    const previous = this.queues.get(roomId) ?? Promise.resolve()
+  /** Serialize one executor task behind the FILM's prior task. */
+  private enqueue(roomId: string, filmId: string, task: () => Promise<void>): Promise<void> {
+    const key = this.key(roomId, filmId)
+    const previous = this.queues.get(key) ?? Promise.resolve()
     const next = previous.then(task, task)
-    this.queues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    this.queues.set(key, next.then((): void => undefined, (): void => undefined))
     return next.catch((error: unknown): void => {
-      console.log('[movie-gateway] plan executor failed room=%s: %s', roomId, error instanceof Error ? (error.stack ?? error.message) : String(error))
-      this.deps.logger.warn('[movie-gateway] plan executor failed room=%s: %s', roomId, String(error))
+      console.log('[movie-gateway] plan executor failed room=%s film=%s: %s', roomId, filmId, error instanceof Error ? (error.stack ?? error.message) : String(error))
+      this.deps.logger.warn('[movie-gateway] plan executor failed room=%s film=%s: %s', roomId, filmId, String(error))
     })
   }
 
   /** Open the `awaiting-mode` gate: post the checklist + mode question, @host. */
-  private async openModeGate(roomId: string, record: PlanRecord): Promise<void> {
+  private async openModeGate(roomId: string, filmId: string, record: PlanRecord): Promise<void> {
     const host = await this.deps.roomHost(roomId)
     record.gateState = 'awaiting-mode'
     record.gateExpiresAt = Date.now() + GATE_TTL_MS
     record.state = 'suspended'
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     const locale = this.roomLocale(roomId)
     const body = [
       t(locale, 'Plan (rev {0}): {1}', record.rev, record.goal),
@@ -401,16 +468,16 @@ export class PlanExecutor {
   }
 
   /** Open the `awaiting-step` gate for the step at `stepIndex`, @host. */
-  private async openStepGate(roomId: string, record: PlanRecord): Promise<void> {
+  private async openStepGate(roomId: string, filmId: string, record: PlanRecord): Promise<void> {
     const host = await this.deps.roomHost(roomId)
     const step = record.steps[record.stepIndex]
     record.gateState = 'awaiting-step'
     record.gateExpiresAt = Date.now() + GATE_TTL_MS
     record.state = 'suspended'
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     if (step === undefined) {
-      await this.finalize(roomId, record)
+      await this.finalize(roomId, filmId, record)
       return
     }
     const locale = this.roomLocale(roomId)
@@ -424,11 +491,12 @@ export class PlanExecutor {
   /**
    * The execution loop: run steps according to the record's mode, opening gates
    * and suspending as needed. Assumes the record is `active` with no open gate.
-   * @param roomId - the room whose plan advances.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan advances.
    */
-  private async advance(roomId: string): Promise<void> {
+  private async advance(roomId: string, filmId: string): Promise<void> {
     if (this.closed) return
-    let record = this.deps.memory.readPlan(roomId)
+    let record = this.deps.memory.readPlan(roomId, filmId)
     if (record === null || (record.state !== 'active' && record.state !== 'suspended')) return
     if (record.gateState !== null) return // suspended; a host answer resumes.
     const mode: PlanMode | null = record.mode
@@ -437,37 +505,38 @@ export class PlanExecutor {
     if (mode === 'step') {
       // STEP mode suspends BEFORE each step (milestone), never per op.
       if (record.stepIndex >= record.steps.length) {
-        await this.finalize(roomId, record)
+        await this.finalize(roomId, filmId, record)
         return
       }
-      await this.openStepGate(roomId, record)
+      await this.openStepGate(roomId, filmId, record)
       return
     }
 
     // mode === 'auto': run every remaining step freely.
     while (record.stepIndex < record.steps.length) {
       const index = record.stepIndex
-      const ok = await this.runStep(roomId, record, index)
-      record = this.deps.memory.readPlan(roomId) ?? record
+      const ok = await this.runStep(roomId, filmId, record, index)
+      record = this.deps.memory.readPlan(roomId, filmId) ?? record
+      // A `/stop` mid-run leaves the record `suspended`: stop the loop quietly.
       if (!ok || record.state !== 'active') return
       record.stepIndex += 1
       record.updatedAt = Date.now()
-      this.deps.memory.writePlan(roomId, record)
+      this.deps.memory.writePlan(roomId, filmId, record)
     }
-    await this.finalize(roomId, record)
+    await this.finalize(roomId, filmId, record)
   }
 
   /**
    * Run one step, persisting its status transition.
    * @returns true when the step succeeded (or was a no-op) and the plan may continue.
    */
-  private async runStep(roomId: string, record: PlanRecord, index: number): Promise<boolean> {
+  private async runStep(roomId: string, filmId: string, record: PlanRecord, index: number): Promise<boolean> {
     const step = record.steps[index]
     if (step === undefined) return false
     step.status = 'running'
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
-    console.log('[movie-gateway] plan step room=%s rev=%d #%d %s start', roomId, record.rev, index, step.kind)
+    this.deps.memory.writePlan(roomId, filmId, record)
+    console.log('[movie-gateway] plan step room=%s film=%s rev=%d #%d %s start', roomId, filmId, record.rev, index, step.kind)
 
     let ok = false
     let note = ''
@@ -479,14 +548,14 @@ export class PlanExecutor {
         ({ ok, note } = this.runCommitStep(roomId))
         break
       case 'run':
-        ({ ok, note } = await this.runRunStep(roomId, step.param))
+        ({ ok, note } = await this.runRunStep(roomId, filmId, step.param))
         break
       case 'verify':
         ({ ok, note } = this.runVerifyStep(roomId, step.param))
         break
       case 'ask':
         // Suspend for a member answer; do NOT mark done here.
-        await this.openAskGate(roomId, record, step.param)
+        await this.openAskGate(roomId, filmId, record, step.param)
         return false
       case 'report':
         await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), step.param))
@@ -498,7 +567,15 @@ export class PlanExecutor {
         note = `unknown step kind`
     }
 
-    const fresh = this.deps.memory.readPlan(roomId) ?? record
+    const fresh = this.deps.memory.readPlan(roomId, filmId) ?? record
+    // A host `/stop` that suspended the plan WHILE this step ran (typically a
+    // `run` step whose job was killed → `interrupted`) wins over the step's
+    // failure: keep the record suspended with its steps + stepIndex intact so
+    // `/resume` continues, instead of marking it failed and clearing it.
+    if (!ok && fresh.state === 'suspended') {
+      this.deps.memory.writePlan(roomId, filmId, fresh)
+      return false
+    }
     const freshStep = fresh.steps[index]
     if (freshStep !== undefined) {
       freshStep.status = ok ? 'done' : 'failed'
@@ -510,11 +587,11 @@ export class PlanExecutor {
       fresh.gateState = null
       fresh.gateExpiresAt = 0
     }
-    this.deps.memory.writePlan(roomId, fresh)
+    this.deps.memory.writePlan(roomId, filmId, fresh)
     if (!ok) {
       this.deps.memory.appendConclusion(roomId, `Plan step ${index + 1} (${step.kind}) failed: ${note}`)
       await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Step {0} ({1}) failed: {2}. Stopping the plan "{3}".', index + 1, step.kind, note, fresh.goal))
-      this.deps.memory.clearPlan(roomId)
+      this.deps.memory.clearPlan(roomId, filmId)
     }
     return ok
   }
@@ -542,11 +619,11 @@ export class PlanExecutor {
   }
 
   /** Run a `run` step: convert HEAD → prompt, admit, await the terminal frame. */
-  private async runRunStep(roomId: string, param: string): Promise<{ ok: boolean; note: string }> {
+  private async runRunStep(roomId: string, filmId: string, param: string): Promise<{ ok: boolean; note: string }> {
     const head = this.deps.store.getHead(roomId)
     if (head === null) return { ok: false, note: 'no committed HEAD to run' }
     const prompt = workflowToPrompt(head.graph)
-    const admitted = await this.deps.admitRun(prompt, roomId)
+    const admitted = await this.deps.admitRun(prompt, roomId, filmId)
     if (!admitted.ok) return { ok: false, note: `run rejected: ${admitted.message}` }
     await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Running the committed workflow ({0}).', param))
     const outcome = await this.awaitTerminal(admitted.promptId)
@@ -562,26 +639,26 @@ export class PlanExecutor {
   }
 
   /** Open the `awaiting-answer` gate for an `ask` step (any member may answer). */
-  private async openAskGate(roomId: string, record: PlanRecord, question: string): Promise<void> {
+  private async openAskGate(roomId: string, filmId: string, record: PlanRecord, question: string): Promise<void> {
     record.gateState = 'awaiting-answer'
     record.gateExpiresAt = Date.now() + GATE_TTL_MS
     record.state = 'suspended'
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     this.deps.memory.openQuestion(roomId, question)
     await this.deps.notifier.postText(roomId, question)
   }
 
   /** Finalize a fully-executed plan: mark done, report, and clear the record. */
-  private async finalize(roomId: string, record: PlanRecord): Promise<void> {
+  private async finalize(roomId: string, filmId: string, record: PlanRecord): Promise<void> {
     record.state = 'done'
     record.gateState = null
     record.gateExpiresAt = 0
     record.updatedAt = Date.now()
-    this.deps.memory.writePlan(roomId, record)
+    this.deps.memory.writePlan(roomId, filmId, record)
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" completed (${record.steps.length} step(s)).`)
     await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Plan complete — "{0}".', record.goal))
-    this.deps.memory.clearPlan(roomId)
+    this.deps.memory.clearPlan(roomId, filmId)
   }
 
   /** Await a run's terminal frame, resolving `timeout` after the run-step TTL. */

@@ -35,8 +35,12 @@ export interface AxisBelief {
 /** How a bare-number reply to a pending ask folds into the card. */
 export type PendingKind = 'none' | 'axis' | 'outline'
 
-/** The card lifecycle status. */
-export type CardStatus = 'clarifying' | 'committed' | 'executing' | 'review' | 'done' | 'declined'
+/**
+ * The card lifecycle status. `stopped` is the resumable park a host `/stop`
+ * puts a live film into: the card keeps its captured belief but the nudge /
+ * heartbeat ladders skip it (silent) until `/resume` restores the prior status.
+ */
+export type CardStatus = 'clarifying' | 'committed' | 'executing' | 'review' | 'done' | 'declined' | 'stopped'
 
 /** The persisted understanding card (one per room; `clarify.json`). */
 export interface BeliefCard {
@@ -420,5 +424,10 @@ export function cardPhase(card: BeliefCard | null): CardPhase {
     case 'done':
     case 'declined':
       return 'done'
+    case 'stopped':
+      // A parked film stays sweepable (so `/films` and the sweeper see it) but
+      // is SILENT: the nudge/heartbeat ladders only fire on clarifying /
+      // committed / executing cards, never on `stopped`.
+      return 'capturing'
   }
 }

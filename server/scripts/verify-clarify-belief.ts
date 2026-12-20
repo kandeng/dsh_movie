@@ -294,20 +294,23 @@ function storeChecks(): void {
     process.stdout.write('\n— store: save/load/clear roundtrip —\n')
     const store = createClarifyStore(root)
     const room = '!store-room:localhost'
-    check('an absent card loads as null', store.load(room) === null)
+    const film = 'f-store-test'
+    check('an absent card loads as null', store.load(room, film) === null)
     const card = instantiateCard(movie, 'a film', NOW)
-    store.save(room, card)
-    check('the card path lands in the room memory dir', store.path(room).includes('memory') && store.path(room).endsWith('clarify.json'), store.path(room))
-    const loaded = store.load(room)
+    store.save(room, film, card)
+    check('the card path lands in the film memory dir', store.path(room, film).includes('memory') && store.path(room, film).includes('films') && store.path(room, film).endsWith('clarify.json'), store.path(room, film))
+    const loaded = store.load(room, film)
     check('a saved card round-trips', loaded !== null && loaded.schemaId === 'movie' && loaded.goal === 'a film')
-    store.clear(room)
-    check('clear removes the card', store.load(room) === null)
+    check('a different film in the same room is independent', store.load(room, 'f-other') === null)
+    store.clear(room, film)
+    check('clear removes the card', store.load(room, film) === null)
     // A corrupt card degrades to null rather than throwing.
     const corruptRoom = '!corrupt:localhost'
-    const dir = join(store.path(corruptRoom), '..')
+    const corruptFilm = 'f-corrupt'
+    const dir = join(store.path(corruptRoom, corruptFilm), '..')
     mkdirSync(dir, { recursive: true })
-    writeFileSync(store.path(corruptRoom), '{ not valid json', 'utf8')
-    check('a corrupt card degrades to null', createClarifyStore(root).load(corruptRoom) === null)
+    writeFileSync(store.path(corruptRoom, corruptFilm), '{ not valid json', 'utf8')
+    check('a corrupt card degrades to null', createClarifyStore(root).load(corruptRoom, corruptFilm) === null)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

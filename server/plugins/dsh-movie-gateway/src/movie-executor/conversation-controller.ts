@@ -48,11 +48,19 @@ export type GraphEvent =
   | { type: 'run-success' }
   | { type: 'run-error'; message: string }
 
-/** One agent turn: an inbound message, a timer sweep, or a graph event. */
+/**
+ * One agent turn: an inbound message, a timer sweep, or a graph event.
+ *
+ * Film addressing: a `message` binds to the room's ACTIVE film (the agent
+ * resolves it, and may park+mint a fresh one for a new goal), and a `timer` fans
+ * out over every live film, so neither carries a `filmId`. A `graph` event DOES
+ * carry one: a run belongs to the exact film that committed it, so the gateway's
+ * live-run registry resolves the `filmId` when it routes the terminal frame.
+ */
 export type ControllerEvent =
   | { kind: 'message'; roomId: string; senderId: MatrixUserId; body: string; utterance: string }
   | { kind: 'timer'; roomId: string }
-  | { kind: 'graph'; roomId: string; event: GraphEvent }
+  | { kind: 'graph'; roomId: string; filmId: string; event: GraphEvent }
 
 /* -------------------------------------------------------------------------- */
 /* Classification seam (the LLM only classifies + extracts slots).             */
@@ -142,20 +150,29 @@ export interface ControllerNotifier {
   postText(roomId: string, body: string): Promise<void>
 }
 
-/** The plan-executor seam ({@link import('./plan-executor.ts').PlanExecutor} satisfies this). */
+/**
+ * The plan-executor seam ({@link import('./plan-executor.ts').PlanExecutor} satisfies this).
+ * Every method is FILM-scoped: a plan record lives in one film's directory, so
+ * `(roomId, filmId)` addresses it. `pause`/`unpause` back the host `/stop` and
+ * `/resume` commands (suspend the live plan without cancelling it).
+ */
 export interface ControllerExecutor {
-  /** The gate a room's live plan is suspended on (or null). */
-  pendingGate(roomId: string): PlanGateState
-  /** Persist + start a plan under a policy (its OWN queue; D10). */
-  startPlan(roomId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void>
-  /** Record a member's answer to an `ask` step and resume. */
-  answerQuestion(roomId: string, senderId: MatrixUserId, body: string): Promise<void>
-  /** Handle a host approve/veto gate decision. */
-  onGateDecision(roomId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void>
-  /** Cancel any live plan (a new act intent supersedes a pending gate). */
-  supersede(roomId: string, reason: string): void
-  /** Lazily expire a zombie gate on room activity. */
-  sweepExpired(roomId: string): void
+  /** The gate a film's live plan is suspended on (or null). */
+  pendingGate(roomId: string, filmId: string): PlanGateState
+  /** Persist + start a film's plan under a policy (its OWN queue; D10). */
+  startPlan(roomId: string, filmId: string, author: MatrixUserId, blueprint: PlanBlueprint, policy: ActPolicy): Promise<void>
+  /** Record a member's answer to a film's `ask` step and resume. */
+  answerQuestion(roomId: string, filmId: string, senderId: MatrixUserId, body: string): Promise<void>
+  /** Handle a host approve/veto gate decision on a film's plan. */
+  onGateDecision(roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void>
+  /** Cancel a film's live plan (a new act intent supersedes a pending gate). */
+  supersede(roomId: string, filmId: string, reason: string): void
+  /** Lazily expire a zombie gate on a film's plan. */
+  sweepExpired(roomId: string, filmId: string): void
+  /** Suspend a film's live plan for `/stop` (keep steps + stepIndex for resume). */
+  pause(roomId: string, filmId: string): void
+  /** Resume a film's `/stop`-suspended plan (re-open its gate or continue). */
+  unpause(roomId: string, filmId: string): void
 }
 
 /** The graph-commit seam (the gateway wraps `putGraph` + `broadcastWatch`). */

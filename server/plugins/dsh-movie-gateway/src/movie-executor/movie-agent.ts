@@ -65,7 +65,7 @@ import type { MediaProvider } from './media-provider.ts'
 import { instantiate, templateById, type Checkpoint } from './template.ts'
 import type { ActPolicy, PlanGateState, WorkspaceMemory } from './workspace-memory.ts'
 
-import type { BeliefCard } from './clarify/belief.ts'
+import type { BeliefCard, CardStatus } from './clarify/belief.ts'
 import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
 import type { ClarifyLlm, ClarifyVerdict } from './clarify/classify.ts'
 import { buildBeliefPrompt, buildDraftPrompt, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
@@ -75,6 +75,10 @@ import type { ClarifyAction } from './clarify/policy.ts'
 import { missingModalities, nextAction, silenceDecision } from './clarify/policy.ts'
 import * as render from './clarify/render.ts'
 import type { ClarifyStore } from './clarify/store.ts'
+import type { BlackboardStore, LifecycleKind } from './blackboard.ts'
+import { appendLifecycle, assembleBlackboard } from './blackboard.ts'
+import type { FilmStore } from './film-store.ts'
+import { filmTitle } from './film-store.ts'
 
 /** The Bailian image model the contrastive stills pin (matches the templates). */
 const STILL_MODEL = 'qwen-image-3.0-pro'
@@ -179,8 +183,12 @@ export interface MovieAgentDeps {
   llm: ClarifyLlm
   /** The D15 model-availability probe (envelope/admit check). */
   availability: ModelAvailability
-  /** The belief-card store (the durable per-room HSM state). */
+  /** The belief-card store (the durable per-film HSM state). */
   store: ClarifyStore
+  /** The per-room film index (addressing multiple films in one room). */
+  films: FilmStore
+  /** The per-film blackboard store (read-mostly projection; single writer). */
+  blackboard: BlackboardStore
   /** The loaded family-schema registry. */
   registry: FamilyRegistry
   /** The stills provider for contrastive previews (optional). */
@@ -574,8 +582,12 @@ export class MovieAgent {
    */
   submit(event: ControllerEvent): Promise<AgentTransition> {
     const roomId = event.roomId
+    // The queue STAYS keyed by roomId: the gateway's director queue already
+    // serializes a room's messages, and a mid-turn film-mint must not fork it.
     const previous = this.queues.get(roomId) ?? Promise.resolve()
-    let transition: AgentTransition = this.transition(roomId, 'silent', this.deps.store.load(roomId))
+    // A graph event carries its film; a message/timer binds to the active film.
+    const filmId = event.kind === 'graph' ? event.filmId : this.deps.films.activeFilm(roomId)
+    let transition: AgentTransition = this.transition(roomId, filmId, 'silent', filmId === null ? null : this.deps.store.load(roomId, filmId))
     const work = async (): Promise<void> => {
       transition = await this.handleEvent(event)
     }
@@ -589,9 +601,126 @@ export class MovieAgent {
     this.queues.clear()
   }
 
+  /* ------------------------------------------------------------------------ */
+  /* Film addressing + host /stop and /resume                                  */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * Every film in the room whose card is not terminal (done/declined). A film
+   * with no card yet (just minted) counts as live. Drives the timer fan-out and
+   * the gateway's activeRooms / sweeper bookkeeping.
+   * @param roomId - the room.
+   * @returns the live film ids, oldest first.
+   */
+  activeFilms(roomId: string): string[] {
+    return this.deps.films.listFilms(roomId)
+      .map((entry): string => entry.filmId)
+      .filter((filmId): boolean => {
+        const status = this.filmStatus(roomId, filmId)
+        return status === null || (status !== 'done' && status !== 'declined')
+      })
+  }
+
+  /**
+   * Whether the room has at least one ACTIVELY progressing film (a card that is
+   * neither terminal nor `'stopped'`). The gateway's sweeper uses this to decide
+   * a room is still live; a room whose films are all stopped/done is not.
+   * @param roomId - the room.
+   * @returns true when some film is live.
+   */
+  hasLiveFilm(roomId: string): boolean {
+    return this.deps.films.listFilms(roomId).some((entry): boolean => {
+      const status = this.filmStatus(roomId, entry.filmId)
+      return status !== null && status !== 'done' && status !== 'declined' && status !== 'stopped'
+    })
+  }
+
+  /**
+   * One film's card status, or null when the film has no card.
+   * @param roomId - the room.
+   * @param filmId - the film.
+   * @returns the card status or null.
+   */
+  filmStatus(roomId: string, filmId: string): CardStatus | null {
+    return this.deps.store.load(roomId, filmId)?.status ?? null
+  }
+
+  /**
+   * Host `/stop`: suspend one live film WITHOUT cancelling it. Runs on the room's
+   * serialized queue so it never interleaves with an in-flight turn. The card is
+   * marked `'stopped'` (its prior status is remembered in the blackboard
+   * lifecycle note for `/resume`) and the plan executor pauses the live plan,
+   * keeping steps + stepIndex.
+   * @param roomId - the room.
+   * @param filmId - the film to stop.
+   * @param actorId - the mxid that issued `/stop` (`''` = system).
+   * @returns false when the film is unknown or already terminal/stopped.
+   */
+  stopFilm(roomId: string, filmId: string, actorId: MatrixUserId): Promise<boolean> {
+    return this.enqueueRoom(roomId, async (): Promise<boolean> => {
+      const card = this.deps.store.load(roomId, filmId)
+      if (card === null) return false
+      if (card.status === 'stopped' || card.status === 'done' || card.status === 'declined') return false
+      const now = this.clock()
+      const prior = card.status
+      const stopped: BeliefCard = { ...card, status: 'stopped', pendingAsk: '', updatedAt: now }
+      this.deps.executor.pause(roomId, filmId)
+      this.save(roomId, filmId, stopped)
+      this.markLifecycle(roomId, filmId, stopped, { kind: 'stopped', by: actorId === '' ? 'system' : actorId, note: prior }, now)
+      console.log('[movie-agent] film stopped room=%s film=%s prior=%s', roomId, filmId, prior)
+      return true
+    })
+  }
+
+  /**
+   * Host `/resume`: restore a `/stop`-parked film and re-point the room's active
+   * film at it. Runs on the room's serialized queue. The prior status is read
+   * from the last `'stopped'` lifecycle note; the plan executor re-opens the
+   * film's gate (or continues) via `unpause`.
+   * @param roomId - the room.
+   * @param filmId - the film to resume.
+   * @param actorId - the mxid that issued `/resume` (`''` = system).
+   * @returns false when the film is unknown or has no card.
+   */
+  resumeFilm(roomId: string, filmId: string, actorId: MatrixUserId): Promise<boolean> {
+    return this.enqueueRoom(roomId, async (): Promise<boolean> => {
+      if (!this.deps.films.setActive(roomId, filmId)) return false
+      const card = this.deps.store.load(roomId, filmId)
+      if (card === null) return false
+      // Not parked: re-pointing the active film is all `/resume` needs to do.
+      if (card.status !== 'stopped') return true
+      const now = this.clock()
+      const restored = this.priorStatusBeforeStop(roomId, filmId) ?? 'executing'
+      const resumed: BeliefCard = { ...card, status: restored, updatedAt: now }
+      this.deps.executor.unpause(roomId, filmId)
+      this.save(roomId, filmId, resumed)
+      this.markLifecycle(roomId, filmId, resumed, { kind: 'resumed', by: actorId === '' ? 'system' : actorId, note: restored }, now)
+      console.log('[movie-agent] film resumed room=%s film=%s status=%s', roomId, filmId, restored)
+      return true
+    })
+  }
+
+  /**
+   * Run a task on the room's serialized queue so it never interleaves with an
+   * in-flight turn (the single-writer guarantee the blackboard relies on).
+   * @param roomId - the room whose queue to join.
+   * @param task - the async work.
+   * @returns the task result (or its last value if the chain rejected).
+   */
+  private enqueueRoom<T>(roomId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(roomId) ?? Promise.resolve()
+    let result: T
+    const work = async (): Promise<void> => {
+      result = await task()
+    }
+    const next = previous.then(work, work)
+    this.queues.set(roomId, next.then((): void => undefined, (): void => undefined))
+    return next.then((): T => result, (): T => result)
+  }
+
   /** Route one turn to its source handler. */
   private async handleEvent(event: ControllerEvent): Promise<AgentTransition> {
-    if (event.kind === 'graph') return this.handleGraph(event.roomId, event.event)
+    if (event.kind === 'graph') return this.handleGraph(event.roomId, event.filmId, event.event)
     if (event.kind === 'timer') return this.handleTimer(event.roomId)
     return this.handleMessage(event.roomId, event.senderId, event.body, event.utterance)
   }
@@ -604,52 +733,74 @@ export class MovieAgent {
   private async handleMessage(roomId: string, senderId: MatrixUserId, body: string, utterance: string): Promise<AgentTransition> {
     agentMetrics.messages += 1
     const now = this.clock()
-    this.deps.executor.sweepExpired(roomId)
     const locale = this.roomLocale(roomId)
     this.deps.memory.append(roomId, { kind: 'inbound', text: utterance, by: senderId })
-    const gate = this.deps.executor.pendingGate(roomId)
+
+    // Bind the message to the room's ACTIVE film; sweep that film's gate first.
+    let filmId = this.deps.films.activeFilm(roomId)
+    let card = filmId === null ? null : this.deps.store.load(roomId, filmId)
+    if (filmId !== null) this.deps.executor.sweepExpired(roomId, filmId)
+    const gate = filmId === null ? null : this.deps.executor.pendingGate(roomId, filmId)
 
     // A plan `ask` gate absorbs the message verbatim (no classification needed).
-    if (gate === 'awaiting-answer') {
-      const card = this.deps.store.load(roomId)
-      return this.dispatch(roomId, senderId, { action: 'answer-question', body }, card, null, [], locale, now)
+    if (gate === 'awaiting-answer' && filmId !== null) {
+      return this.dispatch(roomId, filmId, senderId, { action: 'answer-question', body }, card, null, [], locale, now)
     }
 
-    let card = this.deps.store.load(roomId)
-
-    // IDLE -> THINKING: admit a fresh goal (family selection + envelope check).
-    if (card === null) {
-      const admitted = await this.admit(roomId, utterance, locale, now)
+    // IDLE -> THINKING: no active film (or a film with no card) admits a fresh
+    // goal, minting a NEW film + newborn card.
+    if (filmId === null || card === null) {
+      const admitted = await this.admit(roomId, senderId, utterance, locale, now)
       if (admitted.declined !== null) return admitted.declined
+      if (admitted.filmId === null || admitted.card === null) return this.transition(roomId, admitted.filmId, 'silent', null)
+      filmId = admitted.filmId
       card = admitted.card
-      if (card === null) return this.transition(roomId, 'silent', null)
     }
+    const boundFilm: string = filmId
+    let liveCard: BeliefCard = card
 
     // The universal floor is a PLACEHOLDER: re-select on every message while a
     // floor card is still clarifying and upgrade in place when a concrete family
     // now matches (otherwise a real goal is folded into the wrong questionnaire).
-    if (card.schemaId === UNIVERSAL_FAMILY_ID && card.status === 'clarifying') {
+    if (liveCard.schemaId === UNIVERSAL_FAMILY_ID && liveCard.status === 'clarifying') {
       const matched = selectFamily(utterance, this.deps.registry.schemas.values())
       if (matched !== null && missingModalities(matched, this.deps.availability).length === 0) {
-        card = instantiateCard(matched, utterance, now)
-        card.lastScore = confusionScore(card, matched)
-        this.save(roomId, card)
-        console.log('[movie-agent] family upgraded room=%s family=%s score=%s', roomId, matched.id, card.lastScore.toFixed(3))
+        liveCard = instantiateCard(matched, utterance, now)
+        liveCard.lastScore = confusionScore(liveCard, matched)
+        this.save(roomId, boundFilm, liveCard)
+        console.log('[movie-agent] family upgraded room=%s film=%s family=%s score=%s', roomId, boundFilm, matched.id, liveCard.lastScore.toFixed(3))
       }
     }
 
-    const schema = this.schemaOf(card)
-    if (schema === null) return this.transition(roomId, 'silent', card)
+    const schema = this.schemaOf(liveCard)
+    if (schema === null) return this.transition(roomId, boundFilm, 'silent', liveCard)
 
-    // Classify only when a deterministic path does not already own the turn:
-    // a host mode/step gate, a review verdict, or a bare-number menu pick.
-    const numericIndex = numericPickIndex(body, card)
-    const verdict = numericIndex !== null ? null : await this.classify(schema, card, utterance, roomId, locale)
+    // Classify once: the verdict BOTH drives the park/mint decision and folds
+    // into the belief card. A deterministic bare-number pick skips the LLM.
+    const numericIndex = numericPickIndex(body, liveCard)
+    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, locale)
+
+    // PARK/MINT: a fresh goal (a NEW family) arriving while the active film is
+    // committed/executing does NOT fold into the running card or supersede its
+    // plan. The running film is PARKED (it keeps its status and its run keeps
+    // streaming graph events to its own filmId) and a NEW film is minted for the
+    // fresh goal — this is what lets one room hold several intertwined films.
+    if (
+      verdict !== null && verdict.kind === 'goal' && verdict.family !== undefined && verdict.family !== ''
+      && (liveCard.status === 'committed' || liveCard.status === 'executing')
+    ) {
+      console.log('[movie-agent] new goal parks running film room=%s film=%s status=%s family=%s', roomId, boundFilm, liveCard.status, verdict.family)
+      const admitted = await this.admit(roomId, senderId, utterance, locale, now)
+      if (admitted.declined !== null) return admitted.declined
+      if (admitted.filmId === null || admitted.card === null) return this.transition(roomId, admitted.filmId, 'silent', null)
+      return this.transition(roomId, admitted.filmId, 'park-mint', admitted.card)
+    }
+
     const evaluation = evaluateAgent({
       event: { kind: 'message', roomId, senderId, body, utterance },
-      card,
+      card: liveCard,
       schema,
-      gate,
+      gate: this.deps.executor.pendingGate(roomId, boundFilm),
       verdict,
       checkpoints: this.checkpointsOf(schema),
       stillsAvailable: this.deps.stills !== undefined && this.deps.notifier.postMedia !== undefined,
@@ -664,57 +815,67 @@ export class MovieAgent {
     if (evaluation.decision.action !== 'silent') {
       const compact = verdict?.reasoningCompact
         ?? (numericIndex !== null
-          ? t(locale, 'You picked "{0}"; folding it into the story.', card.pendingOptions[numericIndex] ?? String(numericIndex + 1))
+          ? t(locale, 'You picked "{0}"; folding it into the story.', liveCard.pendingOptions[numericIndex] ?? String(numericIndex + 1))
           : '')
       if (compact !== '') await this.think(roomId, compact, verdict?.reasoning ?? '')
     }
-    return this.dispatch(roomId, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema), locale, now)
+    return this.dispatch(roomId, boundFilm, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema), locale, now)
   }
 
   /* ------------------------------------------------------------------------ */
   /* GRAPH + TIMER (EXECUTING spine)                                           */
   /* ------------------------------------------------------------------------ */
 
-  /** Handle one run-lifecycle graph event against the committed card. */
-  private async handleGraph(roomId: string, event: GraphEvent): Promise<AgentTransition> {
+  /** Handle one run-lifecycle graph event against its film's committed card. */
+  private async handleGraph(roomId: string, filmId: string, event: GraphEvent): Promise<AgentTransition> {
     const now = this.clock()
-    const card = this.deps.store.load(roomId)
-    if (card === null) return this.transition(roomId, 'silent', null)
+    const card = this.deps.store.load(roomId, filmId)
+    if (card === null) return this.transition(roomId, filmId, 'silent', null)
     const locale = this.roomLocale(roomId)
     const schema = this.schemaOf(card)
     const evaluation = evaluateAgent({
-      event: { kind: 'graph', roomId, event },
+      event: { kind: 'graph', roomId, filmId, event },
       card,
       schema,
-      gate: this.deps.executor.pendingGate(roomId),
+      gate: this.deps.executor.pendingGate(roomId, filmId),
       verdict: null,
       checkpoints: schema === null ? [] : this.checkpointsOf(schema),
       stillsAvailable: false,
       now,
       locale,
     })
-    return this.dispatch(roomId, '', evaluation.decision, evaluation.card, schema, [], locale, now)
+    return this.dispatch(roomId, filmId, '', evaluation.decision, evaluation.card, schema, [], locale, now)
   }
 
-  /** Handle one proactive timer sweep: heartbeat or the silence nudge ladder. */
+  /**
+   * Handle one proactive timer sweep. A timer fans out over EVERY live film in
+   * the room (heartbeat / silence-nudge ladder per film); a `'stopped'` film is
+   * sweepable but silent, so it is skipped. The last non-silent transition wins
+   * (the gateway only consumes `dialogue.phase` for its activeRooms view).
+   */
   private async handleTimer(roomId: string): Promise<AgentTransition> {
     const now = this.clock()
-    const card = this.deps.store.load(roomId)
-    if (card === null) return this.transition(roomId, 'silent', null)
     const locale = this.roomLocale(roomId)
-    const schema = this.schemaOf(card)
-    const evaluation = evaluateAgent({
-      event: { kind: 'timer', roomId },
-      card,
-      schema,
-      gate: this.deps.executor.pendingGate(roomId),
-      verdict: null,
-      checkpoints: [],
-      stillsAvailable: false,
-      now,
-      locale,
-    })
-    return this.dispatch(roomId, '', evaluation.decision, evaluation.card, schema, [], locale, now)
+    let result: AgentTransition = this.transition(roomId, null, 'silent', null)
+    for (const filmId of this.activeFilms(roomId)) {
+      const card = this.deps.store.load(roomId, filmId)
+      if (card === null || card.status === 'stopped') continue
+      const schema = this.schemaOf(card)
+      const evaluation = evaluateAgent({
+        event: { kind: 'timer', roomId },
+        card,
+        schema,
+        gate: this.deps.executor.pendingGate(roomId, filmId),
+        verdict: null,
+        checkpoints: [],
+        stillsAvailable: false,
+        now,
+        locale,
+      })
+      const transition = await this.dispatch(roomId, filmId, '', evaluation.decision, evaluation.card, schema, [], locale, now)
+      if (evaluation.decision.action !== 'silent') result = transition
+    }
+    return result
   }
 
   /* ------------------------------------------------------------------------ */
@@ -727,6 +888,7 @@ export class MovieAgent {
    */
   private async dispatch(
     roomId: string,
+    filmId: string,
     senderId: MatrixUserId,
     decision: AgentDecision,
     card: BeliefCard | null,
@@ -738,94 +900,94 @@ export class MovieAgent {
     switch (decision.action) {
       case 'silent':
       case 'progress':
-        if (card !== null) this.save(roomId, card)
-        return this.transition(roomId, decision.action, card)
+        if (card !== null) this.save(roomId, filmId, card)
+        return this.transition(roomId, filmId, decision.action, card)
       case 'answer-question':
-        await this.deps.executor.answerQuestion(roomId, senderId, decision.body)
-        return this.transition(roomId, 'answer-question', card)
+        await this.deps.executor.answerQuestion(roomId, filmId, senderId, decision.body)
+        return this.transition(roomId, filmId, 'answer-question', card)
       case 'gate':
-        await this.deps.executor.onGateDecision(roomId, senderId, decision.approve ? { action: 'approve' } : { action: 'veto' })
-        if (card !== null) this.save(roomId, card)
-        return this.transition(roomId, decision.approve ? 'gate-approve' : 'gate-veto', card)
+        await this.deps.executor.onGateDecision(roomId, filmId, senderId, decision.approve ? { action: 'approve' } : { action: 'veto' })
+        if (card !== null) this.save(roomId, filmId, card)
+        return this.transition(roomId, filmId, decision.approve ? 'gate-approve' : 'gate-veto', card)
       case 'review-approve':
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderDone(locale))
-        return this.transition(roomId, 'finish', card)
+        return this.transition(roomId, filmId, 'finish', card)
       case 'ask-choice': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         bump(agentMetrics.asks, 'ask-choice')
         const text = schema === null
           ? decision.options.map((option, index): string => `${index + 1}. ${option}`).join('\n')
           : render.renderChoiceAsk(schema, decision.questionId, decision.options, locale)
         await this.postAsk(roomId, text, locale)
-        return this.transition(roomId, 'ask-choice', card)
+        return this.transition(roomId, filmId, 'ask-choice', card)
       }
       case 'ask-contrast':
-        return this.contrast(roomId, card, schema, decision.questionId, decision.options, locale, now)
+        return this.contrast(roomId, filmId, card, schema, decision.questionId, decision.options, locale, now)
       case 'ask-open': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         bump(agentMetrics.asks, decision.reason)
         const text = schema === null ? decision.questionId : render.renderOpenAsk(schema, decision.questionId, locale)
         await this.postAsk(roomId, text, locale)
-        return this.transition(roomId, decision.reason === 'ask-open' ? 'ask-open' : 'ask/reopen', card)
+        return this.transition(roomId, filmId, decision.reason === 'ask-open' ? 'ask-open' : 'ask/reopen', card)
       }
       case 'draft-plan':
-        return this.draftPlan(roomId, card, schema, locale, now)
+        return this.draftPlan(roomId, filmId, card, schema, locale, now)
       case 'decline': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         bump(agentMetrics.declines, 'envelope')
         await this.say(roomId, render.renderDecline(decision.missing, menuQuestion(undefined, locale), locale))
-        return this.transition(roomId, 'decline', card)
+        return this.transition(roomId, filmId, 'decline', card)
       }
       case 'commit':
-        return this.commit(roomId, senderId, card, schema, decision.mode, locale, now)
+        return this.commit(roomId, filmId, senderId, card, schema, decision.mode, locale, now)
       case 'checkpoint-review': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         agentMetrics.checkpoints += 1
         const question = t(locale, decision.question)
         await this.postAsk(roomId, question, locale)
-        return this.transition(roomId, 'checkpoint-review', card)
+        return this.transition(roomId, filmId, 'checkpoint-review', card)
       }
       case 'node-error': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderNodeError(decision.classType ?? decision.nodeId, decision.message, locale))
-        return this.transition(roomId, 'node-error', card)
+        return this.transition(roomId, filmId, 'node-error', card)
       }
       case 'run-error': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         agentMetrics.replans += 1
-        console.log('[movie-agent] replan room=%s count=%s', roomId, String(card?.replanCount ?? 0))
+        console.log('[movie-agent] replan room=%s film=%s count=%s', roomId, filmId, String(card?.replanCount ?? 0))
         await this.say(roomId, render.renderRunError(decision.message, locale))
-        return this.transition(roomId, 'run-error', card)
+        return this.transition(roomId, filmId, 'run-error', card)
       }
       case 'replan-exhausted': {
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderRunError(decision.message, locale))
-        return this.transition(roomId, 'replan-exhausted', card)
+        return this.transition(roomId, filmId, 'replan-exhausted', card)
       }
       case 'finish':
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderDone(locale))
-        return this.transition(roomId, 'finish', card)
+        return this.transition(roomId, filmId, 'finish', card)
       case 'heartbeat':
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderHeartbeat(locale))
-        return this.transition(roomId, 'heartbeat', card)
+        return this.transition(roomId, filmId, 'heartbeat', card)
       case 'nudge':
-        if (card !== null) this.save(roomId, card)
+        if (card !== null) this.save(roomId, filmId, card)
         agentMetrics.nudges += 1
         await this.say(roomId, render.renderNudge(locale))
-        return this.transition(roomId, 'nudge', card)
+        return this.transition(roomId, filmId, 'nudge', card)
       case 'force-commit': {
         const resolved = schema ?? this.fallbackSchema()
-        if (card === null) return this.transition(roomId, 'silent', null)
+        if (card === null) return this.transition(roomId, filmId, 'silent', null)
         const author = await this.deps.roomHost(roomId)
         agentMetrics.forcedCommits += 1
         await this.say(roomId, render.renderForceCommit(locale))
-        return this.commit(roomId, author ?? '', card, resolved, 'step', locale, now)
+        return this.commit(roomId, filmId, author ?? '', card, resolved, 'step', locale, now)
       }
       default:
-        return this.transition(roomId, 'silent', card)
+        return this.transition(roomId, filmId, 'silent', card)
     }
   }
 
@@ -838,6 +1000,7 @@ export class MovieAgent {
   /** Generate + post two contrastive stills, then the numbered pick caption. */
   private async contrast(
     roomId: string,
+    filmId: string,
     card: BeliefCard | null,
     schema: FamilySchema | null,
     questionId: string,
@@ -845,7 +1008,7 @@ export class MovieAgent {
     locale: string,
     now: number,
   ): Promise<AgentTransition> {
-    if (card === null) return this.transition(roomId, 'silent', null)
+    if (card === null) return this.transition(roomId, filmId, 'silent', null)
     const question = schema?.questions.find((candidate): boolean => candidate.id === questionId)
     const cost = (question?.cost ?? 1) * 2
     let posted = 0
@@ -870,15 +1033,15 @@ export class MovieAgent {
         ? render.renderContrastAsk(schema, questionId, options, locale)
         : render.renderContrastFallback(schema, questionId, options, locale)
     const next: BeliefCard = { ...card, previewCreditsUsed: card.previewCreditsUsed + (posted > 0 ? cost : 0), updatedAt: now }
-    this.save(roomId, next)
+    this.save(roomId, filmId, next)
     bump(agentMetrics.asks, posted > 0 ? 'ask-contrast' : 'ask-contrast-fallback')
     await this.postAsk(roomId, text, locale)
-    return this.transition(roomId, posted > 0 ? 'ask-contrast' : 'ask-choice', next)
+    return this.transition(roomId, filmId, posted > 0 ? 'ask-contrast' : 'ask-choice', next)
   }
 
   /** Draft 2–3 outline candidates and post the numbered pick packet. */
-  private async draftPlan(roomId: string, card: BeliefCard | null, schema: FamilySchema | null, locale: string, now: number): Promise<AgentTransition> {
-    if (card === null || schema === null) return this.transition(roomId, 'silent', card)
+  private async draftPlan(roomId: string, filmId: string, card: BeliefCard | null, schema: FamilySchema | null, locale: string, now: number): Promise<AgentTransition> {
+    if (card === null || schema === null) return this.transition(roomId, filmId, 'silent', card)
     let outlines: string[] = []
     try {
       const reply = await this.deps.llm.clarifyTurn(buildDraftPrompt(schema, card, locale), 'clarify-draft', roomId)
@@ -889,18 +1052,18 @@ export class MovieAgent {
     if (outlines.length === 0) {
       // Degrade to a plain open ask on the story axis rather than stalling.
       const asked = withPendingAsk(card, 'story', 'none', [], now)
-      this.save(roomId, asked)
+      this.save(roomId, filmId, asked)
       bump(agentMetrics.asks, 'draft-failed')
       await this.postAsk(roomId, render.renderDraftFailed(locale), locale)
-      return this.transition(roomId, 'draft-failed', asked)
+      return this.transition(roomId, filmId, 'draft-failed', asked)
     }
     const drafted = applyUpdate(card, schema, { axisUpdates: {}, freeText: {}, constraints: [], customOptions: {}, outlineCandidates: outlines }, now)
     const storyId = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')?.id ?? 'story'
     const asked = withPendingAsk(drafted, storyId, 'outline', outlines, now)
-    this.save(roomId, asked)
+    this.save(roomId, filmId, asked)
     bump(agentMetrics.asks, 'draft-plan')
     await this.postAsk(roomId, render.renderOutlinePacket(outlines, locale), locale)
-    return this.transition(roomId, 'draft-plan', asked)
+    return this.transition(roomId, filmId, 'draft-plan', asked)
   }
 
   /**
@@ -911,6 +1074,7 @@ export class MovieAgent {
    */
   private async commit(
     roomId: string,
+    filmId: string,
     senderId: MatrixUserId,
     card: BeliefCard | null,
     schema: FamilySchema | null,
@@ -918,52 +1082,52 @@ export class MovieAgent {
     locale: string,
     now: number,
   ): Promise<AgentTransition> {
-    if (card === null || schema === null) return this.transition(roomId, 'silent', card)
+    if (card === null || schema === null) return this.transition(roomId, filmId, 'silent', card)
     // Universal floor (or any family with no pipeline): honest decline + menu.
     if (schema.planTemplate === '') {
       const declined: BeliefCard = { ...card, status: 'declined', pendingAsk: '', updatedAt: now }
-      this.save(roomId, declined)
+      this.save(roomId, filmId, declined)
       bump(agentMetrics.declines, 'no-pipeline')
       await this.say(roomId, render.renderUniversalCommit(menuQuestion(undefined, locale), locale))
-      return this.transition(roomId, 'decline', declined)
+      return this.transition(roomId, filmId, 'decline', declined)
     }
     const template = templateById(schema.planTemplate)
     if (template === undefined) {
       const declined: BeliefCard = { ...card, status: 'declined', pendingAsk: '', updatedAt: now }
-      this.save(roomId, declined)
+      this.save(roomId, filmId, declined)
       bump(agentMetrics.declines, 'no-template')
       await this.say(roomId, render.renderUniversalCommit(menuQuestion(undefined, locale), locale))
-      return this.transition(roomId, 'decline', declined)
+      return this.transition(roomId, filmId, 'decline', declined)
     }
     const commitResult = commitAnswers(card, schema)
     const author: MatrixUserId | null = senderId !== '' ? senderId : await this.deps.roomHost(roomId)
     if (author === null || author === '') {
       await this.say(roomId, t(locale, 'I could not work out who should own this draft; please try again.'))
-      this.save(roomId, card)
-      return this.transition(roomId, 'commit-noauthor', card)
+      this.save(roomId, filmId, card)
+      return this.transition(roomId, filmId, 'commit-noauthor', card)
     }
     // A fresh commit supersedes any live plan/gate before committing a new HEAD.
-    this.deps.executor.supersede(roomId, 'a clarified run was committed')
+    this.deps.executor.supersede(roomId, filmId, 'a clarified run was committed')
     const materialized = instantiate(template, commitResult.values, locale)
     const committed = await this.deps.committer.commitGraph(roomId, author, materialized.graph as WorkflowGraph, `agent ${schema.id}`)
     if (!committed.committed) {
       await this.say(roomId, t(locale, 'I could not save the draft. Please try again in a moment.'))
-      this.save(roomId, card)
-      return this.transition(roomId, 'commit-failed', card)
+      this.save(roomId, filmId, card)
+      return this.transition(roomId, filmId, 'commit-failed', card)
     }
     const committedCard: BeliefCard = { ...card, status: 'committed', pendingAsk: '', pendingKind: 'none', pendingOptions: [], lastProgressAt: now, lastNudgeAt: now, updatedAt: now }
-    this.save(roomId, committedCard)
+    this.save(roomId, filmId, committedCard)
     bump(agentMetrics.commits, mode)
-    console.log('[movie-agent] commit room=%s family=%s turns=%d asks=%d assumptions=%d mode=%s', roomId, schema.id, card.turns, card.asksUsed, commitResult.assumptions.length, mode)
+    console.log('[movie-agent] commit room=%s film=%s family=%s turns=%d asks=%d assumptions=%d mode=%s', roomId, filmId, schema.id, card.turns, card.asksUsed, commitResult.assumptions.length, mode)
     // Post the manifest BEFORE the gate so the host reads the assumptions first.
     await this.say(roomId, render.renderCommitManifest(schema, commitResult, mode, locale))
     this.deps.memory.appendConclusion(roomId, `Committed "${materialized.blueprint.goal}" from agent family ${schema.id} (rev ${committed.rev ?? '?'}), recommended mode ${mode}.`)
     // The recommended mode rides the manifest; the host still chooses at the gate.
     const policy: ActPolicy = 'ask'
-    await this.deps.executor.startPlan(roomId, author, materialized.blueprint, policy)
+    await this.deps.executor.startPlan(roomId, filmId, author, materialized.blueprint, policy)
     const executing: BeliefCard = { ...committedCard, status: 'executing', updatedAt: this.clock() }
-    this.save(roomId, executing)
-    return this.transition(roomId, 'commit', executing)
+    this.save(roomId, filmId, executing)
+    return this.transition(roomId, filmId, 'commit', executing)
   }
 
   /* ------------------------------------------------------------------------ */
@@ -976,25 +1140,28 @@ export class MovieAgent {
    * instantiate + persist the newborn card.
    * @returns the created card (or null) and whether a decline/menu was posted.
    */
-  private async admit(roomId: string, utterance: string, locale: string, now: number): Promise<{ card: BeliefCard | null; declined: AgentTransition | null }> {
+  private async admit(roomId: string, senderId: MatrixUserId, utterance: string, locale: string, now: number): Promise<{ filmId: string | null; card: BeliefCard | null; declined: AgentTransition | null }> {
     const matched = selectFamily(utterance, this.deps.registry.schemas.values())
     const schema = matched ?? universalFamily(this.deps.registry.schemas)
     if (schema === null) {
       await this.say(roomId, menuQuestion(undefined, locale))
-      return { card: null, declined: this.transition(roomId, 'menu', null) }
+      return { filmId: null, card: null, declined: this.transition(roomId, null, 'menu', null) }
     }
     const missing = missingModalities(schema, this.deps.availability)
     if (missing.length > 0) {
       bump(agentMetrics.declines, 'envelope')
       await this.say(roomId, render.renderDecline(missing, menuQuestion(undefined, locale), locale))
-      return { card: null, declined: this.transition(roomId, 'decline', null) }
+      return { filmId: null, card: null, declined: this.transition(roomId, null, 'decline', null) }
     }
+    // A feasible goal MINTS a fresh film; the newborn card is its first state.
+    const filmId = this.deps.films.mintFilm(roomId, filmTitle(utterance))
     const card = instantiateCard(schema, utterance, now)
     card.lastScore = confusionScore(card, schema)
-    this.save(roomId, card)
+    this.save(roomId, filmId, card)
+    this.markLifecycle(roomId, filmId, card, { kind: 'created', by: senderId === '' ? 'system' : senderId, note: schema.id }, now)
     agentMetrics.cardsCreated += 1
-    console.log('[movie-agent] card created room=%s family=%s score=%s', roomId, schema.id, card.lastScore.toFixed(3))
-    return { card, declined: null }
+    console.log('[movie-agent] card created room=%s film=%s family=%s score=%s', roomId, filmId, schema.id, card.lastScore.toFixed(3))
+    return { filmId, card, declined: null }
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
@@ -1041,9 +1208,60 @@ export class MovieAgent {
     }
   }
 
-  /** Persist a card. */
-  private save(roomId: string, card: BeliefCard): void {
-    this.deps.store.save(roomId, card)
+  /** Persist a film's card and re-project its blackboard (the single writer). */
+  private save(roomId: string, filmId: string, card: BeliefCard): void {
+    this.deps.store.save(roomId, filmId, card)
+    this.projectBlackboard(roomId, filmId, card)
+  }
+
+  /**
+   * Re-project one film's blackboard from its owners (the single-writer update).
+   * Called on every card save so the snapshot never drifts; the OWNED
+   * `lifecycle` is carried forward verbatim by {@link assembleBlackboard}.
+   */
+  private projectBlackboard(roomId: string, filmId: string, card: BeliefCard): void {
+    const schema = this.schemaOf(card)
+    const prior = this.deps.blackboard.read(roomId, filmId)
+    const plan = this.deps.memory.readPlan(roomId, filmId)
+    const assets = this.deps.memory.getArtifacts(roomId, filmId)
+    const blackboard = assembleBlackboard({ card, schema, plan, assets, prior, now: this.clock() })
+    this.deps.blackboard.write(roomId, filmId, blackboard)
+  }
+
+  /**
+   * Append one OWNED lifecycle marker to a film's blackboard (created/stopped/
+   * resumed). Re-projects first so the marker lands on a fresh snapshot, then
+   * appends + persists. Best-effort: never throws into the turn.
+   */
+  private markLifecycle(
+    roomId: string,
+    filmId: string,
+    card: BeliefCard,
+    entry: { kind: LifecycleKind; by: string; note: string },
+    now: number,
+  ): void {
+    const schema = this.schemaOf(card)
+    const prior = this.deps.blackboard.read(roomId, filmId)
+    const plan = this.deps.memory.readPlan(roomId, filmId)
+    const assets = this.deps.memory.getArtifacts(roomId, filmId)
+    const assembled = assembleBlackboard({ card, schema, plan, assets, prior, now })
+    this.deps.blackboard.write(roomId, filmId, appendLifecycle(assembled, entry, now))
+  }
+
+  /**
+   * The status a film had just before its most recent `'stopped'` marker (read
+   * from that marker's note), so `/resume` restores the right phase. Null when
+   * the film was never stopped or the note is not a valid status.
+   */
+  private priorStatusBeforeStop(roomId: string, filmId: string): CardStatus | null {
+    const blackboard = this.deps.blackboard.read(roomId, filmId)
+    if (blackboard === null) return null
+    const valid: readonly string[] = ['clarifying', 'committed', 'executing', 'review', 'done', 'declined', 'stopped']
+    for (let index = blackboard.lifecycle.length - 1; index >= 0; index -= 1) {
+      const entry = blackboard.lifecycle[index]!
+      if (entry.kind === 'stopped') return valid.includes(entry.note) ? (entry.note as CardStatus) : null
+    }
+    return null
   }
 
   /** Post one narration line + log it into memory. */
@@ -1064,8 +1282,8 @@ export class MovieAgent {
   }
 
   /** Build the gateway-compatible transition from a decision label + card. */
-  private transition(roomId: string, action: string, card: BeliefCard | null, reason?: string): AgentTransition {
-    const gate = this.deps.executor.pendingGate(roomId)
+  private transition(roomId: string, filmId: string | null, action: string, card: BeliefCard | null, reason?: string): AgentTransition {
+    const gate = filmId === null ? null : this.deps.executor.pendingGate(roomId, filmId)
     return {
       decision: { action, ...(reason === undefined ? {} : { reason }) },
       dialogue: { phase: cardPhase(card) },

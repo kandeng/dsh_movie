@@ -110,6 +110,7 @@ async function run(): Promise<void> {
   // live process.env we manipulate below.
   const envRoot = mkdtempSync(join(tmpdir(), 'dsh-director-env-'))
   const room = '!verify-director:localhost'
+  const film = 'f-verify-film'
 
   try {
     process.stdout.write('— session memory: write-ahead log —\n')
@@ -146,12 +147,13 @@ async function run(): Promise<void> {
     check('appendConclusion stores trimmed conclusions oldest-first, skipping blanks', conclusions.length === 2 && conclusions[0] === 'script stage done at rev 7' && conclusions[1] === 'storyboard references 3 shots', JSON.stringify(conclusions))
 
     process.stdout.write('\n— session memory: artifact manifest —\n')
-    check('a fresh artifact manifest is empty', memory.getArtifacts(room).length === 0)
-    const indexed = memory.indexArtifact(room, { stage: 'Storyboard', intent: 'build a 3-shot drama', rev: 7, ref: 'artifacts/storyboard-001.png' })
+    check('a fresh artifact manifest is empty', memory.getArtifacts(room, film).length === 0)
+    const indexed = memory.indexArtifact(room, film, { stage: 'Storyboard', intent: 'build a 3-shot drama', rev: 7, ref: 'artifacts/storyboard-001.png' })
     check('indexArtifact stamps `at` and echoes the ref', indexed.at > 0 && indexed.ref === 'artifacts/storyboard-001.png' && indexed.rev === 7, JSON.stringify(indexed))
-    memory.indexArtifact(room, { stage: 'VideoGenerator', intent: 'render shot 1', rev: 8, ref: 'artifacts/shot-001.mp4' })
-    const artifacts = memory.getArtifacts(room)
+    memory.indexArtifact(room, film, { stage: 'VideoGenerator', intent: 'render shot 1', rev: 8, ref: 'artifacts/shot-001.mp4' })
+    const artifacts = memory.getArtifacts(room, film)
     check('getArtifacts returns the manifest oldest-first', artifacts.length === 2 && artifacts[1]?.ref === 'artifacts/shot-001.mp4', artifacts.map((a): string => a.ref).join('|'))
+    check('artifacts are isolated per film', memory.getArtifacts(room, 'f-other-film').length === 0)
 
     process.stdout.write('\n— session memory: open-question lifecycle —\n')
     check('a fresh room has no open questions', memory.getOpenQuestions(room).length === 0)
@@ -166,12 +168,13 @@ async function run(): Promise<void> {
     check('resolveQuestion on an unknown id is a no-op', memory.getOpenQuestions(room).length === 1)
 
     process.stdout.write('\n— session memory: assemble (bounded, priority-ordered) —\n')
-    const blob = memory.assemble(room, 4000)
+    const blob = memory.assemble(room, 4000, film)
     check('assemble leads with PROJECT STATE', blob.startsWith('PROJECT STATE'), blob.slice(0, 40))
     check('assemble carries the story + style', blob.includes('a lonely lighthouse keeper') && blob.includes('noir'))
     check('assemble carries the summary', blob.includes('SUMMARY') && blob.includes('lighthouse keeper'))
     check('assemble carries conclusions', blob.includes('CONCLUSIONS') && blob.includes('script stage done at rev 7'))
     check('assemble carries artifact refs', blob.includes('ARTIFACTS') && blob.includes('artifacts/storyboard-001.png'))
+    check('a room-level assemble (no film) omits film-scoped artifacts', !memory.assemble(room, 4000).includes('ARTIFACTS'))
     check('assemble carries the open question', blob.includes('OPEN QUESTIONS') && blob.includes('should the keeper have a name?'))
     check('assemble carries the recent window', blob.includes('RECENT MESSAGES') && blob.includes('make me a 3-shot drama'))
     const tight = memory.assemble(room, 60)
@@ -186,7 +189,7 @@ async function run(): Promise<void> {
     check('state persists across store instances', reread.getState(room).story === 'a lonely lighthouse keeper')
     check('summary persists across store instances', reread.getSummary(room).upto === 4)
     check('conclusions persist across store instances', reread.getConclusions(room).length === 2)
-    check('artifacts persist across store instances', reread.getArtifacts(room).length === 2)
+    check('artifacts persist across store instances', reread.getArtifacts(room, film).length === 2)
     check('open questions persist across store instances', reread.getOpenQuestions(room).length === 1)
     // Rooms are isolated by sanitizeRoom: a different room id sees nothing.
     check('rooms are isolated', reread.countEntries('!other-room:localhost') === 0 && reread.getState('!other-room:localhost').story === '')
@@ -376,7 +379,10 @@ async function run(): Promise<void> {
     check('help lists /clear', helpEn.includes('/clear'))
     check('help mentions the /clean alias', helpEn.includes('/clean'))
     check('help lists /status', helpEn.includes('/status'))
-    check('help is a header + one line per command', helpEn.split('\n').length === 4, helpEn)
+    check('help lists /films', helpEn.includes('/films'))
+    check('help lists /stop', helpEn.includes('/stop'))
+    check('help lists /resume', helpEn.includes('/resume'))
+    check('help is a header + one line per command', helpEn.split('\n').length === 7, helpEn)
     check('an unknown locale falls back to English', buildHelpText('zz') === helpEn)
 
     process.stdout.write('\n— /status command parser —\n')
@@ -391,12 +397,12 @@ async function run(): Promise<void> {
     process.stdout.write('\n— workspace memory clearRoom (full forget) —\n')
     const clearRoom = '!verify-clear:localhost'
     memory.putState(clearRoom, { story: 'a storm at sea', style: 'noir', shotCount: 2 })
-    memory.writePlan(clearRoom, makeRecord({ goal: 'a pending plan', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
+    memory.writePlan(clearRoom, film, makeRecord({ goal: 'a pending plan', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
     check('state is present before clearRoom', memory.getState(clearRoom).story === 'a storm at sea')
-    check('plan is present before clearRoom', memory.readPlan(clearRoom) !== null)
+    check('plan is present before clearRoom', memory.readPlan(clearRoom, film) !== null)
     memory.clearRoom(clearRoom)
     check('clearRoom wipes the project state', memory.getState(clearRoom).story === '')
-    check('clearRoom drops the plan record', memory.readPlan(clearRoom) === null)
+    check('clearRoom drops the plan record', memory.readPlan(clearRoom, film) === null)
     check('clearRoom is idempotent (a second call never throws)', (() => { try { memory.clearRoom(clearRoom); return true } catch { return false } })())
 
     process.stdout.write('\n— planner output validators —\n')
@@ -417,18 +423,19 @@ async function run(): Promise<void> {
 
     process.stdout.write('\n— plan record persistence + assemble —\n')
     const planRoom = '!verify-plan:localhost'
-    check('a fresh room has no plan', memory.readPlan(planRoom) === null)
+    check('a fresh room has no plan', memory.readPlan(planRoom, film) === null)
     memory.putState(planRoom, { actPolicy: 'step' })
     check('actPolicy persists in state', memory.getState(planRoom).actPolicy === 'step')
     check('assemble carries the actPolicy bit', memory.assemble(planRoom, 4000).includes('actPolicy: step'))
     const rec = makeRecord({ goal: 'build a 3-shot drama', steps: [{ kind: 'edit', param: 'add nodes', status: 'done' }, { kind: 'run', param: 'render', status: 'pending' }], state: 'suspended', gateState: 'awaiting-step', mode: 'step' })
-    memory.writePlan(planRoom, rec)
-    const planBlob = memory.assemble(planRoom, 4000)
+    memory.writePlan(planRoom, film, rec)
+    const planBlob = memory.assemble(planRoom, 4000, film)
     check('assemble shows the PENDING PLAN section', planBlob.includes('PENDING PLAN') && planBlob.includes('build a 3-shot drama'), planBlob.slice(0, 60))
-    const rereadPlan = createWorkspaceMemory(root).readPlan(planRoom)
+    check('a room-level assemble (no film) omits the film-scoped plan', !memory.assemble(planRoom, 4000).includes('PENDING PLAN'))
+    const rereadPlan = createWorkspaceMemory(root).readPlan(planRoom, film)
     check('the plan record persists across instances', rereadPlan !== null && rereadPlan.goal === 'build a 3-shot drama' && rereadPlan.steps.length === 2)
-    memory.clearPlan(planRoom)
-    check('clearPlan drops the record', memory.readPlan(planRoom) === null)
+    memory.clearPlan(planRoom, film)
+    check('clearPlan drops the record', memory.readPlan(planRoom, film) === null)
 
     process.stdout.write('\n— plan executor: gates + host authority —\n')
     const posts: { body: string; mentions: string[] }[] = []
@@ -456,61 +463,96 @@ async function run(): Promise<void> {
     })
     const execRoom = '!verify-exec:localhost'
     // policy 'ask' -> opens the mode gate with an @host mention.
-    await executor.startPlan(execRoom, HOST, { goal: 'two reports', steps: [{ kind: 'report', param: 'first' }, { kind: 'report', param: 'second' }] }, 'ask')
-    check('ask policy opens the awaiting-mode gate', executor.pendingGate(execRoom) === 'awaiting-mode')
+    await executor.startPlan(execRoom, film, HOST, { goal: 'two reports', steps: [{ kind: 'report', param: 'first' }, { kind: 'report', param: 'second' }] }, 'ask')
+    check('ask policy opens the awaiting-mode gate', executor.pendingGate(execRoom, film) === 'awaiting-mode')
     check('the mode question @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('How should I run this?')))
     // A non-host cannot grant permission.
     posts.length = 0
-    await executor.onGateDecision(execRoom, MEMBER, { action: 'approve', choice: 'auto' })
-    check('a non-host approval leaves the gate open', executor.pendingGate(execRoom) === 'awaiting-mode')
+    await executor.onGateDecision(execRoom, film, MEMBER, { action: 'approve', choice: 'auto' })
+    check('a non-host approval leaves the gate open', executor.pendingGate(execRoom, film) === 'awaiting-mode')
     check('a non-host earns one notice line', posts.some((p): boolean => p.body.includes('Only the room host')))
     // The host approves automatic -> both report steps run and the plan finalizes.
     posts.length = 0
-    await executor.onGateDecision(execRoom, HOST, { action: 'approve', choice: 'auto' })
+    await executor.onGateDecision(execRoom, film, HOST, { action: 'approve', choice: 'auto' })
     check('auto mode ran both report steps', posts.some((p): boolean => p.body === 'first') && posts.some((p): boolean => p.body === 'second'))
-    check('the plan finalized and cleared', executor.pendingGate(execRoom) === null && memory.readPlan(execRoom) === null)
+    check('the plan finalized and cleared', executor.pendingGate(execRoom, film) === null && memory.readPlan(execRoom, film) === null)
 
     // policy 'step' -> suspends before EACH step; restAuto flips the rest.
     const stepRoom = '!verify-step:localhost'
     posts.length = 0
-    await executor.startPlan(stepRoom, HOST, { goal: 'stepped', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }] }, 'step')
-    check('step policy suspends before step 1', executor.pendingGate(stepRoom) === 'awaiting-step')
+    await executor.startPlan(stepRoom, film, HOST, { goal: 'stepped', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }] }, 'step')
+    check('step policy suspends before step 1', executor.pendingGate(stepRoom, film) === 'awaiting-step')
     check('the step approval @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('Step 1/2')))
     posts.length = 0
-    await executor.onGateDecision(stepRoom, HOST, { action: 'approve' })
+    await executor.onGateDecision(stepRoom, film, HOST, { action: 'approve' })
     check('approving ran step 1 only', posts.some((p): boolean => p.body === 'one') && !posts.some((p): boolean => p.body === 'two'))
-    check('step mode re-suspends before step 2', executor.pendingGate(stepRoom) === 'awaiting-step')
+    check('step mode re-suspends before step 2', executor.pendingGate(stepRoom, film) === 'awaiting-step')
     posts.length = 0
-    await executor.onGateDecision(stepRoom, HOST, { action: 'approve', restAuto: true })
-    check('restAuto ran the remaining step and finalized', posts.some((p): boolean => p.body === 'two') && memory.readPlan(stepRoom) === null)
+    await executor.onGateDecision(stepRoom, film, HOST, { action: 'approve', restAuto: true })
+    check('restAuto ran the remaining step and finalized', posts.some((p): boolean => p.body === 'two') && memory.readPlan(stepRoom, film) === null)
 
     // veto cancels the plan.
     const vetoRoom = '!verify-veto:localhost'
-    await executor.startPlan(vetoRoom, HOST, { goal: 'to cancel', steps: [{ kind: 'report', param: 'never' }] }, 'ask')
-    await executor.onGateDecision(vetoRoom, HOST, { action: 'veto' })
-    check('veto cancels and clears the plan', memory.readPlan(vetoRoom) === null)
+    await executor.startPlan(vetoRoom, film, HOST, { goal: 'to cancel', steps: [{ kind: 'report', param: 'never' }] }, 'ask')
+    await executor.onGateDecision(vetoRoom, film, HOST, { action: 'veto' })
+    check('veto cancels and clears the plan', memory.readPlan(vetoRoom, film) === null)
 
     // ask step -> awaiting-answer, any member may answer.
     const askRoom = '!verify-ask:localhost'
     posts.length = 0
-    await executor.startPlan(askRoom, HOST, { goal: 'ask then report', steps: [{ kind: 'ask', param: 'how many shots?' }, { kind: 'report', param: 'done' }] }, 'auto')
-    check('an ask step suspends awaiting-answer', executor.pendingGate(askRoom) === 'awaiting-answer')
+    await executor.startPlan(askRoom, film, HOST, { goal: 'ask then report', steps: [{ kind: 'ask', param: 'how many shots?' }, { kind: 'report', param: 'done' }] }, 'auto')
+    check('an ask step suspends awaiting-answer', executor.pendingGate(askRoom, film) === 'awaiting-answer')
     check('the ask step posted its question', posts.some((p): boolean => p.body === 'how many shots?'))
     posts.length = 0
-    await executor.answerQuestion(askRoom, MEMBER, 'three please')
-    check('a member answer resumes and finishes the plan', posts.some((p): boolean => p.body === 'done') && memory.readPlan(askRoom) === null)
+    await executor.answerQuestion(askRoom, film, MEMBER, 'three please')
+    check('a member answer resumes and finishes the plan', posts.some((p): boolean => p.body === 'done') && memory.readPlan(askRoom, film) === null)
 
     // supersede cancels a pending gate.
     const superRoom = '!verify-super:localhost'
-    await executor.startPlan(superRoom, HOST, { goal: 'pending', steps: [{ kind: 'report', param: 'x' }] }, 'ask')
-    executor.supersede(superRoom, 'a new action was requested')
-    check('supersede cancels the pending plan', memory.readPlan(superRoom) === null)
+    await executor.startPlan(superRoom, film, HOST, { goal: 'pending', steps: [{ kind: 'report', param: 'x' }] }, 'ask')
+    executor.supersede(superRoom, film, 'a new action was requested')
+    check('supersede cancels the pending plan', memory.readPlan(superRoom, film) === null)
 
     // lazy expiry sweep.
     const expireRoom = '!verify-expire:localhost'
-    memory.writePlan(expireRoom, makeRecord({ goal: 'stale', gateState: 'awaiting-mode', gateExpiresAt: Date.now() - 1000, state: 'suspended', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
-    executor.sweepExpired(expireRoom)
-    check('an expired gate is swept and cleared', memory.readPlan(expireRoom) === null)
+    memory.writePlan(expireRoom, film, makeRecord({ goal: 'stale', gateState: 'awaiting-mode', gateExpiresAt: Date.now() - 1000, state: 'suspended', steps: [{ kind: 'report', param: 'x', status: 'pending' }] }))
+    executor.sweepExpired(expireRoom, film)
+    check('an expired gate is swept and cleared', memory.readPlan(expireRoom, film) === null)
+
+    // /stop pause + /resume unpause are scoped to ONE film of a room.
+    process.stdout.write('\n— plan executor: per-film /stop pause + /resume unpause —\n')
+    const pauseRoom = '!verify-pause:localhost'
+    const pauseFilm = 'f-pause-film'
+    posts.length = 0
+    // A plan paused before it was ever approved (its mode gate is open, mode null).
+    await executor.startPlan(pauseRoom, pauseFilm, HOST, { goal: 'pausable', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }] }, 'ask')
+    check('the pausable plan opened its mode gate', executor.pendingGate(pauseRoom, pauseFilm) === 'awaiting-mode')
+    executor.pause(pauseRoom, pauseFilm)
+    const paused = memory.readPlan(pauseRoom, pauseFilm)
+    check('pause suspends the plan + clears its gate', paused !== null && paused.state === 'suspended' && paused.gateState === null, JSON.stringify(paused === null ? null : { s: paused.state, g: paused.gateState }))
+    check('pause KEEPS the steps + stepIndex for resume', paused !== null && paused.steps.length === 2 && paused.stepIndex === 0, JSON.stringify(paused === null ? null : { n: paused.steps.length, i: paused.stepIndex }))
+    check('a paused plan reports no open gate', executor.pendingGate(pauseRoom, pauseFilm) === null)
+    check('pause is scoped to the one film (a sibling film is untouched)', memory.readPlan(pauseRoom, 'f-sibling-film') === null)
+    check('pause logged a conclusion naming the plan', memory.getConclusions(pauseRoom).some((c): boolean => c.includes('paused by the host')), JSON.stringify(memory.getConclusions(pauseRoom)))
+    // /resume un-pauses: a never-approved plan re-opens its mode gate.
+    posts.length = 0
+    executor.unpause(pauseRoom, pauseFilm)
+    await new Promise((resolve): void => { setTimeout(resolve, 5) })
+    check('unpause re-opens the mode gate for a never-approved plan', executor.pendingGate(pauseRoom, pauseFilm) === 'awaiting-mode', JSON.stringify(executor.pendingGate(pauseRoom, pauseFilm)))
+    check('unpause re-posted the mode question', posts.some((p): boolean => p.body.includes('How should I run this?')), JSON.stringify(posts.map((p): string => p.body)))
+
+    // An ALREADY-approved plan resumes from its stepIndex (no gate re-open).
+    process.stdout.write('\n— plan executor: /resume continues an approved plan from its stepIndex —\n')
+    const contRoom = '!verify-resume:localhost'
+    const contFilm = 'f-resume-film'
+    posts.length = 0
+    // auto mode, paused AFTER step 1 completed (stepIndex advanced to 1).
+    memory.writePlan(contRoom, contFilm, makeRecord({ goal: 'resume mid-run', mode: 'auto', state: 'suspended', gateState: null, stepIndex: 1, steps: [{ kind: 'report', param: 'one', status: 'done' }, { kind: 'report', param: 'two', status: 'pending' }] }))
+    executor.unpause(contRoom, contFilm)
+    await new Promise((resolve): void => { setTimeout(resolve, 5) })
+    check('resume ran the remaining step from the stepIndex', posts.some((p): boolean => p.body === 'two'), JSON.stringify(posts.map((p): string => p.body)))
+    check('resume did NOT re-run the already-done step', !posts.some((p): boolean => p.body === 'one'))
+    check('the resumed plan finalized + cleared', memory.readPlan(contRoom, contFilm) === null)
 
     executor.dispose()
   } finally {

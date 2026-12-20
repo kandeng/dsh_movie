@@ -30,6 +30,7 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { sanitizeRoom } from '../workspace-store.ts'
+import { sanitizeFilm } from './film-store.ts'
 
 /** The kind of one write-ahead log entry. */
 export type MemoryLogKind = 'inbound' | 'outbound' | 'exec'
@@ -238,22 +239,22 @@ export interface WorkspaceMemory {
   appendConclusion(roomId: string, text: string): void
   /** Read all stage conclusions, oldest first. */
   getConclusions(roomId: string): string[]
-  /** Index one produced artifact; returns the stored manifest entry. */
-  indexArtifact(roomId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef
-  /** Read the artifact manifest, oldest first. */
-  getArtifacts(roomId: string): ArtifactRef[]
+  /** Index one produced artifact into a FILM's manifest; returns the entry. */
+  indexArtifact(roomId: string, filmId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef
+  /** Read one FILM's artifact manifest, oldest first. */
+  getArtifacts(roomId: string, filmId: string): ArtifactRef[]
   /** Record an open question; returns it with a stable id. */
   openQuestion(roomId: string, question: string): OpenQuestion
   /** Resolve (drop) one open question by id (no-op when unknown). */
   resolveQuestion(roomId: string, id: string): void
   /** Read the still-open questions, oldest first. */
   getOpenQuestions(roomId: string): OpenQuestion[]
-  /** Read the live plan + todo record (null when the room has none). */
-  readPlan(roomId: string): PlanRecord | null
-  /** Store the plan + todo record verbatim (crash-safe). */
-  writePlan(roomId: string, record: PlanRecord): void
-  /** Drop the plan record (terminal cleanup). */
-  clearPlan(roomId: string): void
+  /** Read one FILM's live plan + todo record (null when the film has none). */
+  readPlan(roomId: string, filmId: string): PlanRecord | null
+  /** Store one FILM's plan + todo record verbatim (crash-safe). */
+  writePlan(roomId: string, filmId: string, record: PlanRecord): void
+  /** Drop one FILM's plan record (terminal cleanup). */
+  clearPlan(roomId: string, filmId: string): void
   /** Read the dialogue state (a zeroed default when absent). */
   readDialogue(roomId: string): DialogueState
   /** Store the dialogue state verbatim (crash-safe). */
@@ -276,7 +277,7 @@ export interface WorkspaceMemory {
    * message window, trimmed to `budgetChars`. Lower-priority sections (the
    * recent window) are dropped first so the head always fits the budget.
    */
-  assemble(roomId: string, budgetChars: number): string
+  assemble(roomId: string, budgetChars: number, filmId?: string): string
 }
 
 /** The zeroed project state used when a room has none yet. */
@@ -315,6 +316,17 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
   /** Resolve (and lazily create) a room's `memory/` directory. */
   function memoryDir(roomId: string): string {
     const dir = join(root, sanitizeRoom(roomId), 'memory')
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    return dir
+  }
+
+  /**
+   * Resolve (and lazily create) one FILM's directory inside a room's memory:
+   * `memory/films/<filmId>/`. The film-scoped sidecars (plan, artifact index,
+   * blackboard) live here; the clarify card lives here too (clarify/store).
+   */
+  function filmMemoryDir(roomId: string, filmId: string): string {
+    const dir = join(memoryDir(roomId), 'films', sanitizeFilm(filmId))
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     return dir
   }
@@ -378,8 +390,8 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
     return Array.isArray(list) ? list : []
   }
 
-  function readArtifacts(roomId: string): ArtifactRef[] {
-    const list = readJson<ArtifactRef[]>(join(memoryDir(roomId), 'artifact-index.json'))
+  function readArtifacts(roomId: string, filmId: string): ArtifactRef[] {
+    const list = readJson<ArtifactRef[]>(join(filmMemoryDir(roomId, filmId), 'artifact-index.json'))
     return Array.isArray(list) ? list : []
   }
 
@@ -388,8 +400,8 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
     return Array.isArray(list) ? list : []
   }
 
-  function readPlan(roomId: string): PlanRecord | null {
-    const record = readJson<PlanRecord>(join(memoryDir(roomId), 'plan.json'))
+  function readPlan(roomId: string, filmId: string): PlanRecord | null {
+    const record = readJson<PlanRecord>(join(filmMemoryDir(roomId, filmId), 'plan.json'))
     if (record === null || typeof record !== 'object') return null
     if (!Array.isArray(record.steps)) return null
     return record
@@ -451,16 +463,16 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       return readConclusions(roomId)
     },
 
-    indexArtifact(roomId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef {
+    indexArtifact(roomId: string, filmId: string, ref: Omit<ArtifactRef, 'at'>): ArtifactRef {
       const entry: ArtifactRef = { ...ref, at: Date.now() }
-      const list = readArtifacts(roomId)
+      const list = readArtifacts(roomId, filmId)
       list.push(entry)
-      writeJson(join(memoryDir(roomId), 'artifact-index.json'), list)
+      writeJson(join(filmMemoryDir(roomId, filmId), 'artifact-index.json'), list)
       return entry
     },
 
-    getArtifacts(roomId: string): ArtifactRef[] {
-      return readArtifacts(roomId)
+    getArtifacts(roomId: string, filmId: string): ArtifactRef[] {
+      return readArtifacts(roomId, filmId)
     },
 
     openQuestion(roomId: string, question: string): OpenQuestion {
@@ -480,17 +492,17 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       return readQuestions(roomId)
     },
 
-    readPlan(roomId: string): PlanRecord | null {
-      return readPlan(roomId)
+    readPlan(roomId: string, filmId: string): PlanRecord | null {
+      return readPlan(roomId, filmId)
     },
 
-    writePlan(roomId: string, record: PlanRecord): void {
-      writeJson(join(memoryDir(roomId), 'plan.json'), record)
+    writePlan(roomId: string, filmId: string, record: PlanRecord): void {
+      writeJson(join(filmMemoryDir(roomId, filmId), 'plan.json'), record)
     },
 
-    clearPlan(roomId: string): void {
+    clearPlan(roomId: string, filmId: string): void {
       try {
-        rmSync(join(memoryDir(roomId), 'plan.json'), { force: true })
+        rmSync(join(filmMemoryDir(roomId, filmId), 'plan.json'), { force: true })
       } catch {
         // Degrade-safe: a failed removal never throws into the relay path.
       }
@@ -541,6 +553,15 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
           // Degrade-safe: a failed removal never throws into the relay path.
         }
       }
+      // Multi-film addressing: drop the film index and EVERY film directory
+      // (each film's clarify card / plan / artifact index / blackboard). A
+      // `/clear` is a full room forget, so no film survives it.
+      try {
+        rmSync(join(dir, 'films'), { recursive: true, force: true })
+        rmSync(join(dir, 'films.json'), { force: true })
+      } catch {
+        // Degrade-safe: a failed purge never throws into the relay path.
+      }
       // Restore the language preference on top of a fresh (zeroed) state.
       if (locale !== undefined) {
         try {
@@ -551,12 +572,14 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
       }
     },
 
-    assemble(roomId: string, budgetChars: number): string {
+    assemble(roomId: string, budgetChars: number, filmId?: string): string {
       const budget = budgetChars > 0 ? budgetChars : 0
       const state = readState(roomId)
       const summary = readSummary(roomId)
       const conclusions = readConclusions(roomId).slice(-ASSEMBLE_LIST_CAP)
-      const artifacts = readArtifacts(roomId).slice(-ASSEMBLE_LIST_CAP)
+      // Artifacts + the plan are FILM-scoped: project them only when a film is
+      // named (the room-level sections below are shared across films).
+      const artifacts = filmId === undefined ? [] : readArtifacts(roomId, filmId).slice(-ASSEMBLE_LIST_CAP)
       const questions = readQuestions(roomId)
       const window = lastEntries(roomId, ASSEMBLE_WINDOW)
 
@@ -585,7 +608,7 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
         sections.push(`DIALOGUE\n${dialogueBits.join('\n')}`)
       }
 
-      const plan = readPlan(roomId)
+      const plan = filmId === undefined ? null : readPlan(roomId, filmId)
       if (plan !== null && (plan.state === 'active' || plan.state === 'suspended')) {
         const lines = plan.steps.map((step, index): string => {
           const mark = step.status === 'done' ? 'x' : step.status === 'running' ? '>' : step.status === 'failed' ? '!' : ' '

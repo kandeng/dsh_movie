@@ -77,6 +77,18 @@ export const HELP_ENTRIES: readonly HelpEntry[] = [
     command: '/status',
     summary: 'Show the live connection status of the AI providers and Matrix/Synapse.',
   },
+  {
+    command: '/films',
+    summary: 'List every film in this room with its status and mark the active one.',
+  },
+  {
+    command: '/stop',
+    summary: 'Pause the active film (or /stop <number>) without cancelling it — resume later (host only).',
+  },
+  {
+    command: '/resume',
+    summary: 'Resume a paused film, or /resume <number> to switch to and resume a specific film (host only).',
+  },
 ]
 
 /**

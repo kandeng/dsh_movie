@@ -84,6 +84,8 @@ import { createRoomNotifier, type RoomPoster } from './movie-executor/room-notif
 import { parseClearCommand } from './movie-executor/chat-clear.ts'
 import { buildHelpText, parseHelpCommand } from './movie-executor/chat-help.ts'
 import { parseStatusCommand } from './movie-executor/chat-status.ts'
+import { parseStopCommand } from './movie-executor/chat-stop.ts'
+import { parseFilmsCommand, parseResumeCommand } from './movie-executor/chat-film.ts'
 import { PlanExecutor } from './movie-executor/plan-executor.ts'
 import { t } from './movie-executor/bot-i18n.ts'
 import { applyOpsToGraph } from './movie-executor/apply-ops.ts'
@@ -96,6 +98,8 @@ import {
 } from './movie-executor/conversation-controller.ts'
 import { MovieAgent } from './movie-executor/movie-agent.ts'
 import { createClarifyStore } from './movie-executor/clarify/store.ts'
+import { createFilmStore } from './movie-executor/film-store.ts'
+import { createBlackboardStore } from './movie-executor/blackboard.ts'
 import { loadFamilySchemas } from './movie-executor/clarify/family-schema.ts'
 import { availabilityFromInventory, type ModelAvailability } from './movie-executor/model-catalog.ts'
 import { downloadSkillToRoom, resolveNodeSkills, executeSkillToRoom, executeNodeSkills, runControlVerdict } from './skill-import.ts'
@@ -663,6 +667,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // as the artifact writer so generated media bytes land in <roomDir>/artifacts/.
   // Degrades safely: no matrixChat → log-only notices.
   const notifier = createRoomNotifier(matrixChat, logger, workflowStore)
+  // Multi-film addressing: the per-room film index and the per-film blackboard
+  // share the SAME workspace root as the memory manager and clarify store, so a
+  // film's artifacts (card / plan / artifact-index / blackboard) land beside it.
+  const memoryRoot = workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces')
+  const filmStore = createFilmStore(memoryRoot)
+  const blackboardStore = createBlackboardStore(memoryRoot)
   // Slice 3: the plan/todo execution engine (host-gated multi-step plans). It
   // reuses the shared ACT pipeline for `edit` steps and `admitPromptRun` for
   // `run` steps, and owns its OWN per-room queue so gate answers (which arrive
@@ -678,8 +688,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         logger,
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         editCanvas: (roomId: string, author: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }> => runActForRoom(roomId, author, intent, label),
-        admitRun: async (prompt: PromptGraph, roomId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }> => {
-          const result = await admitPromptRun(prompt, roomId, '')
+        admitRun: async (prompt: PromptGraph, roomId: string, filmId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }> => {
+          const result = await admitPromptRun(prompt, roomId, '', filmId)
           if (result.ok) return { ok: true, promptId: result.promptId }
           const message = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
           return { ok: false, message }
@@ -738,7 +748,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         committer: controllerCommitter,
         llm: { clarifyTurn: (prompt: string, label: string, roomId: string): Promise<string> => router.clarifyTurn!(prompt, label, roomId) },
         availability: executorAvailability,
-        store: createClarifyStore(workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces')),
+        store: createClarifyStore(memoryRoot),
+        films: filmStore,
+        blackboard: blackboardStore,
         registry: clarifyRegistry,
         ...(mediaProvider !== undefined ? { stills: mediaProvider } : {}),
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
@@ -756,8 +768,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * the sweep stays bounded (no per-room timers, R1).
    */
   const activeRooms = new Set<string>()
-  /** promptId → the room a controller-driven run belongs to (graph-turn routing). */
-  const controllerRuns = new Map<string, string>()
+  /** promptId → the (room, film) a controller-driven run belongs to (graph-turn routing). */
+  const controllerRuns = new Map<string, { roomId: string; filmId: string }>()
+  /** promptId → the backend job id, so a host `/stop` can kill the in-flight run. */
+  const runJobs = new Map<string, JobId>()
   /** Proactive sweep cadence; one gateway-level interval, cleared in `stop()`. */
   const SWEEP_MS = 30_000
   /** The single proactive sweeper handle (undefined until armed). */
@@ -903,8 +917,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     for (const message of messages) {
       const promptId = (message.data as { prompt_id?: string }).prompt_id
       if (promptId === undefined) continue
-      const roomId = controllerRuns.get(promptId)
-      if (roomId === undefined) continue
+      const run = controllerRuns.get(promptId)
+      if (run === undefined) continue
+      const { roomId, filmId } = run
       const event = graphEventFromExec(message)
       if (event === null) continue
       if (event.type === 'node-complete') {
@@ -916,9 +931,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         if (meta.classType !== undefined) event.classType = meta.classType
       }
       activeRooms.add(roomId)
-      void conversation.submit({ kind: 'graph', roomId, event })
+      void conversation.submit({ kind: 'graph', roomId, filmId, event })
       if (message.type === 'execution_success' || message.type === 'execution_error' || message.type === 'execution_interrupted') {
         controllerRuns.delete(promptId)
+        runJobs.delete(promptId)
       }
     }
   }
@@ -955,12 +971,17 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         : msgtype === 'm.audio' ? 'audio'
           : 'file'
     if (message.mediaUrl !== undefined && memory !== undefined) {
-      memory.indexArtifact(message.roomId, {
-        stage: 'inbound',
-        intent: body === '' ? `${tag} upload` : body,
-        rev: workflowStore.getHead(message.roomId)?.rev ?? 0,
-        ref: message.mediaUrl,
-      })
+      // Artifacts are FILM-scoped: index into the room's active film (a media
+      // message with no active film has nowhere to land and is simply echoed).
+      const filmId = filmStore.activeFilm(message.roomId)
+      if (filmId !== null) {
+        memory.indexArtifact(message.roomId, filmId, {
+          stage: 'inbound',
+          intent: body === '' ? `${tag} upload` : body,
+          rev: workflowStore.getHead(message.roomId)?.rev ?? 0,
+          ref: message.mediaUrl,
+        })
+      }
     }
     return body === '' ? `[${tag}]` : `[${tag}] ${body}`
   }
@@ -1010,6 +1031,17 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     // 2) Bot session memory + clarify belief card (full forget).
     memory?.clearRoom(roomId)
+    // 2a) Multi-film: the film index and EVERY film directory are now gone, so
+    //     drop this room's in-flight run routing (their graph turns have no film
+    //     to bind to) and its sweeper membership. Any live job is left to settle
+    //     on its own; its frames simply find no registered run.
+    activeRooms.delete(roomId)
+    for (const [promptId, run] of controllerRuns) {
+      if (run.roomId === roomId) {
+        controllerRuns.delete(promptId)
+        runJobs.delete(promptId)
+      }
+    }
     // 2b) This room's durable executor session history (the text/router LLM
     //     context). Sessions are per-room, so this forgets ONLY this room's LLM
     //     history; other rooms are untouched. Degrades to 0 when the text seam is
@@ -1049,6 +1081,123 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * Kill any in-flight backend run job bound to a (room, film) so a host `/stop`
+   * halts the run NOW instead of waiting for its terminal frame. The plan record
+   * is already `suspended` by the time this runs, so the interrupted frame's
+   * run-step guard preserves it for `/resume`. Degrades to 0 when `jobs` is
+   * absent (offline verifiers) or no run is live for the film.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose run should be killed.
+   * @returns the number of jobs killed.
+   */
+  function killFilmRuns(roomId: string, filmId: string): number {
+    if (jobs === undefined) return 0
+    let killed = 0
+    for (const [promptId, run] of controllerRuns) {
+      if (run.roomId !== roomId || run.filmId !== filmId) continue
+      const jobId = runJobs.get(promptId)
+      if (jobId === undefined) continue
+      try {
+        jobs.kill(jobId, undefined, 'host /stop')
+        killed += 1
+      } catch (error) {
+        logger.warn('[movie-gateway] /stop kill failed room=%s film=%s job=%s: %s', roomId, filmId, jobId, String(error))
+      }
+    }
+    return killed
+  }
+
+  /**
+   * The host-only `/stop [selector]` reply body: suspend one live film WITHOUT
+   * cancelling it. Resolves the film (selector or the room's active film), pauses
+   * its card + plan via the agent, kills any in-flight run job, and drops the room
+   * from the sweeper when no film remains live.
+   * @param roomId - the room the command targets.
+   * @param actorId - the acting principal (host-seat gate).
+   * @param selector - the film selector (`''` = the active film).
+   * @returns the reply body.
+   */
+  async function runStopCommand(roomId: string, actorId: MatrixUserId, selector: string): Promise<string> {
+    const locale = memory?.getState(roomId).locale ?? 'en'
+    if (conversation === undefined) return t(locale, 'The movie agent is not active in this deployment.')
+    const host = await identity.roomHost(roomId)
+    if (host === null || host !== actorId) {
+      return t(locale, 'Only the room host{0} can stop a film.', host === null ? '' : ` (${host})`)
+    }
+    const filmId = selector === '' ? filmStore.activeFilm(roomId) : filmStore.resolveFilm(roomId, selector)
+    if (filmId === null) return t(locale, 'There is no film to stop right now.')
+    // Pause the card + plan FIRST (so the record is `suspended` before the kill),
+    // then kill the in-flight job: its interrupted frame finds a suspended plan
+    // and the run-step guard preserves it for /resume.
+    const stopped = await conversation.stopFilm(roomId, filmId, actorId)
+    if (!stopped) return t(locale, 'That film is not running — it is already stopped or finished.')
+    const killed = killFilmRuns(roomId, filmId)
+    if (!conversation.hasLiveFilm(roomId)) activeRooms.delete(roomId)
+    console.log('[movie-gateway] /stop room=%s film=%s killed-jobs=%d', roomId, filmId, killed)
+    return t(locale, 'Film stopped — its plan is paused. Use /resume to continue, or /films to see the slate.')
+  }
+
+  /**
+   * The model-free `/films` reply body: every film in the room with its live
+   * status, the active one marked. Read-only, available to ANY room member.
+   * @param roomId - the room whose slate to list.
+   * @returns the listing body.
+   */
+  function runFilmsCommand(roomId: string): string {
+    const locale = memory?.getState(roomId).locale ?? 'en'
+    const films = filmStore.listFilms(roomId)
+    if (films.length === 0) return t(locale, 'No films yet — tell me what you want to make and I will start one.')
+    const activeFilmId = filmStore.activeFilm(roomId)
+    const lines = films.map((entry, index): string => {
+      const status = conversation !== undefined ? conversation.filmStatus(roomId, entry.filmId) : null
+      const marker = entry.filmId === activeFilmId ? t(locale, ' (active)') : ''
+      return `${index + 1}. ${entry.title}${marker} — ${status === null ? t(locale, 'new') : t(locale, status)}`
+    })
+    return [t(locale, 'Films in this room:'), ...lines, t(locale, 'Use /resume <number> to switch to or resume a film.')].join('\n')
+  }
+
+  /**
+   * The host-only `/resume [selector]` reply body: re-point the room's active film
+   * and, when it was `/stop`-parked, restore its prior status and un-pause its
+   * plan. Resolves the film (selector or the room's active film).
+   * @param roomId - the room the command targets.
+   * @param actorId - the acting principal (host-seat gate).
+   * @param selector - the film selector (`''` = the active film).
+   * @returns the reply body.
+   */
+  async function runResumeCommand(roomId: string, actorId: MatrixUserId, selector: string): Promise<string> {
+    const locale = memory?.getState(roomId).locale ?? 'en'
+    if (conversation === undefined) return t(locale, 'The movie agent is not active in this deployment.')
+    const host = await identity.roomHost(roomId)
+    if (host === null || host !== actorId) {
+      return t(locale, 'Only the room host{0} can resume a film.', host === null ? '' : ` (${host})`)
+    }
+    const filmId = selector === '' ? filmStore.activeFilm(roomId) : filmStore.resolveFilm(roomId, selector)
+    if (filmId === null) return t(locale, 'I could not find that film. Use /films to list them.')
+    const resumed = await conversation.resumeFilm(roomId, filmId, actorId)
+    if (!resumed) return t(locale, 'I could not resume that film — it has no saved state.')
+    activeRooms.add(roomId)
+    console.log('[movie-gateway] /resume room=%s film=%s', roomId, filmId)
+    return t(locale, 'Film resumed — picking up where it left off.')
+  }
+
+  /**
+   * True when a body is ANY recognized slash command (the model-free fast-paths:
+   * `/clear` `/help` `/status` `/stop` `/films` `/resume`). Shared by the slash
+   * listener and the agent-routable guard so the two never disagree.
+   * @param body - the raw inbound message body.
+   * @returns true when a slash command owns this body.
+   */
+  function isSlashCommand(body: string): boolean {
+    return parseClearCommand(body) !== null
+      || parseHelpCommand(body) !== null
+      || parseStatusCommand(body) !== null
+      || parseStopCommand(body) !== null
+      || parseFilmsCommand(body) !== null
+      || parseResumeCommand(body) !== null
+  }
+
+  /**
    * The SINGLE slash-command executor shared by BOTH ingresses (the Matrix
    * room-message listeners and the Leg C `room/command` control plane). Parses
    * the body, enforces roles, runs the command's side effects, and RETURNS the
@@ -1063,6 +1212,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (parseClearCommand(body) !== null) return serializeClear(roomId, (): Promise<string> => runClearCommand(roomId, actorId))
     if (parseHelpCommand(body) !== null) return runHelpCommand(roomId)
     if (parseStatusCommand(body) !== null) return runStatusCommand(roomId)
+    const stop = parseStopCommand(body)
+    if (stop !== null) return runStopCommand(roomId, actorId, stop.selector)
+    if (parseFilmsCommand(body) !== null) return runFilmsCommand(roomId)
+    const resume = parseResumeCommand(body)
+    if (resume !== null) return runResumeCommand(roomId, actorId, resume.selector)
     return null
   }
 
@@ -1154,7 +1308,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    */
   function handleSlashMessage(message: RoomMessageLike): void {
     const body = message.body
-    if (parseClearCommand(body) === null && parseHelpCommand(body) === null && parseStatusCommand(body) === null) return
+    if (!isSlashCommand(body)) return
     // Dual-ingress dedupe: the web UI already ran this command over the control
     // plane (and mirrored/queued the reply), so ignore the Matrix copy.
     if (message.cmdId !== undefined && executedCmdIds.has(message.cmdId)) return
@@ -1182,9 +1336,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // A media message may carry an empty caption, so only drop empty TEXT bodies.
     if (body === '' && message.msgtype === undefined) return false
     if (parseTxnNarration(body) !== null) return false
-    if (parseClearCommand(body) !== null) return false
-    if (parseHelpCommand(body) !== null) return false
-    if (parseStatusCommand(body) !== null) return false
+    if (isSlashCommand(body)) return false
     return true
   }
 
@@ -1201,8 +1353,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const body = message.body.trim()
     if (!isAgentRoutable(message)) return
     // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
-    // controller also sweeps inside its turn).
-    planExecutor?.sweepExpired(roomId)
+    // controller also sweeps inside its turn). Gates are FILM-scoped, so sweep
+    // the room's active film.
+    const sweepFilmId = filmStore.activeFilm(roomId)
+    if (sweepFilmId !== null) planExecutor?.sweepExpired(roomId, sweepFilmId)
     const utterance = envelopeUtterance(message, body)
     // The turn is now actually running: flip the out-of-band status to "thinking"
     // and guarantee it is cleared once the reply has been posted (or on error),
@@ -1211,7 +1365,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     try {
       const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
       const phase = transition.dialogue.phase
-      if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
+      // Multi-film: a room stays swept while ANY film is live, even if the film
+      // this message bound to went idle/done (another may still be running).
+      if ((phase === 'idle' || phase === 'done') && !conversation.hasLiveFilm(roomId)) activeRooms.delete(roomId)
       else activeRooms.add(roomId)
       console.log('[movie-gateway] agent state room=%s hsm=%s/%s card=%s', roomId, transition.agent.phase, transition.agent.subphase, phase)
       await maybeSummarize(roomId)
@@ -1255,7 +1411,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
       for (const roomId of activeRooms) {
         void conversation.submit({ kind: 'timer', roomId }).then((transition): void => {
           const phase = transition.dialogue.phase
-          if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
+          if (phase === 'idle' || phase === 'done' || !conversation.hasLiveFilm(roomId)) activeRooms.delete(roomId)
         }, (): void => undefined)
       }
     }, SWEEP_MS)
@@ -2539,8 +2695,11 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    * @param prompt - the flattened execution graph to run.
    * @param roomId - the room to thread notices/echoes into (`''` = none).
    * @param clientId - the submitting exec client id (cancel-on-disconnect).
+   * @param filmId - the film the run belongs to (graph-turn routing); when omitted
+   *   the room's ACTIVE film is resolved, and a room with no film registers no
+   *   graph routing (its frames drive no belief card).
    */
-  async function admitPromptRun(prompt: PromptGraph, roomId: string, clientId: string): Promise<AdmitRunResult> {
+  async function admitPromptRun(prompt: PromptGraph, roomId: string, clientId: string, filmId?: string): Promise<AdmitRunResult> {
     const validation = validatePromptGraph(prompt)
     if (!validation.ok) {
       return { ok: false, status: 400, body: { error: 'invalid_prompt', message: 'prompt graph failed validation', node_errors: validation.nodeErrors } }
@@ -2589,7 +2748,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
 
     // Phase-9: arm the controller graph-turn routing for a room-bound run so its
     // exec lifecycle frames (node-complete/error, run-success) drive checkpoints.
-    if (conversation !== undefined && roomId !== '') controllerRuns.set(promptId, roomId)
+    // Multi-film: bind the run to the exact film that committed it (the plan
+    // executor passes one; a REST submit resolves the room's active film).
+    if (conversation !== undefined && roomId !== '') {
+      const resolvedFilm = filmId ?? filmStore.activeFilm(roomId)
+      if (resolvedFilm !== null) controllerRuns.set(promptId, { roomId, filmId: resolvedFilm })
+    }
 
     // Phase-7 D7 mode-2: arm the run-time skill remedy only when a marketplace
     // bridge is wired AND the run carries a room (the skill files live in the
@@ -2651,6 +2815,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           : startPromptJob(execDeps, prompt, sorted.order)
         // P8-M6: bind the job to its submitting client so a disconnect cancels it.
         trackClientJob(clientId, jobId)
+        // Multi-film /stop: remember the job so a host `/stop` can kill it now.
+        runJobs.set(promptId, jobId)
         return { ok: true, promptId, number }
       } catch (error) {
         // Job admission can refuse (e.g. no attached controller); degrade to the
