@@ -15,6 +15,21 @@ LOG_DIR="$ROOT/logs"
 mkdir -p "$LOG_DIR"
 FAIL=0
 
+# Reverse-DNS (PTR) stall guard — NO ROOT REQUIRED.
+# The gateway's native stack runs synchronous getnameinfo() PTR lookups of this
+# machine's OWN private IPs (ZeroTier 10.188.8.149, wifi 192.168.0.120) on the
+# main thread at boot. Those IPs have no PTR record and are absent from
+# /etc/hosts, so glibc falls through to the public resolvers in /etc/resolv.conf.
+# While the Clash-Meta TUN is up (DNS routed `via 198.18.0.2 dev Meta table
+# 2022`) each query black-holes for the full 5s timeout x 2 attempts x 2
+# nameservers = ~20s per lookup; ~16 lookups = ~320s of frozen event loop. The
+# symptom is a slash command (/status, /clear) that clears the input, appears to
+# vanish, then fires minutes later once the loop unblocks. RES_OPTIONS is read by
+# glibc from the environment (no sudo) and caps each failed lookup at ~1s,
+# cutting the freeze ~10x. The PERMANENT fix is to add the own IPs to /etc/hosts
+# (sudo) and/or fully quit the Clash-Meta TUN so PTR no longer black-holes.
+export RES_OPTIONS="timeout:1 attempts:1"
+
 # Launch-control env for the Comfy backends. dsh-app-boot rejects DSH_* inside
 # server/.env, so they are exported here (gitignored server/comfy.env) instead.
 if [ -f "$ROOT/server/comfy.env" ]; then

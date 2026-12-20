@@ -1187,6 +1187,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const phase = transition.dialogue.phase
     if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
     else activeRooms.add(roomId)
+    console.log('[movie-gateway] agent state room=%s hsm=%s/%s card=%s', roomId, transition.agent.phase, transition.agent.subphase, phase)
     await maybeSummarize(roomId)
   }
 
