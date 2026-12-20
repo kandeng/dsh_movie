@@ -265,7 +265,9 @@ export interface WorkspaceMemory {
    * project state, summary, conclusions, artifact index, open questions, plan,
    * dialogue) plus the clarify belief card (`clarify.json`) that lives in the
    * same `memory/` directory. Used by the host-only `/clear` chat command so
-   * the bot fully forgets the room. Degrades safely (never throws).
+   * the bot fully forgets the room. The room's bot LOCALE is a user preference
+   * (the top-bar picker), not dialogue state, so it is PRESERVED across the
+   * reset. Degrades safely (never throws).
    */
   clearRoom(roomId: string): void
   /**
@@ -512,6 +514,12 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
 
     clearRoom(roomId: string): void {
       const dir = memoryDir(roomId)
+      // Capture the bot locale BEFORE the wipe: it is a user preference (the
+      // top-bar language picker), not dialogue state. Without this, /clear
+      // silently reverts the bot to English while the client picker still shows
+      // the chosen language (the client only re-publishes on a locale/room/
+      // session change, never after a /clear).
+      const locale = readState(roomId).locale
       // Every sidecar this store owns, plus the clarify belief card that shares
       // the directory (the clarify store keeps no in-memory cache, so removing
       // the file is a full reset).
@@ -531,6 +539,14 @@ export function createWorkspaceMemory(root: string): WorkspaceMemory {
           rmSync(join(dir, file), { force: true })
         } catch {
           // Degrade-safe: a failed removal never throws into the relay path.
+        }
+      }
+      // Restore the language preference on top of a fresh (zeroed) state.
+      if (locale !== undefined) {
+        try {
+          writeJson(join(dir, 'state.json'), { ...emptyState(), locale })
+        } catch {
+          // Degrade-safe: losing the preference is cosmetic, never fatal.
         }
       }
     },
