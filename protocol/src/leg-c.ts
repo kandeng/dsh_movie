@@ -289,6 +289,15 @@ export interface WorkspaceNamespace {
 }
 
 /**
+ * The transient inbound-turn status surfaced out-of-band by `room/agent-state`.
+ * `received` = the gateway accepted a genuine user message (it may still be
+ * queued behind a prior pass); `thinking` = the movie agent is running the turn;
+ * `idle` = no turn in flight. It drives the web's ephemeral status bubble and is
+ * NEVER a Matrix event, so nothing is persisted in the homeserver.
+ */
+export type AgentTurnStatus = 'idle' | 'received' | 'thinking'
+
+/**
  * `room.*` - room-seat governance (Phase-3 P3-M5). `room/transferHost` lets the
  * current host hand the host seat to another member by editing the room's
  * `m.room.power_levels` (successor -> 100, prior host -> 50) using the caller's
@@ -328,6 +337,13 @@ export interface RoomNamespace {
     { roomId: MatrixRoomId },
     { running: boolean; syncState: string | null; joinedRooms: number; joined: boolean }
   >
+  /**
+   * Out-of-band transient turn status for one room (the web's ephemeral
+   * "received"/"thinking" bubble). Read over the control plane (never Matrix) so
+   * the status can be shown, then dropped when the real reply lands, without
+   * persisting anything in the homeserver.
+   */
+  'room/agent-state': Method<{ roomId: MatrixRoomId }, { status: AgentTurnStatus }>
 }
 
 /**
@@ -660,6 +676,7 @@ export const IMPLEMENTED_METHODS: readonly LegCMethod[] = [
   'room/locale.get',
   'room/command',
   'room/bot-state',
+  'room/agent-state',
   'canvas/script',
   'canvas/result',
   'canvas/replan',

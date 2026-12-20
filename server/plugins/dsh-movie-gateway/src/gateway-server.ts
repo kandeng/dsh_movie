@@ -729,6 +729,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         memory,
         notifier: {
           postText: (roomId: string, body: string): Promise<void> => notifier.postText(roomId, body),
+          postThinking: (roomId: string, compact: string): Promise<void> => notifier.postThinking(roomId, compact),
           ...(matrixChat?.postMedia !== undefined
             ? { postMedia: (roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined> => matrixChat.postMedia!(roomId, bytes, filename, mime) }
             : {}),
@@ -863,6 +864,14 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   const MEMORY_SUMMARY_EVERY = 24
   /** Per-room serialization so concurrent messages never interleave memory writes. */
   const directorQueues = new Map<string, Promise<void>>()
+  /**
+   * Out-of-band transient turn status per room (Leg C `room/agent-state`): the
+   * web's ephemeral "received"/"thinking" bubble. Set when a genuine user message
+   * is accepted, flipped to "thinking" when the agent turn starts, and cleared
+   * when the reply is posted. NEVER a Matrix event, so nothing is persisted in
+   * the homeserver. An absent key reads as `'idle'`.
+   */
+  const agentTurnStatus = new Map<string, 'received' | 'thinking'>()
 
   /**
    * Phase-9 graph-event source (D7): map each exec lifecycle frame of a
@@ -1160,6 +1169,26 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * True when an inbound human message should be routed to the movie agent: a
+   * non-empty body (or any media message), not our own txn narration, and not a
+   * slash command (the model-free `/clear` `/help` `/status` fast-paths own
+   * those). `dsh-matrix-chat` already filters the bot's own posts, so every
+   * relayed message is a human's. Shared by the controller pass and the
+   * out-of-band `room/agent-state` "received" marker so the two never disagree.
+   * @param message - the inbound room message.
+   */
+  function isAgentRoutable(message: RoomMessageLike): boolean {
+    const body = message.body.trim()
+    // A media message may carry an empty caption, so only drop empty TEXT bodies.
+    if (body === '' && message.msgtype === undefined) return false
+    if (parseTxnNarration(body) !== null) return false
+    if (parseClearCommand(body) !== null) return false
+    if (parseHelpCommand(body) !== null) return false
+    if (parseStatusCommand(body) !== null) return false
+    return true
+  }
+
+  /**
    * Run one controller pass for a room (Phase-9 consumer path). Mirrors the
    * director's pre-processing — narration filter and envelope utterance — then
    * hands the message to the controller's ECA rule table instead of `routeTurn`.
@@ -1170,31 +1199,36 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (conversation === undefined || memory === undefined) return
     const roomId = message.roomId
     const body = message.body.trim()
-    // Never route our own narration; a media message may carry an empty caption,
-    // so only drop empty TEXT bodies (identical guard to the director path).
-    if ((body === '' && message.msgtype === undefined) || parseTxnNarration(body) !== null) return
-    // The host-only `/clear` fast-path owns this message; never route it to the model.
-    if (parseClearCommand(body) !== null) return
-    // The model-free `/help` fast-path owns this message; never route it to the model.
-    if (parseHelpCommand(body) !== null) return
-    // The model-free `/status` fast-path owns this message; never route it to the model.
-    if (parseStatusCommand(body) !== null) return
+    if (!isAgentRoutable(message)) return
     // Lazily expire a zombie plan gate on room activity (belt-and-suspenders; the
     // controller also sweeps inside its turn).
     planExecutor?.sweepExpired(roomId)
     const utterance = envelopeUtterance(message, body)
-    const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
-    const phase = transition.dialogue.phase
-    if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
-    else activeRooms.add(roomId)
-    console.log('[movie-gateway] agent state room=%s hsm=%s/%s card=%s', roomId, transition.agent.phase, transition.agent.subphase, phase)
-    await maybeSummarize(roomId)
+    // The turn is now actually running: flip the out-of-band status to "thinking"
+    // and guarantee it is cleared once the reply has been posted (or on error),
+    // so the web's ephemeral bubble never sticks.
+    agentTurnStatus.set(roomId, 'thinking')
+    try {
+      const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
+      const phase = transition.dialogue.phase
+      if (phase === 'idle' || phase === 'done') activeRooms.delete(roomId)
+      else activeRooms.add(roomId)
+      console.log('[movie-gateway] agent state room=%s hsm=%s/%s card=%s', roomId, transition.agent.phase, transition.agent.subphase, phase)
+      await maybeSummarize(roomId)
+    } finally {
+      agentTurnStatus.delete(roomId)
+    }
   }
 
   /** Enqueue one controller pass behind the room's prior pass (never interleave). */
   function handleControllerMessage(message: RoomMessageLike): void {
     if (conversation === undefined || memory === undefined || onRoomMessage === undefined) return
     const roomId = message.roomId
+    // Mark "received" the instant a genuine user message is accepted (it may
+    // queue behind a prior pass); runControllerForRoom flips it to "thinking"
+    // when the turn starts and clears it when the reply is posted. Out-of-band
+    // only — never a Matrix event (Leg C `room/agent-state`).
+    if (isAgentRoutable(message)) agentTurnStatus.set(roomId, 'received')
     const prior = directorQueues.get(roomId) ?? Promise.resolve()
     const next = prior.then(
       (): Promise<void> => runControllerForRoom(message),
@@ -2211,6 +2245,25 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           joinedRooms: snapshot?.joinedRooms ?? 0,
           joined: isJoined === undefined ? false : isJoined(roomId),
         }
+        sendApi(res, ok(payload))
+        return
+      }
+      case 'room/agent-state': {
+        // Out-of-band transient turn status for the web's ephemeral
+        // "received"/"thinking" bubble. Read over the control plane (never
+        // Matrix) so the status is shown, then dropped when the real reply
+        // lands, without persisting anything in the homeserver.
+        const roomId = stringParam(params, 'roomId')
+        if (roomId === undefined) {
+          sendApi(res, err('bad-request', 'roomId is required'))
+          return
+        }
+        const role = await identity.roomRole(roomId, principal.userId)
+        if (role === 'none') {
+          sendApi(res, err('forbidden', 'role "none" may not read the agent state; room membership required'))
+          return
+        }
+        const payload: LegCResponse<'room/agent-state'> = { status: agentTurnStatus.get(roomId) ?? 'idle' }
         sendApi(res, ok(payload))
         return
       }

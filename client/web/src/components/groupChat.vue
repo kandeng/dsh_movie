@@ -17,6 +17,17 @@
         <el-tag v-if="isHost" type="warning" size="small" effect="plain">{{ translate("主持人") }}</el-tag>
       </span>
       <div class="chatHeaderActions">
+        <el-tooltip :content="translate('显示思考过程')" placement="bottom" :show-after="100">
+          <button
+            class="roomAction"
+            type="button"
+            :class="{ active: showThinking }"
+            :aria-pressed="showThinking"
+            :aria-label="translate('显示思考过程')"
+            @click="toggleShowThinking">
+            <icon-bulb :size="18" aria-hidden="true" />
+          </button>
+        </el-tooltip>
         <el-popover v-if="invites.length" placement="bottom-end" :width="260" trigger="click">
           <template #reference>
             <el-badge :value="invites.length" :max="9" class="inviteBadge">
@@ -60,6 +71,18 @@
             <ul v-if="expandedTxns.has(msg.id)" class="txnOps">
               <li v-for="(op, i) in narrationOps(narrationSummary(msg) ?? '')" :key="i" class="txnOp">{{ op }}</li>
             </ul>
+          </div>
+          <!-- 思考链条目：网关「始终下发」并持久化进 Synapse，但默认不渲染；仅当本用户打开
+               表头「思考」开关时显示（v-show），未打开的用户「收得到但不显示」。 -->
+          <div v-else-if="msg.thinking" v-show="showThinking" class="messageRow thinkingRow" :data-event-id="msg.id">
+            <span class="msgAvatar" aria-label="DSH-Movie"><span class="initial">D</span></span>
+            <div class="bubble thinkingBubble">
+              <div class="meta">
+                <span class="thinkingChip">{{ translate("思考过程") }}</span>
+                <span class="time">{{ formatTime(msg.ts) }}</span>
+              </div>
+              <p class="text">{{ msg.body }}</p>
+            </div>
           </div>
           <div v-else class="messageRow" :class="{ mine: msg.mine, anchored: anchoredId === msg.id }" :data-event-id="msg.id" @contextmenu.prevent="openQuoteMenu($event, msg)">
           <!-- ACT: 圆形头像置于气泡外侧（他人左/自己右）；无头像时用首字母占位圆。 -->
@@ -115,6 +138,13 @@
           </span>
           </div>
         </template>
+        <!-- 瞬态状态气泡：received/thinking。纯本地渲染，绝不写入 Matrix；真实回复落地后由轮询清空。 -->
+        <div v-if="agentStatus !== 'idle'" class="messageRow agentStatusRow" :class="{ thinking: agentStatus === 'thinking' }" role="status" aria-live="polite">
+          <span class="msgAvatar" aria-label="DSH-Movie"><span class="initial">D</span></span>
+          <div class="bubble statusBubble">
+            <p class="text">{{ agentStatus === "received" ? translate("消息已收到。") : translate("思考中…") }}</p>
+          </div>
+        </div>
       </div>
     </el-scrollbar>
 
@@ -269,7 +299,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ElMessage, type ScrollbarInstance } from "element-plus";
-import { IconBell, IconPlus, IconSend } from "@tabler/icons-vue";
+import { IconBell, IconBulb, IconPlus, IconSend } from "@tabler/icons-vue";
 import { translate } from "@dsh-movie/i18n/vue";
 import { parseTxnNarration } from "@dsh-movie/protocol";
 // ACT: 工具按钮图标统一取自 src/icons（CSS mask + currentColor 着色，与全局外壳一致）。
@@ -313,7 +343,7 @@ const {
   bootstrap, setActiveRoom, createRoom, acceptInvite,
   sendText, sendFile, deleteMessage, noteTyping, notePendingReply,
 } = useMatrixChat();
-const { postCommand, getBotState } = useGatewayCommand();
+const { postCommand, getBotState, getAgentState } = useGatewayCommand();
 
 const draft = ref("");
 // ACT: 待发送附件暂存（参考 mesh ChatPanel 的 pending 模型）：视频舞台「截图并附加」把标注后的
@@ -502,6 +532,7 @@ async function deleteFromMenu() {
 onBeforeUnmount(() => {
   if (anchorTimer) clearTimeout(anchorTimer);
   stopBotStatePolling();
+  stopAgentStatePolling();
   window.removeEventListener("click", closeQuoteMenu);
   window.removeEventListener("keydown", onQuoteMenuKey);
   // ACT: 卸载时释放所有未发送暂存截图的 blob URL，避免泄漏。
@@ -547,6 +578,9 @@ async function send() {
   if ((!text && shots.length === 0) || !ready.value || !activeRoomId.value) return;
   draft.value = "";
   pendingShots.value = [];
+  // 非斜杠消息走 agent：乐观显示「已收到」，随后由 room/agent-state 轮询同步
+  // thinking/idle；斜杠指令有自己的即时回复气泡，不在此列。
+  if (!text.startsWith("/")) markAgentReceived();
   try {
     // ACT: 先逐个发暂存截图（sendFile 按 MIME 分发），再发文本，保证图在文字之前。
     for (const shot of shots) {
@@ -610,9 +644,57 @@ function startBotStatePolling() {
   botStateTimer = setInterval(() => { void pollBotState(); }, 3000);
 }
 
+// ── 瞬态状态气泡（received/thinking）：轮询 room/agent-state，纯客户端本地渲染，
+//    绝不写入 Matrix/Synapse（满足「不持久化瞬态消息」）。用户发送后先乐观显示
+//    「已收到」，随后由轮询同步网关真实状态；真实回复落地、网关清空状态后气泡自动消失。 ──
+const agentStatus = ref<"idle" | "received" | "thinking">("idle");
+let agentStateTimer: ReturnType<typeof setInterval> | null = null;
+// 乐观「已收到」的保持窗口：弥补「消息发出 → 网关登记」之间的空档，避免首个轮询
+// 读到 idle 时气泡闪烁；窗口过后完全以网关状态为准。
+let optimisticUntil = 0;
+
+async function pollAgentState() {
+  const roomId = activeRoomId.value;
+  if (!roomId || !ready.value) { agentStatus.value = "idle"; return; }
+  try {
+    const state = await getAgentState(roomId);
+    // 网关尚未登记这条消息（仍在途中）时，保留乐观「已收到」直到窗口结束。
+    if (state.status === "idle" && Date.now() < optimisticUntil) return;
+    agentStatus.value = state.status;
+  } catch {
+    // 网关瞬时不可达：保持当前指示，待恢复后由轮询纠正。
+  }
+}
+
+function stopAgentStatePolling() {
+  if (agentStateTimer !== null) { clearInterval(agentStateTimer); agentStateTimer = null; }
+}
+
+function startAgentStatePolling() {
+  stopAgentStatePolling();
+  void pollAgentState();
+  agentStateTimer = setInterval(() => { void pollAgentState(); }, 1000);
+}
+
+/** 用户发送后置「已收到」并刷新乐观窗口（轮询已由房间 watch 持续驱动）。 */
+function markAgentReceived() {
+  agentStatus.value = "received";
+  optimisticUntil = Date.now() + 1500;
+}
+
+// ── 思考链显示开关（每用户本地偏好，持久化到 localStorage）──
+// ACT: 网关「始终下发」思考链事件（持久化进 Synapse、广播给所有成员）；是否渲染纯由本地开关决定。
+// 默认关闭：未点击的用户「收得到但不显示」。点击表头「思考」开关即显示/折叠，偏好跨会话记忆。
+const SHOW_THINKING_KEY = "dsh.movie.showThinking";
+const showThinking = ref(localStorage.getItem(SHOW_THINKING_KEY) === "1");
+function toggleShowThinking() {
+  showThinking.value = !showThinking.value;
+  localStorage.setItem(SHOW_THINKING_KEY, showThinking.value ? "1" : "0");
+}
+
 watch([activeRoomId, ready], () => {
-  if (ready.value && activeRoomId.value) startBotStatePolling();
-  else { stopBotStatePolling(); botJoined.value = true; }
+  if (ready.value && activeRoomId.value) { startBotStatePolling(); startAgentStatePolling(); }
+  else { stopBotStatePolling(); botJoined.value = true; stopAgentStatePolling(); agentStatus.value = "idle"; }
 }, { immediate: true });
 
 async function submitCreate() {
@@ -1297,6 +1379,56 @@ void props;
   padding: 0 16px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+// ACT: 瞬态状态气泡（received/thinking）：弱化虚线外观 + 次级文字色，thinking 时
+//      文字呼吸脉动，暗示「正在处理、稍候即消」。纯本地渲染，绝不落 Matrix。
+.agentStatusRow {
+  .statusBubble {
+    background: transparent;
+    border: 1px dashed var(--el-border-color);
+  }
+
+  .statusBubble .text {
+    font-style: italic;
+    color: var(--el-text-color-secondary);
+  }
+
+  &.thinking .statusBubble .text {
+    animation: agentStatusPulse 1.4s ease-in-out infinite;
+  }
+}
+
+@keyframes agentStatusPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+// ACT: 思考链条目（dsh.kind:'thinking'）：网关每轮持久化下发，默认不渲染；本用户打开表头
+//      「思考」开关后显示为一条弱化虚线条目（区别于真实回复气泡），可随时间线回看。
+.thinkingRow {
+  .thinkingBubble {
+    background: transparent;
+    border: 1px dashed var(--el-border-color);
+  }
+
+  .thinkingBubble .text {
+    font-style: italic;
+    color: var(--el-text-color-secondary);
+  }
+
+  .thinkingChip {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--el-color-primary);
+    opacity: 0.85;
+  }
+}
+
+// ACT: 表头「思考」开关点亮态：与其余 roomAction 按钮区分，提示当前正在显示思考链。
+.roomAction.active {
+  color: var(--el-color-primary);
+  background: var(--el-color-primary-light-9);
 }
 
 // ACT: 微信式右键菜单：浮层小菜单，目前仅「引用」一项。

@@ -52,6 +52,18 @@ export interface ClarifyVerdict {
   customOptions: Record<string, string[]>
   /** Whether the update reflects an explicit user answer (locks axes). */
   fromUser: boolean
+  /**
+   * The model's verbose step-by-step chain of thought for this turn. Kept
+   * SERVER-SIDE only (diagnostics log); never posted to the room. Absent when
+   * the model omitted it or the turn took a deterministic (no-LLM) path.
+   */
+  reasoning?: string | undefined
+  /**
+   * A one-sentence user-facing summary of {@link reasoning}. This is the ONLY
+   * thinking text posted into the room (as the collapsible `dsh.kind:'thinking'`
+   * block). Absent when the model omitted it.
+   */
+  reasoningCompact?: string | undefined
 }
 
 const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject']
@@ -96,7 +108,8 @@ function renderCardState(schema: FamilySchema, card: BeliefCard | null): string 
  * @param utterance - the user's message.
  * @returns the full prompt.
  */
-export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null, utterance: string): string {
+export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null, utterance: string, locale?: string): string {
+  const language = locale === undefined ? undefined : botLanguageName(locale)
   const questionBlock = schema.questions
     .map((question): string =>
       question.kind === 'choice'
@@ -121,8 +134,10 @@ export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null,
     JSON.stringify(utterance),
     '',
     '## Your task',
-    'Classify the message and extract EVERY belief movement it carries. Reply with ONE JSON object and nothing else:',
+    'Classify the message and extract EVERY belief movement it carries. FIRST reason step by step about what the message reveals, what is still uncertain, and what you will do next; THEN summarise that reasoning in one sentence for the user. Reply with ONE JSON object and nothing else:',
     '{',
+    '  "reasoning": "<your step-by-step chain of thought — at most ~120 words>",',
+    '  "reasoningCompact": "<ONE sentence (<= 25 words) user-facing summary of the reasoning above>",',
     '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject",',
     '  "family": "<family id, only when kind=goal and the message names a NEW goal>",',
     '  "axisUpdates": { "<questionId>": { "<option>": <weight 0..1> } },',
@@ -133,6 +148,7 @@ export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null,
     '}',
     'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=chatter otherwise.',
     'Use the weights to express confidence (1 = the user stated it outright). Do NOT invent information the message does not carry. Empty objects/arrays are fine.',
+    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write "reasoning" and "reasoningCompact" in ${language} (the user's chosen interface language), regardless of the language the message is written in; keep axis ids, option ids and any verbatim user text exactly as they are.`]),
   ].join('\n')
 }
 
@@ -204,6 +220,11 @@ function strMap(value: unknown, validKeys: ReadonlySet<string>): Record<string, 
   return out
 }
 
+/** Coerce `unknown` to a trimmed string ('' when absent/blank/non-string). */
+function optStr(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
 /** Coerce `unknown` to a `Record<string, string[]>` limited to valid keys. */
 function strListMap(value: unknown, validKeys: ReadonlySet<string>): Record<string, string[]> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
@@ -242,6 +263,12 @@ export function parseBeliefReply(reply: string, schema: FamilySchema): ClarifyVe
     customOptions: strListMap(entry['customOptions'], questionIds),
     fromUser: kind === 'answer' || kind === 'goal',
   }
+  // Best-effort chain-of-thought: never gates the verdict (a missing/blank field
+  // simply leaves it absent and the caller falls back to a synthesized line).
+  const reasoning = optStr(entry['reasoning'])
+  const reasoningCompact = optStr(entry['reasoningCompact'])
+  if (reasoning !== '') verdict.reasoning = reasoning
+  if (reasoningCompact !== '') verdict.reasoningCompact = reasoningCompact
   return verdict
 }
 

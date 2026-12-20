@@ -188,6 +188,17 @@ export interface RoomNotifier {
    */
   postText(roomId: string, body: string): Promise<void>
   /**
+   * Post the agent's per-turn THINKING trace (the compact one-sentence summary)
+   * into the room as a collapsible system entry. The body carries a
+   * `dsh.kind:'thinking'` marker (via `customContent`) so the client timeline
+   * renders it as a foldable thinking block instead of an ordinary bubble, and
+   * each user independently shows/hides it. The verbose chain-of-thought is NOT
+   * posted here — it stays server-side (diagnostics log).
+   * @param roomId - the room to post into (empty → log-only degrade).
+   * @param compact - the one-sentence reasoning summary (empty → no-op).
+   */
+  postThinking(roomId: string, compact: string): Promise<void>
+  /**
    * Post a narration line that `@`-mentions (notifies) one or more members,
    * used for host-only permission requests. The mention is delivered via the
    * Matrix `m.mentions` field (a pill in supporting clients); the plain body is
@@ -402,6 +413,10 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     async postText(roomId: string, body: string): Promise<void> {
       if (body === '') return
       await post(roomId, body, 'plain narration')
+    },
+    async postThinking(roomId: string, compact: string): Promise<void> {
+      if (compact === '') return
+      await post(roomId, compact, 'thinking trace', { customContent: { 'dsh.kind': 'thinking' } })
     },
     async postMention(roomId: string, body: string, mxids: readonly string[]): Promise<void> {
       if (body === '') return

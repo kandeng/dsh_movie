@@ -130,5 +130,6 @@
   "video": "视频",
   "audio": "语音",
   "Only the room host{0} can clear the room.": "只有房间主持人{0}可以清空房间。",
-  "Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.": "房间已清空——已撤回 {0} 条聊天消息，会话记忆已遗忘，画布图已重置为空。"
+  "Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.": "房间已清空——已撤回 {0} 条聊天消息，会话记忆已遗忘，画布图已重置为空。",
+  "You picked \"{0}\"; folding it into the story.": "你选择了「{0}」；正在把它并入故事。"
 }

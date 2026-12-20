@@ -837,6 +837,8 @@
   "还没有群聊，点右上角新建一个。": "还没有群聊，点右上角新建一个。",
   "还没有视频，去群聊里让主持人生成一段吧。": "还没有视频，去群聊里让主持人生成一段吧。",
   "还没有消息，发送第一条开始讨论吧。": "还没有消息，发送第一条开始讨论吧。",
+  "消息已收到。": "消息已收到。",
+  "思考中…": "思考中…",
   "还原到输入框": "还原到输入框",
   "还原文本附件失败，请重试": "还原文本附件失败，请重试",
   "函数参数必须是 object JSON Schema": "函数参数必须是 object JSON Schema",
@@ -3281,6 +3283,8 @@
   "Storyboard image + shot text → video generator: render an animated clip.": "分镜图像 + 镜头文本 → 视频生成器：渲染动画片段。",
   "Two clips → media concat → save: assemble the final movie.": "两个片段 → 媒体拼接 → 保存：合成最终影片。",
   "The complete six-step movie pipeline as a pre-wired functional graph.": "完整的六步影片流水线，以预连线的功能图形式呈现。",
+  "思考过程": "思考过程",
+  "显示思考过程": "显示思考过程",
   "Run a LOCAL command (bash or ffmpeg) and emit its stdout (Phase 3 §7.7, df16). The command line comes ONLY from the static `command` widget — it is NEVER token-interpolated, so upstream data flow can never inject shell (no RCE from the graph). The optional variadic `in` is a trigger/ordering edge only: its tokens gate WHEN the command runs but are never read into the command. The child is spawned with an env-scrubbed environment (PATH/HOME/TEMP only — every DSH_* secret, API key and token is dropped). Accepted risks (no jail by design): there is NO Docker/nsjail isolation, NO rlimits/path allowlist and NO per-command timeout, so a command may touch the host filesystem and a hung command wedges the run until the wall-clock watchdog trips.": "运行本地命令（bash 或 ffmpeg）并输出其 stdout（第 3 阶段 §7.7，df16）。命令行仅来自静态 `command` 组件——绝不会进行词元插值，因此上游数据流无法注入 shell（图中不存在 RCE 风险）。可选的变长参数 `in` 仅作为触发/排序边：它的词元决定命令何时运行，但绝不会被读入命令中。子进程在已清理环境变量的环境中启动（仅保留 PATH/HOME/TEMP——所有 DSH_* 密钥、API 密钥和令牌均会被丢弃）。已知接受的风险（设计上不使用沙盒）：没有 Docker/nsjail 隔离、没有 rlimits/路径白名单，也没有逐条命令超时，因此命令可能会访问主机文件系统，而挂起的命令会阻塞整个运行过程，直到实际时间 watchdog 触发为止。",
   "Split the linked text into pieces and emit EACH piece as its own token (Model-B fan-out), so every downstream single-slot node fires once per piece. A pure deterministic parser — NO model call, no availability gate. Rules: `lines` = one piece per non-empty line; `paragraphs` = one piece per blank-line-separated block; `markers` = numbered/marked lines win when at least two carry a marker (markers stripped, exactly the Storyboard shot-plan parse), else plain lines. `maxItems` caps the emission (0 = no cap). An empty split fails the run loudly at this node.": "将链接的文本拆分为多个片段，并将每个片段作为独立的 token 发出（Model-B 扇出），以便下游的每个单槽节点针对每个片段触发一次。这是一个纯确定性解析器——不调用模型，无可用性门控。规则：`lines` = 每个非空行作为一个片段；`paragraphs` = 每个以空行分隔的块作为一个片段；`markers` = 当至少两行带有标记时，按带编号/标记的行拆分（去除标记，与 Storyboard 分镜计划解析完全一致），否则按普通行拆分。`maxItems` 限制发出的数量（0 = 不限制）。如果拆分结果为空，运行将在此节点处明确报错失败。"
 }

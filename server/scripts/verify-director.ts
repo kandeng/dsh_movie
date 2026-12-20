@@ -439,6 +439,7 @@ async function run(): Promise<void> {
       flushMediaEcho: async () => {},
       narrateTxn: async () => {},
       postText: async (_roomId, body) => { posts.push({ body, mentions: [] }) },
+      postThinking: async (_roomId, compact) => { posts.push({ body: compact, mentions: [] }) },
       postMention: async (_roomId, body, mxids) => { posts.push({ body, mentions: [...mxids] }) },
     }
     const HOST = '@host:localhost'

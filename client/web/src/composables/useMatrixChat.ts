@@ -47,6 +47,10 @@ export type ChatMessage = {
   cmdId?: string;
   // ACT: pendingSync=true 表示这条气泡是控制平面即时返回、尚未在 Matrix 中持久化的回复。
   pendingSync?: boolean;
+  // ACT: 思考链消息（content['dsh.kind']==='thinking'）：网关每轮把「精简版」推理作为可折叠系统
+  // 条目持久化进房间（始终下发、广播给所有成员）；是否显示由每个用户本地开关（localStorage）
+  // 决定——未点击开关的用户照样收到事件，但时间线不渲染它（「可见但不显示」）。
+  thinking?: boolean;
 };
 
 // 房间列表项：邀请排在最前，其余按最后一条消息时间倒序。
@@ -303,6 +307,7 @@ function refreshTimeline() {
       quote: resolveQuote(room, content),
       workspaceVideo: isWorkspaceVideo ? { roomId: room.roomId, path: relPath } : undefined,
       cmdId: evCmdId,
+      thinking: content["dsh.kind"] === "thinking",
     });
   }
   // ACT: 对账控制平面 pending 回执：真实 bot 事件（同 cmdId）已落地则丢弃 pending；

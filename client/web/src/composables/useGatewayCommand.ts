@@ -47,5 +47,16 @@ export function useGatewayCommand() {
     return rpc.call("room/bot-state", { roomId });
   }
 
-  return { postCommand, getBotState };
+  /**
+   * Read the bot's transient turn status for one room (`received` / `thinking` /
+   * `idle`). Drives the ephemeral status bubble that appears after the user sends
+   * and vanishes when the real reply lands. Out-of-band only: it is never a
+   * Matrix event, so nothing is persisted in the homeserver.
+   * @param roomId - the active Matrix room.
+   */
+  function getAgentState(roomId: string) {
+    return rpc.call("room/agent-state", { roomId });
+  }
+
+  return { postCommand, getBotState, getAgentState };
 }

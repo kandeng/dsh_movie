@@ -157,6 +157,12 @@ export function agentSubphase(card: BeliefCard | null, gate: PlanGateState): Age
 export interface AgentNotifier extends ControllerNotifier {
   /** Post generated still bytes into the room (optional; absent = text-only). */
   postMedia?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined>
+  /**
+   * Post the per-turn compact THINKING trace into the room (optional; absent =
+   * the trace is logged only, e.g. the isolated verifier). The verbose
+   * chain-of-thought never rides this seam — it stays in the diagnostics log.
+   */
+  postThinking?(roomId: string, compact: string): Promise<void>
 }
 
 /** The services the movie agent drives; injected once at activation. */
@@ -637,8 +643,8 @@ export class MovieAgent {
 
     // Classify only when a deterministic path does not already own the turn:
     // a host mode/step gate, a review verdict, or a bare-number menu pick.
-    const numeric = numericPickIndex(body, card) !== null
-    const verdict = numeric ? null : await this.classify(schema, card, utterance, roomId)
+    const numericIndex = numericPickIndex(body, card)
+    const verdict = numericIndex !== null ? null : await this.classify(schema, card, utterance, roomId, locale)
     const evaluation = evaluateAgent({
       event: { kind: 'message', roomId, senderId, body, utterance },
       card,
@@ -650,6 +656,18 @@ export class MovieAgent {
       now,
       locale,
     })
+    // THINKING trace: post the compact one-sentence rationale into the room as a
+    // collapsible `dsh.kind:'thinking'` block (always-emit; each client shows or
+    // folds it per-user). The verbose chain-of-thought stays server-side. A
+    // deterministic menu pick has no LLM rationale, so one is synthesized; a
+    // silent turn (chatter) posts nothing.
+    if (evaluation.decision.action !== 'silent') {
+      const compact = verdict?.reasoningCompact
+        ?? (numericIndex !== null
+          ? t(locale, 'You picked "{0}"; folding it into the story.', card.pendingOptions[numericIndex] ?? String(numericIndex + 1))
+          : '')
+      if (compact !== '') await this.think(roomId, compact, verdict?.reasoning ?? '')
+    }
     return this.dispatch(roomId, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema), locale, now)
   }
 
@@ -980,10 +998,10 @@ export class MovieAgent {
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
-  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string): Promise<ClarifyVerdict | null> {
+  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, locale: string): Promise<ClarifyVerdict | null> {
     if (schema === null) return null
     try {
-      const reply = await this.deps.llm.clarifyTurn(buildBeliefPrompt(schema, card, utterance), 'clarify', roomId)
+      const reply = await this.deps.llm.clarifyTurn(buildBeliefPrompt(schema, card, utterance, locale), 'clarify', roomId)
       const verdict = parseBeliefReply(reply, schema)
       if (verdict === null) agentMetrics.parseFailures += 1
       return verdict
@@ -1032,6 +1050,17 @@ export class MovieAgent {
   private async say(roomId: string, text: string): Promise<void> {
     await this.deps.notifier.postText(roomId, text)
     this.deps.memory.append(roomId, { kind: 'outbound', text, by: 'bot' })
+  }
+
+  /**
+   * Post the compact THINKING trace into the room (persisted, collapsible) and
+   * keep the verbose chain-of-thought SERVER-SIDE only (diagnostics log). The
+   * trace is best-effort: a notifier without `postThinking` (e.g. the isolated
+   * verifier) degrades to log-only and never throws into the turn.
+   */
+  private async think(roomId: string, compact: string, verbose: string): Promise<void> {
+    if (verbose !== '') console.log('[movie-agent] thinking room=%s: %s', roomId, verbose)
+    await this.deps.notifier.postThinking?.(roomId, compact)
   }
 
   /** Build the gateway-compatible transition from a decision label + card. */
