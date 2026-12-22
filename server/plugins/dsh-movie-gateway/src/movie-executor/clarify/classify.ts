@@ -20,6 +20,7 @@ import { botLanguageName } from '../bot-i18n.ts'
 import type { BeliefCard } from './belief.ts'
 import { axisOf } from './belief.ts'
 import type { FamilySchema } from './family-schema.ts'
+import { composeBeliefPrompt } from './lenses.ts'
 
 /** The LLM seam: `LlmTextAgent.clarifyTurn` in production. */
 export interface ClarifyLlm {
@@ -68,114 +69,64 @@ export interface ClarifyVerdict {
 
 const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject']
 
-/** Render one axis's live distribution for the prompt (2-decimal probs). */
-function renderAxis(schema: FamilySchema, card: BeliefCard | null, questionId: string): string {
-  const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
-  if (question === undefined) return `- ${questionId}: (unknown axis)`
-  if (question.kind === 'open') {
-    const text = card === null ? '' : (card.freeText[question.id] ?? '').trim()
-    return `- ${question.id} (open, weight ${question.weight}): current text: ${text === '' ? '(none)' : JSON.stringify(text)}`
-  }
-  const axis = card === null ? undefined : axisOf(card, question.id)
-  const probs = Object.entries(axis?.probs ?? {})
-    .map(([option, value]): string => `${option}=${value.toFixed(2)}`)
-    .join(', ')
-  const lock = axis?.lockedBy === 'user' ? ' [LOCKED by user]' : axis?.lockedBy === 'agent' ? ' [assumed]' : ''
-  return `- ${question.id} (choice, weight ${question.weight})${lock} options: ${probs === '' ? question.options.join('=0.25, ') : probs}`
-}
-
-/** The card-state block folded into every classifier prompt. */
-function renderCardState(schema: FamilySchema, card: BeliefCard | null): string {
-  if (card === null) return 'No card yet — this is the FIRST message of the conversation.'
-  const lines = [
-    `Goal so far: ${JSON.stringify(card.goal)}`,
-    `Status: ${card.status}; asks used: ${card.asksUsed}/${schema.budget.asks}; last confusion score: ${card.lastScore.toFixed(2)}`,
-    ...schema.questions.map((question): string => renderAxis(schema, card, question.id)),
-  ]
-  if (card.outlineCandidates.length > 0) {
-    lines.push(`Outline candidates: ${card.outlineCandidates.map((outline, index): string => `${index + 1}) ${outline}`).join(' | ')}`)
-    lines.push(`Outline picked: ${card.outlineChoice >= 0 ? card.outlineChoice + 1 : 'none'}`)
-  }
-  if (card.constraints.length > 0) lines.push(`Constraints so far: ${card.constraints.map((entry): string => JSON.stringify(entry)).join(', ')}`)
-  if (card.pendingAsk !== '') lines.push(`A question is PENDING (id: ${card.pendingAsk}) — the user's message is likely its answer.`)
-  return lines.join('\n')
-}
-
 /**
  * Build the belief-update classifier prompt for one inbound message.
+ *
+ * Delegates to the lens composer ({@link composeBeliefPrompt}), which assembles
+ * the trusted Regions A/B from the deterministically-selected active lenses.
+ * Kept as a thin wrapper so existing callers and the parity oracle stay
+ * unchanged; the default (belief-extraction-only) prompt is byte-identical to
+ * the pre-lens text.
  * @param schema - the active family schema.
  * @param card - the live card (null before the card exists).
  * @param utterance - the user's message.
+ * @param locale - the room locale; pins the OUTPUT LANGUAGE directive.
  * @returns the full prompt.
  */
 export function buildBeliefPrompt(schema: FamilySchema, card: BeliefCard | null, utterance: string, locale?: string): string {
-  const language = locale === undefined ? undefined : botLanguageName(locale)
-  const questionBlock = schema.questions
-    .map((question): string =>
-      question.kind === 'choice'
-        ? `- ${question.id}: ${question.label} (choice; options: ${question.options.join(', ')}; default ${question.default})`
-        : `- ${question.id}: ${question.label} (open text)`,
-    )
-    .join('\n')
-  return [
-    'You are the belief-update classifier of a clarification controller for a creative automation bot.',
-    `Job family: "${schema.displayName}" — ${schema.description}`,
-    '',
-    '## Family guidance',
-    schema.guidance,
-    '',
-    '## Questionnaire axes',
-    questionBlock,
-    '',
-    '## Current card state',
-    renderCardState(schema, card),
-    '',
-    '## User message',
-    JSON.stringify(utterance),
-    '',
-    '## Your task',
-    'Classify the message and extract EVERY belief movement it carries. FIRST reason step by step about what the message reveals, what is still uncertain, and what you will do next; THEN summarise that reasoning in one sentence for the user. Reply with ONE JSON object and nothing else:',
-    '{',
-    '  "reasoning": "<your step-by-step chain of thought — at most ~120 words>",',
-    '  "reasoningCompact": "<ONE sentence (<= 25 words) user-facing summary of the reasoning above>",',
-    '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject",',
-    '  "family": "<family id, only when kind=goal and the message names a NEW goal>",',
-    '  "axisUpdates": { "<questionId>": { "<option>": <weight 0..1> } },',
-    '  "freeText": { "<questionId>": "<verbatim text the user stated>" },',
-    '  "constraints": ["<each new hard constraint, verbatim>"],',
-    '  "customOptions": { "<questionId>": ["<option label the user invented>"] },',
-    '  "outlineChoice": <0-based index when the user picks a drafted outline, else omit>',
-    '}',
-    'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=chatter otherwise.',
-    'Use the weights to express confidence (1 = the user stated it outright). Do NOT invent information the message does not carry. Empty objects/arrays are fine.',
-    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write "reasoning" and "reasoningCompact" in ${language} (the user's chosen interface language), regardless of the language the message is written in; keep axis ids, option ids and any verbatim user text exactly as they are.`]),
-  ].join('\n')
+  return composeBeliefPrompt(schema, card, utterance, locale).prompt
 }
 
 /**
  * Build the outline-drafting prompt (the draft-plan action): 2–3 short beat
  * outlines consistent with the card's story text and constraints.
+ *
+ * Family-agnostic: the movie-specific wording lives in the family's
+ * `## Draft-plan guidance` prose (folded into `schema.guidance`), the role is
+ * parameterized by `schema.displayName`, the story text is read through the
+ * `story` SLOT (never a hardcoded axis id), and every choice axis is surfaced by
+ * its current argmax — so a new family needs zero edits here.
  * @param schema - the active family schema.
  * @param card - the live card (must carry story free text).
  * @param locale - the room locale; pins the OUTPUT LANGUAGE of the outlines.
  * @returns the full prompt.
  */
 export function buildDraftPrompt(schema: FamilySchema, card: BeliefCard, locale?: string): string {
-  const style = axisOf(card, 'style')
-  const stylePick = style === undefined ? '' : Object.entries(style.probs).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
   const language = locale === undefined ? undefined : botLanguageName(locale)
+  const storyQuestion = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')
+  const storyText = storyQuestion === undefined ? (card.freeText['story'] ?? '') : (card.freeText[storyQuestion.id] ?? '')
+  // Settle every choice axis to its current argmax so the draft respects the
+  // user's picks WITHOUT the builder reaching for a family-specific axis id.
+  const picks = schema.questions
+    .filter((question): boolean => question.kind === 'choice')
+    .map((question): string => {
+      const axis = axisOf(card, question.id)
+      const top = Object.entries(axis?.probs ?? {}).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
+      return top === '' ? '' : `- ${question.label}: ${top}`
+    })
+    .filter((line): boolean => line !== '')
   return [
-    'You draft story outlines for a short-film automation pipeline.',
+    `You draft candidate plan outlines for the "${schema.displayName}" pipeline.`,
     '',
     '## Family guidance',
     schema.guidance,
     '',
-    `Story idea (verbatim): ${JSON.stringify(card.freeText['story'] ?? '')}`,
-    `Preferred style: ${stylePick === '' ? 'unspecified' : stylePick}`,
+    `Goal (verbatim): ${JSON.stringify(storyText)}`,
+    picks.length > 0 ? `Settled preferences:\n${picks.join('\n')}` : 'Settled preferences: none',
     card.constraints.length > 0 ? `Hard constraints: ${card.constraints.map((entry): string => JSON.stringify(entry)).join(', ')}` : 'Hard constraints: none',
     '',
-    'Draft exactly 3 DISTINCT beat outlines for this story. Each outline is 3-6 short beats on one line, beats separated by " -> ". The outlines must differ meaningfully (different arc, tone, or ending), respect every hard constraint, and be filmable as short generated scenes.',
-    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write every outline and every beat in ${language} (the user's chosen interface language), regardless of the language the story idea is written in; keep proper nouns and the " -> " beat separator exactly as they are.`]),
+    'Draft exactly 3 DISTINCT candidate outlines for this goal. Each outline is a short sequence of beats on ONE line, beats separated by " -> ". The outlines must differ meaningfully (different arc, tone, structure, or ending) and respect every hard constraint.',
+    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write every outline and every beat in ${language} (the user's chosen interface language), regardless of the language the goal is written in; keep proper nouns and the " -> " beat separator exactly as they are.`]),
     'Reply with ONE JSON object and nothing else: { "outlines": ["<outline 1>", "<outline 2>", "<outline 3>"] }',
   ].join('\n')
 }

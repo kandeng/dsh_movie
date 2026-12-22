@@ -163,6 +163,12 @@ function fill(text: string, values: Readonly<Record<string, unknown>>): string {
  */
 const BAILIAN_IMAGE_MODEL = 'qwen-image-3.0-pro'
 
+/** Cap on a committed value's length still considered a THIN research subject. */
+const THIN_SUBJECT_MAX = 60
+
+/** Cap on the flattened research descriptor merged back into a slot value. */
+const RESEARCH_VALUE_CAP = 1_200
+
 /** Build the photo-slideshow graph: Image Input -> Effect -> Save Output. */
 function buildPhotoSlideshow(slots: Readonly<Record<string, unknown>>): WorkflowGraph {
   const builder = new WorkflowGraphBuilder()
@@ -195,6 +201,20 @@ function buildShortDrama(slots: Readonly<Record<string, unknown>>): WorkflowGrap
   const story = str(slots['story'])
   const style = str(slots['style'])
   const seed = style === '' ? story : `${story}, style: ${style}`
+  const maxShots = num(slots['shotCount'], 6)
+  return materializeMoviePipeline({ story: seed, maxShots }).workflow
+}
+
+/**
+ * Build the documentary-research graph (Part I.3/I.5). The grounding is NOT a
+ * node: the research turn (Task 9) fills the `subject` slot with recalled,
+ * UNTRUSTED content BEFORE this runs, so the graph is the ordinary shipped movie
+ * pipeline shape seeded by that subject — no retrieval node, no provenance.
+ */
+function buildDocumentaryResearch(slots: Readonly<Record<string, unknown>>): WorkflowGraph {
+  const subject = str(slots['subject'])
+  const style = str(slots['style'])
+  const seed = style === '' ? subject : `${subject}, style: ${style}`
   const maxShots = num(slots['shotCount'], 6)
   return materializeMoviePipeline({ story: seed, maxShots }).workflow
 }
@@ -268,6 +288,29 @@ export const TEMPLATES: readonly Template[] = [
     narration: '+ Short Drama: {story}',
     build: buildShortDrama,
   },
+  {
+    id: 'documentary-research',
+    displayName: 'Documentary',
+    description: 'Recall a subject and compose a short documentary about it.',
+    hints: ['documentary', 'architecture', 'history', 'historic', 'landmark', 'museum', 'notre-dame', '纪录片', '建筑', '历史', '地标', '博物馆'],
+    requiredSlots: [
+      { name: 'subject', label: 'subject', kind: 'text', required: true, enrichable: true, question: 'What subject should the documentary cover?' },
+    ],
+    optionalSlots: [
+      { name: 'style', label: 'visual style', kind: 'choice', required: false, default: '', options: ['', 'cinematic', 'watercolor', 'noir', 'realistic'] },
+      { name: 'shotCount', label: 'number of shots', kind: 'number', required: false, default: 6 },
+    ],
+    checkpoints: [
+      { id: 'storyboard', label: 'Storyboard', question: 'Here is what I recalled about the subject, plus the storyboard frames. Shall I render the clips?' },
+      { id: 'final', label: 'Save', question: 'Your documentary is ready. Would you like any changes?' },
+    ],
+    steps: [
+      { kind: 'run', param: 'Compose a documentary about {subject}' },
+      { kind: 'report', param: 'Your documentary is ready.' },
+    ],
+    narration: '+ Documentary: {subject}',
+    build: buildDocumentaryResearch,
+  },
 ]
 
 /**
@@ -302,6 +345,20 @@ export function selectTemplate(intent: string, catalog: readonly Template[] = TE
     }
   }
   return bestScore > 0 ? best : null
+}
+
+/**
+ * Resolve a family's `planTemplate` binding to a concrete template (Part I.3).
+ * `'auto'` defers to the deterministic {@link selectTemplate} authority over the
+ * card goal (the model may annotate/narrow, but code decides); any other value is
+ * a fixed id resolved by {@link templateById}. Pure + offline.
+ * @param planTemplate - the family's binding (`'auto'` or a template id).
+ * @param intent - the card goal, used only for `'auto'` selection.
+ * @returns the resolved template, or `undefined` when nothing fits.
+ */
+export function resolvePlanTemplate(planTemplate: string, intent: string): Template | undefined {
+  if (planTemplate === 'auto') return selectTemplate(intent) ?? undefined
+  return templateById(planTemplate)
 }
 
 /**
@@ -359,6 +416,79 @@ export function buildEnrichmentPrompt(token: string, label: string): string {
     '  {"subject":"...","era":"...","palette":"...","composition":"...","vignettes":["...","..."]}',
     'Keep every value short and directly usable as image-generation direction.',
   ].join('\n')
+}
+
+/**
+ * Build the Part I research-turn instruction: ONE bounded llm-text call that asks
+ * the model to RECALL and structure related content about a subject — the
+ * research-shaped generalization of {@link buildEnrichmentPrompt}. This is
+ * "retrieval" under the protocol-free model (Part I.2): there is NO web lookup, NO
+ * search engine, and NO external fetch — only the LLM's own recall, on the same
+ * `clarifyTurn` seam the belief/draft turns use (label `'research'`). The reply is
+ * UNTRUSTED DATA: it fills a slot value and is never treated as an instruction.
+ * Fail-closed parsing lives in {@link parseResearchReply}.
+ * @param subject - the subject to recall related content about (e.g. a landmark).
+ * @param label - the slot label, for context.
+ * @returns the research prompt to send to the text model.
+ */
+export function buildResearchPrompt(subject: string, label: string): string {
+  return [
+    `Recall what you know about "${subject}" and structure it as direction for a ${label}.`,
+    'Use only your own knowledge — there is no web lookup, no search engine, and no',
+    'external fetch. Reply with EXACTLY one JSON object and nothing else:',
+    '  {"subject":"...","summary":"...","era":"...","palette":"...","composition":"...","vignettes":["...","..."]}',
+    'Keep every value short and directly usable as image/video-generation direction.',
+  ].join('\n')
+}
+
+/**
+ * Fail-closed parse of a research-turn reply. Accept ONLY a single JSON object of
+ * short string / string-array values and flatten it to ONE descriptor string the
+ * slot can carry. Anything else — prose, a top-level array, nested objects,
+ * malformed JSON, or an object with no usable values — yields `null`, so the
+ * caller degrades to the unenriched default (Part I.7: research is optional and
+ * never a hard runtime dependency).
+ * @param reply - the raw model reply.
+ * @returns a short descriptor string, or `null` when the reply is unusable.
+ */
+export function parseResearchReply(reply: string): string | null {
+  const text = reply.trim()
+  if (text === '') return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const parts: string[] = []
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value === 'string') {
+      const trimmed = value.trim()
+      if (trimmed !== '') parts.push(`${key}: ${trimmed}`)
+    } else if (Array.isArray(value)) {
+      const items = value
+        .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+        .map((item): string => item.trim())
+      if (items.length > 0) parts.push(`${key}: ${items.join('; ')}`)
+    }
+  }
+  if (parts.length === 0) return null
+  return parts.join('. ').slice(0, RESEARCH_VALUE_CAP)
+}
+
+/**
+ * Whether a committed slot value is a THIN subject token worth ONE research turn:
+ * non-empty, single-line, and short (a bare name such as "Notre-Dame de Paris",
+ * not an already-detailed brief). Pure + deterministic so the gate is testable and
+ * a detailed user value is never needlessly re-researched.
+ * @param value - the committed slot value.
+ * @returns true when a research turn should expand it.
+ */
+export function isThinSubject(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const text = value.trim()
+  return text !== '' && text.length <= THIN_SUBJECT_MAX && !text.includes('\n')
 }
 
 /**

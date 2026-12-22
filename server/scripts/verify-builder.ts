@@ -22,7 +22,11 @@ import { validatePromptGraph } from '../plugins/dsh-movie-gateway/src/movie-exec
 import {
   TEMPLATES,
   buildEnrichmentPrompt,
+  buildResearchPrompt,
   instantiate,
+  isThinSubject,
+  parseResearchReply,
+  resolvePlanTemplate,
   resolveSlots,
   selectTemplate,
   templateById,
@@ -166,6 +170,15 @@ function run(): void {
   check('selectTemplate returns null when nothing fits', selectTemplate('what is the weather today') === null)
   check('templateById resolves a known id', templateById('short-drama')?.displayName === 'Short Drama')
 
+  process.stdout.write('\n— Part I method library: selection + planTemplate resolution (Task 11) —\n')
+  const docGoal = 'generate a 2-3 minute video on the architecture art of Notre-Dame de Paris'
+  check('selectTemplate picks documentary-research for a landmark/architecture goal', selectTemplate(docGoal)?.id === 'documentary-research', selectTemplate(docGoal)?.id ?? 'null')
+  check('documentary-research marks its subject slot enrichable', templateById('documentary-research')?.requiredSlots.some((slot): boolean => slot.name === 'subject' && slot.enrichable === true) === true)
+  check("resolvePlanTemplate('auto', goal) defers to selectTemplate", resolvePlanTemplate('auto', docGoal)?.id === 'documentary-research', resolvePlanTemplate('auto', docGoal)?.id ?? 'undefined')
+  check("resolvePlanTemplate('auto', goal) with no fit is undefined", resolvePlanTemplate('auto', 'what is the weather today') === undefined)
+  check('resolvePlanTemplate ignores the goal for a fixed id', resolvePlanTemplate('short-drama', docGoal)?.id === 'short-drama')
+  check('resolvePlanTemplate is undefined for an unknown id', resolvePlanTemplate('nope', docGoal) === undefined)
+
   process.stdout.write('\n— template catalog: slot resolution —\n')
   const card = templateById('birthday-greeting')
   if (card === undefined) {
@@ -190,6 +203,23 @@ function run(): void {
   }
   const enrichPrompt = buildEnrichmentPrompt('清明上河图', 'theme')
   check('buildEnrichmentPrompt embeds the token and demands one JSON object', enrichPrompt.includes('清明上河图') && enrichPrompt.includes('EXACTLY one JSON'))
+
+  process.stdout.write('\n— Part I research turn: prompt + fail-closed parse + thin gate (Task 9) —\n')
+  const researchPrompt = buildResearchPrompt('Notre-Dame de Paris', 'subject')
+  check('buildResearchPrompt embeds the subject and demands one JSON object', researchPrompt.includes('Notre-Dame de Paris') && researchPrompt.includes('EXACTLY one JSON'))
+  check('buildResearchPrompt states there is no web lookup / search engine / fetch', researchPrompt.includes('no web lookup') && researchPrompt.includes('no search engine') && researchPrompt.includes('no') && researchPrompt.includes('external fetch'))
+  const parsed = parseResearchReply('{"subject":"Notre-Dame","era":"12th-14th c.","vignettes":["rose window","flying buttresses"]}')
+  check('parseResearchReply flattens a JSON object to one descriptor string', parsed !== null && parsed.includes('subject: Notre-Dame') && parsed.includes('rose window; flying buttresses'), parsed ?? 'null')
+  check('parseResearchReply rejects prose (no JSON)', parseResearchReply('Sure! Here is some info about Notre-Dame.') === null)
+  check('parseResearchReply rejects a top-level array', parseResearchReply('["a","b"]') === null)
+  check('parseResearchReply rejects malformed JSON', parseResearchReply('{"subject":') === null)
+  check('parseResearchReply rejects an empty / blank reply', parseResearchReply('') === null && parseResearchReply('   ') === null)
+  check('parseResearchReply rejects an object with no usable values', parseResearchReply('{"subject":"","vignettes":[]}') === null)
+  check('isThinSubject accepts a short single-line name', isThinSubject('Notre-Dame de Paris') === true)
+  check('isThinSubject rejects an empty value', isThinSubject('') === false && isThinSubject('   ') === false)
+  check('isThinSubject rejects a non-string', isThinSubject(42) === false && isThinSubject(undefined) === false)
+  check('isThinSubject rejects a multi-line detailed brief', isThinSubject('Notre-Dame\nwith a full brief') === false)
+  check('isThinSubject rejects an over-long token', isThinSubject('x'.repeat(120)) === false)
 
   process.stdout.write(failures === 0 ? '\nALL BUILDER CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)
   process.exit(failures === 0 ? 0 : 1)

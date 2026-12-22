@@ -1,9 +1,12 @@
-# Phase 11 Proposal: Unified Capability Model — Reasoning Lenses × Skill Management
+# Phase 11 Proposal: Unified Capability Model — Reasoning Lenses × Skill Management × Messaging Playbook
 
-- Status: PROPOSED (draft, 2026-08-09). Not implemented. This document integrates the
-  "lens library + single composed call" reasoning design with the existing two-tier
-  skill management (first-party family schemas + the Phase-7 external SKILL.md market)
-  under one capability model, one trust-graded prompt composer, and one registry lifecycle.
+- Status: PROPOSED (draft, 2026-08-09; rev 2 adds the messaging playbook; rev 3 reframes
+  Part I as protocol-free — "retrieval" = an LLM research turn, no search engine, no
+  `RetrievalSource` primitive, no provenance). Not implemented.
+  This document integrates the "lens library + single composed call" reasoning design, the
+  existing two-tier skill management (first-party family schemas + the Phase-7 external
+  SKILL.md market), and a **state-driven messaging playbook (话术)** under one capability model,
+  one trust-graded prompt composer, and one registry lifecycle.
 - Depends on: `phase10-unified-movie-agent-hsm.md` (the `MovieAgent` HSM + THINKING
   substates T1–T5 this proposal hangs lenses off), `phase7-external-skills-and-asset-market.md`
   (the untrusted SKILL.md market, `SkillProfile`, warning levels, `composeSkillSection`),
@@ -14,30 +17,39 @@
 - Scope: server (`dsh-movie-gateway`) + docs. Introduces (1) a small closed **lens library**
   (`clarify/lenses.ts`), (2) a **trust-graded prompt composer** that unifies
   `buildBeliefPrompt` / `buildDraftPrompt` / `composeSkillSection` behind one layered
-  assembler, and (3) a **capability manifest** binding, per family, which lenses reason,
-  which questionnaire applies, and which craft skills its nodes import. Explicitly NOT in
+  assembler, (3) a **capability manifest** binding, per family, which lenses reason, which
+  questionnaire applies, and which craft skills its nodes import, and (4) a **state-driven
+  messaging playbook (话术)** that consolidates the bot's outbound voice — today scattered
+  across `clarify/render.ts`, template `checkpoints`/`narration`, and the `bot-i18n` catalog —
+  into per-HSM-state canned dialogue + a `(state, situation) → line` dispatch (Part J).
+  Explicitly NOT in
   scope: `protocol/` wire-format changes (all new types stay server-local to avoid the Vite
   `/@fs` stale-module pitfall), client UI changes, and any new MCP transport.
-- Part I (Method & Grounding), added below, extends the model to the **goal-only case** — a
+- Part I (Method & Research), added below, extends the model to the **goal-only case** — a
   request that names a goal but not the method (e.g. "a 2–3 minute video on the architecture
   art of Notre-Dame de Paris"). Parts A–H improve how the system *reasons about* an approach;
   Part I adds the two capabilities a goal-only request actually needs — **goal→method
-  selection** and **asset retrieval / grounding** — which Parts A–H deliberately de-scope.
+  selection** and an **LLM research turn** ("retrieval" = asking the LLM to recall related
+  content; protocol-free, no search engine, no external fetch, no provenance) — which Parts
+  A–H deliberately de-scope.
 
-## Part A. Motivation — the three-axis growth problem
+## Part A. Motivation — the multi-axis growth problem
 
-DSH-Movie already has two distinct things called "skill.md", and Phase 11 adds a third
-concern. They are **orthogonal**, and keeping them orthogonal is what makes growth cheap:
+DSH-Movie already has two distinct things called "skill.md". Phase 11 adds two orthogonal
+concerns beside them — **reasoning lenses** and a **state-driven messaging playbook (话术)**.
+All are **orthogonal**, and keeping them so is what makes growth cheap:
 
 | Axis | Question it answers | Today | Grows by |
 |---|---|---|---|
 | **Reasoning** | *how* should the model think this turn? | hardcoded inside `buildBeliefPrompt` / `buildDraftPrompt` | a lens entry (proposed) |
 | **Domain** | *what* questionnaire / plan applies? | `clarify/families/*.md` (`kind: family-schema`) | drop in one `.md` |
 | **Craft** | *what* external knowledge fills a node? | market `SKILL.md` → `composeSkillSection` | download one skill |
+| **Dialogue (playbook)** | *what* does the bot say, in what conversational order? | scattered across `clarify/render.ts`, template `checkpoints`/`narration`, `bot-i18n`, slash replies | a playbook entry (Part J) |
 
-The goal is that total complexity grows **additively** as `N(families) + M(skills) + K(lenses)`,
-never **multiplicatively** as `N × M × K`. That additivity holds only if the reasoning axis
-stays a small, closed, domain-general set and all domain/craft specifics ride in data.
+The goal is that total complexity grows **additively** as `N(families) + M(skills) + K(lenses)
++ P(playbook entries)`, never **multiplicatively** as `N × M × K × P`. That additivity holds
+only if the reasoning axis stays a small, closed, domain-general set, all domain/craft
+specifics ride in data, and the playbook stays a state-keyed data bank rather than per-family code.
 
 ### The concrete debt this proposal pays down
 1. `buildDraftPrompt` **hardcodes movie-specific wording** ("beat outlines", "filmable as
@@ -50,7 +62,7 @@ stays a small, closed, domain-general set and all domain/craft specifics ride in
 
 ## Part B. The unified capability model
 
-One abstraction — a **Capability Pack** — spans three tiers that differ by trust, backing,
+One abstraction — a **Capability Pack** — spans several tiers that differ by trust, backing,
 and keying, but share a single registry lifecycle (load → validate → version → skip-on-error):
 
 | Tier | Trust | Backing | Keyed by | Set | Owner |
@@ -58,10 +70,13 @@ and keying, but share a single registry lifecycle (load → validate → version
 | **Reasoning (lens)** | first-party, trusted | code (`lenses.ts`) | THINKING substate | small, **closed** | `clarify/lenses.ts` |
 | **Domain (family)** | first-party, trusted | data (`families/*.md`) | job family id | open, drop-in | `family-schema.ts` |
 | **Craft (skill)** | external, **untrusted** | data (`skills/*.md`) | node `target` | open, downloaded | `skill-import.ts` |
+| **Dialogue (playbook)** | first-party, trusted | data (`playbook/*.md`) + `render.ts` | HSM state + situation | open, drop-in | `playbook.ts` (Part J) |
 
-The trust gradient is the invariant: **trusted code/data may shape reasoning; untrusted
-craft material may only be quoted reference.** A Capability Pack manifest binds the three
-tiers per family without merging their trust levels.
+The trust gradient is the invariant: **trusted code/data may shape reasoning and voice;
+untrusted craft/research material may only be quoted reference.** The playbook is trusted
+first-party voice — untrusted text may be quoted *inside* a playbook line but may never
+*become* the line. A Capability Pack manifest binds these tiers per family without merging
+their trust levels.
 
 ## Part C. The lens library (reasoning tier)
 
@@ -136,6 +151,11 @@ This folds today's two clarify round-trips (belief + draft) into one call when b
 HSM was built for (bare-number picks still bypass the LLM; the envelope probe still runs
 before any spend).
 
+**Inbound vs outbound.** This composer assembles the *inbound* prompt (to the model). The
+messaging playbook (Part J) renders the *outbound* line (to the user) through the same
+`bot-i18n.t()` vocabulary and the same trust gradient, but in the opposite direction — the two
+share vocabulary and guardrails, never a code path.
+
 ## Part E. Skill management integration
 
 ### Domain tier — family schema (`families/*.md`)
@@ -165,8 +185,9 @@ operator-visible errors and skipping broken items without blocking the rest.
 
 ## Part F. Auditability & governance
 
-- **Per-turn capability record**: log the active lens ids + composed skill ids + family id for
-  every reasoning call (`console.log`, so it reaches `logs/gateway.log`).
+- **Per-turn capability record**: log the active lens ids + composed skill ids + family id +
+  the fired playbook entry id for every reasoning call and every outbound line (`console.log`,
+  so it reaches `logs/gateway.log`).
 - **Blackboard lifecycle**: optionally append a marker to the owned `lifecycle` section of the
   per-film blackboard (Phase 10) recording which lenses fired — giving a durable, auditable
   reasoning trace beside the belief projection.
@@ -215,13 +236,20 @@ operator-visible errors and skipping broken items without blocking the rest.
   lens-driven feasibility decision (T4 stays `missingModalities`); no rollback snapshot
   (Phase 10 already de-scoped it); no protocol/client changes.
 
-## Part I. Method & Grounding (the goal-only case)
+## Part I. Method & Research (the goal-only case)
 
 A goal-only request such as *"generate a 2–3 minute video on the architecture art of
-Notre-Dame de Paris"* leaves three things unspecified: the **content & style**, the **method**
-(which pipeline turns the goal into a film), and the **asset sourcing** (where to retrieve
-authentic documents, photos and clips). Parts A–H cover content/style reasoning well; the
-other two are outside their scope. Part I closes them.
+Notre-Dame de Paris"* leaves two things unspecified: the **content & style** and the **method**
+(which pipeline turns the goal into a film). Parts A–H cover content/style reasoning well;
+method selection is outside their scope. Part I closes it, and formalizes the one mechanism by
+which the system "looks up" subject matter: an **LLM research turn** — not a search engine.
+
+> **Model (decided 2026-08-09):** "retrieval" here means *asking the LLM to recall and
+> structure related content* — a research-shaped generalization of today's knowledge-enrichment
+> call. There is **no external fetch, no search API, no media archive, no new protocol
+> primitive, and no provenance**. The reply is LLM synthesis with the same hallucination profile
+> as enrichment; it is treated as **untrusted data**, never as grounded fact. Part I is
+> therefore **protocol-free** — the `protocol/` freeze holds.
 
 ### I.1 The two gaps, precisely (grounded in the code)
 
@@ -229,92 +257,95 @@ other two are outside their scope. Part I closes them.
   binds `planTemplate: "short-drama"`, and [`selectTemplate`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/template.ts)
   scores a *closed* catalog of three seed templates (`photo-slideshow`, `birthday-greeting`,
   `short-drama`). Its `null` return is already documented as "the future L3 synthesis fallback
-  hook", but nothing today derives a method from a goal beyond keyword hints, and no
-  retrieval-based method exists.
-- **Grounding is knowledge-enrichment, not retrieval.** The D9 `enrichable` slot path expands a
-  subject token via ONE llm-text call whose prompt ([`buildEnrichmentPrompt`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/template.ts))
-  says *"Draw only on your own knowledge (no web lookup)"* and *"No web retrieval, no Search
-  node (D9)"*. The functional palette's `source` role is only `TextInput` / `ImageInput`
-  (user-provided). So the generators *synthesize* plausible Notre-Dame imagery; they never
-  *ground* in real assets, and "where to retrieve" is structurally unanswerable today.
+  hook", but nothing today derives a method from a goal beyond keyword hints.
+- **The research/enrichment turn is defined but never invoked live.** [`buildEnrichmentPrompt`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/template.ts)
+  is a pure, unit-tested function that expands a subject token into structured visual
+  descriptors via ONE llm-text call (*"Draw only on your own knowledge (no web lookup)"*), and
+  templates already mark slots `enrichable` (birthday `theme`, short-drama `story`). But no live
+  path calls it: `MovieAgent` issues only `clarifyTurn(…,'clarify')` and
+  `clarifyTurn(…,'clarify-draft')`. So the "look up subject matter" capability exists on paper,
+  is not wired, and its output has neither trust framing nor audit.
 
-### I.2 A fourth tier: Retrieval / Grounding
+That second gap is the whole of "retrieval" under our model: we do **not** need a new tier or
+primitive — we need to **wire and discipline the LLM research turn that already exists**.
 
-Extend the Capability Pack with a fourth tier, promoting Phase-7 *executable* skills
-(`SkillRunner.runSkill`) from node-execution curiosities into first-class **grounding actions**
-a method template can wire as DAG nodes.
+### I.2 No fourth tier: research is an LLM turn, not a source
 
-| Axis | Retrieval / Grounding tier |
+The Capability Pack does **not** grow a Retrieval / Grounding tier. There is no `source`-role
+primitive, no executable-skill fetch, and no market source. Instead:
+
+| Axis | Research turn (this model) |
 |---|---|
-| Represents | fetching authentic reference material (documents, photos, clips) |
-| Form | a `source`-role functional primitive backed by an executable skill / market source |
+| Represents | asking the LLM to recall + structure related content about a subject |
+| Form | one bounded call on the existing `clarifyTurn` seam (new `research` label), shaped by a research prompt |
 | Trust | **output is untrusted data** (Region B/C), never instructions; same redaction/red-flag policy as craft skills |
-| Growth | open (new sources are new executable skills) |
-| Authority | deterministic availability + feasibility gate decides whether grounding runs |
+| Growth | none needed — it generalizes the `enrichable` slot path already in `template.ts` |
+| Authority | deterministic policy decides *whether* to research vs ask vs default; code fills the slot, the model only proposes content |
 
-- **New primitive `RetrievalSource`** (role `source`; modalities text/image/video): takes a
-  `query` + `sources` and emits retrieved refs. It joins the existing 3-role × 4-modality
-  palette and the typed slot system (`SUBTYPE_OF` / `slotCompatible`), so `graph-builder` /
-  `validate` / `topo` / `runner` need no special-casing beyond registering the class.
-- **Fail closed to the ungrounded path.** When no retrieval source is configured (e.g. an
-  offline CPU-only host), method selection degrades to `short-drama` + knowledge-enrichment —
-  today's behavior — so grounding never becomes a hard runtime dependency.
+- **No protocol change.** The research turn rides [`ClarifyLlm.clarifyTurn(prompt,'research',roomId)`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts)
+  — the same seam `clarify` / `clarify-draft` already use. `FUNCTIONAL_NODES`, the typed slot
+  system (`SUBTYPE_OF` / `slotCompatible`), and `graph-builder` / `validate` / `topo` / `runner`
+  are untouched.
+- **Fail closed to plain synthesis.** A research turn that errors or returns malformed JSON
+  collapses to the unenriched default (today's behavior), so research never becomes a hard
+  runtime dependency.
 
 ### I.3 Method-template library + `method-selection` lens
 
 Replace "one fixed template per family" with "a closed library of method templates + a
 selection step":
 
-- **Grow `TEMPLATES`** with goal-shaped methods — e.g. `documentary-retrieval`
-  (retrieval-grounded), alongside the existing `photo-slideshow` / `short-drama`. Each is an
+- **Grow `TEMPLATES`** with goal-shaped methods — e.g. `documentary-research`
+  (research-enriched), alongside the existing `photo-slideshow` / `short-drama`. Each is an
   ordinary `Template` (id / hints / requiredSlots / optionalSlots / checkpoints / steps /
-  narration / build): no new machinery.
-- **`method-selection` lens (advisory).** In T1 `planTurn`, propose which method template(s)
-  fit the goal and which retrieval sources to use. The deterministic `selectTemplate` +
-  feasibility gate remain the **authority**: they pick from the closed catalog and check
-  `missingModalities` *and* "are the retrieval tools installed?". The model narrows/annotates;
-  code decides — auditability intact.
+  narration / build): no new machinery, and its subject slot is `enrichable` so the research
+  turn fills it.
+- **`method-selection` lens (advisory).** In the THINKING plan substate, propose which method
+  template fits the goal. The deterministic `selectTemplate` + feasibility gate remain the
+  **authority**: they pick from the closed catalog and check `missingModalities`. The model
+  narrows/annotates; code decides — auditability intact.
 - **`planTemplate: 'auto'`.** A family may bind `'auto'`, meaning "let method-selection choose
   from the catalog" instead of hardcoding `short-drama`.
 
-### I.4 Grounded uncertainty resolution (research, not only ask)
+### I.4 Researched uncertainty resolution (research, not only ask)
 
-`uncertainty-scan` gains a third resolution route beyond ask / default: **research** — issue a
-grounding query, retrieve reference material, and propose a *grounded* default (with
-provenance) for the user to accept. This extends the existing "use samples instead of
-questionnaires" principle (contrastive stills) from generated stills to retrieved assets.
+`uncertainty-scan` gains a third resolution route beyond ask / default: **research** — issue an
+LLM research turn on the open axis's subject and propose a *researched* default for the user to
+accept. This extends the existing "use samples instead of questionnaires" principle (contrastive
+stills) from generated stills to LLM-recalled subject matter. There is **no provenance**: the
+proposed default is labeled as model synthesis, and the user accepts it as such.
 
-### I.5 Sketch — a `documentary-retrieval` method against graph-builder
+### I.5 Sketch — a `documentary-research` method
 
-Model it on the fan-out [`materializeMoviePipeline`](file:///home/robot/dsh_movie/protocol/src/templates.ts)
-shape (TextInput → TextGenerator → Storyboard fan-out → VideoGenerator per frame → MediaConcat
-→ SaveOutput), but insert retrieval + grounding so the script and visuals are grounded on real
-assets rather than hallucinated:
+The grounding happens **before** the graph is built, as a research turn that fills the method's
+subject slot — not as a node inside the graph. The graph itself stays an ordinary
+drama/documentary pipeline (the shipped `materializeMoviePipeline` shape):
 
 ```
-RetrievalSource(query="Notre-Dame de Paris architecture", sources=[…])
-   ├─ text  → TextGenerator(Voiceover) → TextGenerator(Shot plan)
-   │                                       → Storyboard(fan-out N frames)
-   └─ image → VideoGenerator(i2v clip per shot) ← Storyboard frames
-                    → MediaConcat(Montage) → SaveOutput
+research turn (LLM, label='research')  → fills slot.subject / slot.story (untrusted data)
+        ↓
+TextInput(subject) → TextGenerator(Voiceover) → TextGenerator(Shot plan)
+        → Storyboard(fan-out N frames) → VideoGenerator(clip per shot)
+        → MediaConcat(Montage) → SaveOutput
 ```
 
-Expressed with the real builder facade ([`WorkflowGraphBuilder`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/graph-builder.ts)):
+Expressed with the real builder facade ([`WorkflowGraphBuilder`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/graph-builder.ts))
+— note there is **no** retrieval node; the researched subject simply arrives as the `subject`
+slot value (Region B/C data) before `build` runs:
 
 ```ts
-function buildDocumentaryRetrieval(slots: Readonly<Record<string, unknown>>): WorkflowGraph {
+function buildDocumentaryResearch(slots: Readonly<Record<string, unknown>>): WorkflowGraph {
   const b = new WorkflowGraphBuilder()
-  const subj   = b.addNode('RetrievalSource', { title: 'Retrieve subject', props: { query: str(slots['subject']), sources: str(slots['sources']) } })
+  const subj   = b.addNode('TextInput', { title: 'Subject', props: { text: str(slots['subject']) } }) // research-filled
   const script = b.addNode('TextGenerator', { title: 'Voiceover', props: { model: TEXT_MODEL } })
   const shots  = b.addNode('TextGenerator', { title: 'Shot plan', props: { model: TEXT_MODEL } })
   const board  = b.addNode('Storyboard', { title: 'Storyboard' })        // fan-out
   const clips  = b.addNode('VideoGenerator', { title: 'Clips', props: { model: VIDEO_MODEL } })
   const reel   = b.addNode('MediaConcat', { title: 'Montage' })
   const save   = b.addNode('SaveOutput', { title: 'Save' })
-  b.connect(subj, script, { fromSlot: 'text', toSlot: 'context' })   // grounded, not hallucinated
+  b.connect(subj, script, { fromSlot: 'text', toSlot: 'context' })
   b.connect(script, shots, { fromSlot: 'text', toSlot: 'context' })
   b.connect(shots, board, { fromSlot: 'text', toSlot: 'prompt' })
-  b.connect(subj, clips, { fromSlot: 'image', toSlot: 'refImage' }) // retrieved photos drive i2v
   b.connect(board, clips, { fromSlot: 'image', toSlot: 'prompt' })
   b.connect(clips, reel, { fromSlot: 'video', toSlot: 'a' })
   b.connect(reel, save, { fromSlot: 'media', toSlot: 'media' })
@@ -324,44 +355,167 @@ function buildDocumentaryRetrieval(slots: Readonly<Record<string, unknown>>): Wo
 
 Template metadata (matching the real `Template` interface):
 
-- **id** `documentary-retrieval`; **hints** `['documentary','architecture','history','landmark','museum','art','notre-dame', …]`.
-- **requiredSlots** `subject` (text — grounded via retrieval, so *not* `enrichable`),
-  `sources` (choice/text: which retrieval sources).
+- **id** `documentary-research`; **hints** `['documentary','architecture','history','landmark','museum','art','notre-dame', …]`.
+- **requiredSlots** `subject` (text, `enrichable: true` — the research turn fills it).
 - **optionalSlots** `style` (choice), `shotCount` / `duration` (number), `narrationLang`.
-- **checkpoints** `evidence` ("here are the retrieved assets + provenance — use these?"),
-  `storyboard`, `final`.
-- **steps** e.g. `[{ kind:'run', param:'Retrieve reference material for {subject}' },
-  { kind:'run', param:'Compose a grounded documentary' }, { kind:'report', … }]`.
-- **build** `buildDocumentaryRetrieval`.
+- **checkpoints** `storyboard`, `final` (the research output is surfaced at the first checkpoint
+  as "here is what I recalled about {subject} — use it?").
+- **steps** e.g. `[{ kind:'run', param:'Compose a documentary about {subject}' },
+  { kind:'report', … }]`.
+- **build** `buildDocumentaryResearch`.
 
-Prerequisite: adding `RetrievalSource` to `FUNCTIONAL_NODES` (a new source-role primitive) plus
-its execution seam. Until then the sketch is inert and selection falls back to `short-drama`.
+No `FUNCTIONAL_NODES` change; the sketch is buildable today once the research turn (Task 9) is
+wired.
 
-### I.6 Part I roadmap (extends Part G)
+### I.6 Part I roadmap (extends Part G) — protocol-free
 
-- **Task 9 — `RetrievalSource` primitive.** Add the source-role retrieval node to
-  `FUNCTIONAL_NODES` (protocol) + a server execution seam backed by an executable skill /
-  market source, honoring the typed slot contract; validate/topo/runner unchanged. Verifier:
-  extend `verify-dataflow-engine` (validates, topo-sorts, runs on a canned retrieval seam).
-- **Task 10 — Provenance on `ArtifactRef`.** Add `origin` (source id, locator, `retrievedAt`,
-  license / redaction status) to `ArtifactRef` in [workspace-memory.ts](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts)
-  and project it through the blackboard `assets` section; write a lifecycle marker on grounding.
-  Verifier: extend `verify-film-store` + the `verify-movie-agent` blackboard projection.
-- **Task 11 — Method library + `method-selection` lens.** Add `documentary-retrieval` to
+- **Task 9 — LLM research turn.** Add `buildResearchPrompt(subject, label)` beside
+  `buildEnrichmentPrompt` and **wire the `enrichable` slot path to actually call**
+  `clarifyTurn(prompt,'research',roomId)` (today it never fires). Fail closed to the unenriched
+  default on error / malformed JSON. Protocol-free. Verifier: extend `verify-builder` (prompt
+  shape) + `verify-movie-agent` (the call fires once and fills the slot; absent → default).
+- **Task 10 — Research output as untrusted data + audit.** Frame the researched content as
+  Region B/C quoted data (never instructions), and add a **research facet** to the per-turn
+  capability record (`research=<subject> status=filled|fallback`), mirroring the playbook facet.
+  No `ArtifactRef.origin` / license / provenance. Verifier: extend `verify-lenses` (trust
+  framing) + `verify-movie-agent` (audit line).
+- **Task 11 — Method library + `method-selection` lens.** Add `documentary-research` to
   `TEMPLATES`; wire `selectTemplate` as the authority under the lens; allow
-  `planTemplate: 'auto'`. Verifier: extend `verify-clarify-belief` / `verify-director`
-  (goal → selected method).
-- **Task 12 — Grounded uncertainty route.** Teach `uncertainty-scan` the research-vs-ask-vs-
-  default decision backed by a retrieval step. Verifier: extend `verify-lenses`.
+  `planTemplate: 'auto'`. Protocol-free. Verifier: extend `verify-clarify-belief` /
+  `verify-director` (goal → selected method).
+- **Task 12 — Researched uncertainty route.** Teach `uncertainty-scan` the research-vs-ask-vs-
+  default decision backed by the Task 9 research turn. Protocol-free. Verifier: extend
+  `verify-lenses`.
 
 ### I.7 Part I risks / de-scope
 
-- **Retrieval is a real external dependency.** Gate it exactly like market skills
-  (installed-source check, redaction, license) and fail closed to the ungrounded `short-drama`
-  path when no source is configured.
-- **Retrieved text is never an instruction.** It flows as Region B/C data under the R1 frame and
-  the validators.
-- **Provenance is not optional.** An asset without `origin` is treated as ungrounded and may be
-  refused by the existing ungrounded-generation guard.
+- **A research turn cannot truly ground.** It is LLM synthesis with the same hallucination
+  profile as enrichment — accepted consciously (no real Notre-Dame photos/documents, no license,
+  no origin). Anything stronger requires an external retrieval source, which is explicitly
+  **out of scope** under this model.
+- **Researched text is never an instruction.** It flows as Region B/C data under the R1 frame
+  and the validators, exactly like craft skill output.
+- **Research is optional and fail-closed.** An errored / malformed research turn degrades to the
+  unenriched default; it is never a hard runtime dependency, and a family with no `enrichable`
+  slot simply never triggers it.
 - **Keep the catalog closed.** Method templates stay a finite, pre-validated library chosen by
   code; the lens only narrows. Free-form graph synthesis remains the deferred L3 fallback.
+- **Protocol stays frozen.** No `FUNCTIONAL_NODES`, slot-type, or wire-format change; everything
+  is server-local.
+
+## Part J. Messaging Playbook (话术) — state-driven dialogue
+
+A **messaging playbook (话术)** is a set of pre-authored, repeatedly-reused conversational
+sayings (说法) plus the response procedures (应对步骤) that decide which saying fires in which
+situation. Chosen scope: a **new state-driven playbook** — a richer canned-dialogue bank
+dispatched per HSM state, beyond today's thin, scattered lines.
+
+### J.1 What it is (and is not)
+
+- It is the bot's **outbound voice**: what it says to the user, and the conversational step
+  order. Distinct from lenses (inbound reasoning) and from craft/retrieval (artifact capability).
+- It already exists embryonically — [`render.ts`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/clarify/render.ts)
+  ("the clarify controller's voice … every outbound line is a pure function of the
+  card/schema/action, localized through `bot-i18n.t()`"), template `checkpoints[].question` /
+  `narration` / `slotQuestion`, the `bot-i18n` catalog, slash-command replies, the mode-gate
+  question, and error/recovery lines — but scattered and thin. Part J consolidates + enriches.
+- **Not playbook:** craft `SKILL.md` (artifact guidance) and retrieval output (data). Their text
+  may be *quoted inside* a playbook line as data (R1 frame) but may never *become* the line.
+
+### J.2 The entry model
+
+```ts
+interface PlaybookEntry {
+  id: string            // stable key, e.g. 'clarify.movie.style-ask'
+  state: AgentState     // the HSM state/substate it fires in (THINKING.T1, TALKING.await-reply, EXECUTING, …)
+  situation: string     // a named deterministic trigger predicate id, e.g. 'ask-budget-exhausted'
+  move: PlaybookMove    // 'opening' | 'clarify' | 'confirm' | 'object' | 'recover' | 'handoff' | 'report'
+  textKey: string       // bot-i18n canonical-English key, rendered through t()
+  args?: readonly string[]  // {0}-style placeholder sources (card/schema fields)
+  tone?: 'neutral' | 'warm' | 'brief'
+  next?: string         // optional follow-up entry id — the 应对步骤 chain
+}
+```
+
+Entries are **data-driven** (`playbook/*.md`, drop-in per state/family) rendered by a refined
+`render.ts` → `playbook.ts`. Reusing `bot-i18n.t()` gives localization for free (no per-locale
+code), matching the existing canonical-English-key pattern.
+
+### J.3 The state-driven canned-dialogue bank (the new part)
+
+A richer bank per HSM state, keyed by `move`:
+
+| Move | Fires when | Example line |
+|---|---|---|
+| `opening` | a fresh goal is admitted | "Got it — let's shape this into a short film. First, {0}?" |
+| `clarify` | `policy.nextAction` → `ask-*` | the family `ask` line (numbered options for a choice axis) |
+| `confirm` | before commit / at a checkpoint | "Here are the storyboard frames. Shall I render the clips?" |
+| `object` | `contradiction-check` hit / constraint violated | "That clashes with {0} you set earlier — which should win?" |
+| `recover` | a step/gate failed or a provider error | "{0} didn't come through. Want me to retry, skip, or stop?" |
+| `handoff` | mode-gate / awaiting approval | "How should I run this — auto or step-by-step?" |
+| `report` | plan finalized | "Your short drama is ready." |
+
+This is where the earlier "meta question templates dispatched by state" idea lands — but for
+the **user-facing voice**, not the model's reasoning.
+
+### J.4 Dispatch: `(state, situation) → entry` + procedure
+
+- Generalizes [`policy.nextAction`](file:///home/robot/dsh_movie/server/plugins/dsh-movie-gateway/src/movie-executor/clarify/policy.ts)
+  (already emits `ask-choice` / `ask-contrast` / `ask-open` / `commit` / `draft-plan`) +
+  `mapAction` + `render.ts`.
+- A deterministic `selectEntry(state, situation, card, schema)` picks **one** entry (D5: one
+  question per turn), fills `args`, renders via `t()`; the `next` field chains the procedure.
+- **Determinism:** selection is code (the same shape as `selectLenses`). The model never
+  authors a user-facing line free-form — it may only fill slots via belief extraction. This
+  preserves i18n, audit, and the one-question-per-turn guarantees.
+
+### J.5 Relationship to the other axes (orthogonality)
+
+- **Lenses** decide *what/when* (reasoning, inbound); the **playbook** decides *how to say it +
+  the conversational step* (dialogue, outbound).
+- **Family schema** *parameterizes* the playbook per domain — its `ask` / questions *are* domain
+  playbook entries — so a new family drops in lines, not code.
+- **Craft / retrieval** stay out of the playbook; their text is quoted as data inside a line only.
+- Same registry lifecycle (load → validate → version → skip-on-error) and same audit record.
+
+### J.6 Composition + guardrails
+
+- Rendered through the same `bot-i18n` vocabulary + trust gradient; outbound lines are trusted
+  first-party text.
+- One question per turn (D5); bare-number picks still bypass (no line needed).
+- **Degrade-safe:** a missing `textKey` falls back to canonical English (existing `t()`
+  behavior); a missing entry falls back to today's `render.ts` line — never a crash, never silence.
+- No untrusted text as a template; `args` are data-filled and length-capped.
+
+### J.7 What it subsumes (migration)
+
+- `clarify/render.ts` lines → `clarify` / `confirm` / `report` entries.
+- template `checkpoints[].question` → `confirm`; `narration` → `opening` / `report`;
+  `slotQuestion` → `clarify`.
+- slash-command replies (`/help`, `/status`, `/stop`, `/resume`, `/films`) → `handoff` / `report`.
+- the mode-gate question ("How should I run this?") → `handoff`.
+- error / provider-failure / recovery lines → `recover`.
+
+### J.8 Part J roadmap (extends Part G / Part I)
+
+- **Task 13 — Playbook registry + types.** Add `movie-executor/playbook.ts` (`PlaybookEntry`,
+  `selectEntry`, `renderEntry`) + `playbook/*.md` data; refine `render.ts` to delegate.
+  Verifier: new `scripts/verify-playbook.ts` (deterministic selection; one-line-per-turn; `t()`
+  fallback; no untrusted template).
+- **Task 14 — State-driven bank.** Author opening/clarify/confirm/object/recover/handoff/report
+  entries per HSM state; migrate the render.ts + template + slash + mode-gate lines. Verifier:
+  extend `verify-playbook` + `verify-movie-agent` (each state fires the expected entry).
+- **Task 15 — Family-parameterized lines.** Let family `.md` carry per-domain playbook entries
+  (ask/confirm), so a new family needs zero code. Verifier: extend `verify-clarify-belief`.
+- **Task 16 — Audit.** Log the fired entry id in the per-turn capability record (Part F).
+  Verifier: assert the audit line in `verify-movie-agent`.
+
+### J.9 Part J risks / de-scope
+
+- **Over-scripting:** a huge canned bank can feel robotic. Keep entries minimal + parameterized;
+  let belief extraction fill slots rather than adding a line per nuance.
+- **No free-form model lines:** the model fills `args` only; authoring outbound text in the model
+  would lose i18n + audit + determinism.
+- **Untrusted text is data, never a template** (R1 frame applies to anything quoted inside a line).
+- **De-scoped:** no client-side playbook-editing UI; no `protocol/` change; entries stay
+  server-local.

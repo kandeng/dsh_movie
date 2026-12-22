@@ -325,6 +325,11 @@ function renderChecks(): void {
   process.stdout.write('\n— render: voice lines are non-empty + t()-keyed (en identity) —\n')
   check('renderChoiceAsk lists numbered options', render.renderChoiceAsk(movie, 'style', ['noir', 'anime'], 'en').includes('1.') && render.renderChoiceAsk(movie, 'style', ['noir', 'anime'], 'en').includes('2.'))
   check('renderOpenAsk is non-empty', render.renderOpenAsk(movie, 'story', 'en') !== '')
+  // Task 15: the open-ask hint is family-parameterized (default off, per-family override).
+  check('renderOpenAsk ends with the global open-ask hint', render.renderOpenAsk(movie, 'story', 'en').endsWith('A sentence or two is plenty — I will take it from there.'), render.renderOpenAsk(movie, 'story', 'en'))
+  const overridden: FamilySchema = { ...movie, playbook: [{ id: 'clarify.talking.await-reply.open-ask-hint', state: 'talking.await-reply', situation: 'open-ask-hint', move: 'clarify', textKey: 'Give me the gist — I will handle the rest.', args: [], tone: 'neutral', next: '', file: '(test)' }] }
+  check('a family-scoped playbook entry overrides renderOpenAsk for THAT family only', render.renderOpenAsk(overridden, 'story', 'en').endsWith('Give me the gist — I will handle the rest.'), render.renderOpenAsk(overridden, 'story', 'en'))
+  check('the family override does not leak to the base family', render.renderOpenAsk(movie, 'story', 'en').endsWith('A sentence or two is plenty — I will take it from there.'))
   check('renderOutlinePacket lists numbered outlines', render.renderOutlinePacket(['a -> b', 'c -> d'], 'en').includes('1.'))
   check('renderDecline names a missing modality + menu', render.renderDecline(['video'], 'MENU', 'en').includes('video'))
   check('renderUniversalCommit is non-empty', render.renderUniversalCommit('MENU', 'en') !== '')

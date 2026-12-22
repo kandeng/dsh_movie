@@ -35,10 +35,13 @@ asks the ones whose answers are expensive to get wrong and still uncertain.
 
 ## Draft-plan guidance
 
-When asked to draft outline candidates, produce at most three SHORT beat
-outlines (3–6 beats each, one line per beat) that all honour the user's story
-and constraints but differ in structure (e.g. linear rise, in-medias-res,
-bookended). Number them. Do not add beats that contradict a constraint.
+You are drafting candidate outlines for a short-film automation pipeline. When
+asked to draft outline candidates, produce at most three SHORT beat outlines
+(3–6 beats each, one line per beat, beats separated by " -> ") that all honour
+the user's story and constraints but differ meaningfully in structure, arc,
+tone, or ending (e.g. linear rise, in-medias-res, bookended). Every outline must
+be filmable as short generated scenes. Number them. Do not add beats that
+contradict a constraint.
 
 ```json
 {

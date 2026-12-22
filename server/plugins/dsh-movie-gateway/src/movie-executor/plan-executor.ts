@@ -34,6 +34,7 @@ import type { WorkspaceStore } from '../workspace-store.ts'
 import type { CanvasScriptAgent } from '../canvas-agent.ts'
 import { workflowToPrompt } from './workflow-to-prompt.ts'
 import { t } from './bot-i18n.ts'
+import { defaultPlaybook, playbookLine } from './playbook.ts'
 import type { RoomNotifier } from './room-notifier.ts'
 import type {
   ActPolicy,
@@ -462,7 +463,14 @@ export class PlanExecutor {
       t(locale, 'Steps:'),
       ...record.steps.map((step, index): string => t(locale, ' {0}. {1}: {2}', index + 1, step.kind, t(locale, step.param))),
       '',
-      t(locale, 'How should I run this? Reply "auto" to run every step automatically, or "step" to approve each step before it runs. (This request expires in 6 hours.)'),
+      playbookLine(
+        defaultPlaybook(),
+        'executing.host-gate',
+        'awaiting-mode',
+        locale,
+        [],
+        t(locale, 'How should I run this? Reply "auto" to run every step automatically, or "step" to approve each step before it runs. (This request expires in 6 hours.)'),
+      ),
     ].join('\n')
     await this.deps.notifier.postMention(roomId, body, host === null ? [] : [host])
   }

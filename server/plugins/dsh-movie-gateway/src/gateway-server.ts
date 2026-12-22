@@ -747,6 +747,12 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         executor: planExecutor,
         committer: controllerCommitter,
         llm: { clarifyTurn: (prompt: string, label: string, roomId: string): Promise<string> => router.clarifyTurn!(prompt, label, roomId) },
+        // Part I (Task 9): wire the LLM research turn to the SAME `clarifyTurn`
+        // seam (label `'research'`), so a THIN `enrichable` slot is expanded live
+        // on commit — closing the I.1 gap where the enrichment prompt existed but
+        // never fired. Fail-closed: researchEnrich degrades to the unenriched
+        // value on a throw / unparseable reply, so research is never a hard dep.
+        researchTurn: (prompt: string, label: string, roomId: string): Promise<string> => router.clarifyTurn!(prompt, label, roomId),
         availability: executorAvailability,
         store: createClarifyStore(memoryRoot),
         films: filmStore,

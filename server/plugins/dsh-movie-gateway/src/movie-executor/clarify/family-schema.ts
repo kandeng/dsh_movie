@@ -20,6 +20,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
+import { parseFamilyPlaybook, type PlaybookEntry } from '../playbook.ts'
 
 /** The modality ids a family may declare as prerequisites (D15 gate inputs). */
 export type RequiredModality = 'text' | 'image' | 'video' | 'audio'
@@ -94,6 +95,22 @@ export interface FamilySchema {
   thresholds: FamilyThresholds
   /** The plan template committed runs instantiate (`''` = no pipeline yet). */
   planTemplate: string
+  /**
+   * Optional reasoning-lens emphasis (Phase 11, Task 4): the raw lens ids
+   * declared in the schema's `lenses` JSON array. DEFAULT OFF (empty) —
+   * selection stays substate-driven; a non-empty hint only ADDS lenses
+   * (resolved against the closed library + capped in `lenses.ts`). This is
+   * data, not per-family code, so a new family needs zero lens edits.
+   */
+  lensHint: string[]
+  /**
+   * Optional family-scoped playbook entries (Phase 11, Task 15): inline outbound
+   * voice overrides parsed from the schema's `playbook` JSON array. DEFAULT OFF
+   * (empty) — `selectEntry` prefers these over the global bank for THIS family
+   * only, so a new family drops in lines (ask/confirm) with zero code. Invalid
+   * entries are dropped fail-safe (a bad optional entry never disables a family).
+   */
+  playbook: PlaybookEntry[]
   /** The questionnaire questions. */
   questions: FamilyQuestion[]
   /** The markdown body prose (classifier guidance folded into prompts). */
@@ -255,6 +272,8 @@ export function parseFamilyMarkdown(source: string, file: string): { schema: Fam
     budget,
     thresholds,
     planTemplate: typeof raw['planTemplate'] === 'string' ? raw['planTemplate'] : '',
+    lensHint: strArray(raw['lenses']).map((id): string => id.trim()).filter((id): boolean => id !== ''),
+    playbook: parseFamilyPlaybook(raw['playbook'], file),
     questions,
     guidance: extractGuidance(source),
     file,

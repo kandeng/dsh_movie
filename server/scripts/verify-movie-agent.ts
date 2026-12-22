@@ -42,7 +42,7 @@ import {
 } from '../plugins/dsh-movie-gateway/src/movie-executor/movie-agent.ts'
 import type { ClarifyLlm } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
-import { loadFamilySchemas, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
+import { loadFamilySchemas, type FamilyRegistry, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
 import { createFilmStore, type FilmStore } from '../plugins/dsh-movie-gateway/src/movie-executor/film-store.ts'
 import { createBlackboardStore, type BlackboardStore } from '../plugins/dsh-movie-gateway/src/movie-executor/blackboard.ts'
@@ -181,6 +181,8 @@ interface Harness {
   films: FilmStore
   blackboard: BlackboardStore
   movie: FamilySchema
+  memory: WorkspaceMemory
+  registry: FamilyRegistry
   clock(): number
   setClock(value: number): void
   reset(): void
@@ -238,7 +240,7 @@ async function run(): Promise<void> {
     })
 
     const harness: Harness = {
-      agent, notifier, executor, committer, llm, stills, availability, store, films, blackboard, movie,
+      agent, notifier, executor, committer, llm, stills, availability, store, films, blackboard, movie, memory, registry,
       clock: (): number => clock,
       setClock: (value: number): void => { clock = value },
       reset: (): void => {
@@ -261,8 +263,10 @@ async function run(): Promise<void> {
 
     hsmPhaseView(harness)
     await admitDraftPlan(harness)
+    await playbookAudit(harness)
     await numberReplyContrast(harness)
     await commitPath(harness)
+    await researchCommit(harness)
     await universalDecline(harness)
     await universalUpgrade(harness)
     await envelopeDecline(harness)
@@ -321,6 +325,31 @@ async function admitDraftPlan(h: Harness): Promise<void> {
   check('the classifier + draft were both called (2 LLM turns)', h.llm.calls.length === 2, String(h.llm.calls.length))
 }
 
+async function playbookAudit(h: Harness): Promise<void> {
+  process.stdout.write('\n— audit: the fired playbook entry id folds into the capability record (Task 16) —\n')
+  h.reset()
+  h.llm.belief = JSON.stringify({ kind: 'goal', family: 'movie', axisUpdates: {}, freeText: { story: 'a lighthouse keeper watches the last ship' }, constraints: [], customOptions: {} })
+  h.llm.draft = JSON.stringify({ outlines: ['rise -> fall -> dawn', 'flashback -> return -> goodbye', 'storm -> rescue -> calm'] })
+
+  // Capture the agent's console.log facets for ONE ask turn: the reasoning facet
+  // (classify) and the outbound-line playbook facet (the audit sink) both log
+  // under the `[movie-agent] capability` prefix.
+  const captured: unknown[][] = []
+  const realLog = console.log
+  console.log = (...args: unknown[]): void => { captured.push(args) }
+  try {
+    await h.agent.submit(msg('make a short film about a lighthouse keeper', '!audit1'))
+  } finally {
+    console.log = realLog
+  }
+
+  const capability = captured.filter((args): boolean => typeof args[0] === 'string' && (args[0] as string).includes('[movie-agent] capability'))
+  check('the reasoning facet of the capability record is emitted', capability.some((args): boolean => (args[0] as string).includes('room=') && args.some((a): boolean => typeof a === 'string' && a.includes('family=movie'))), JSON.stringify(capability.map((a): string => String(a[0]))))
+  const playbookFacet = capability.filter((args): boolean => (args[0] as string).includes('playbook='))
+  check('an outbound ask folds its FIRED playbook entry id into the capability record', playbookFacet.some((args): boolean => args.includes('clarify.talking.await-reply.ask-wait-note')), JSON.stringify(playbookFacet))
+  check('the playbook facet records the fired entry state + move', playbookFacet.some((args): boolean => args.includes('talking.await-reply') && args.includes('clarify')), JSON.stringify(playbookFacet))
+}
+
 async function numberReplyContrast(h: Harness): Promise<void> {
   process.stdout.write('\n— flow: a bare-number reply is deterministic -> contrastive stills —\n')
   const callsBefore = h.llm.calls.length
@@ -350,6 +379,51 @@ async function commitPath(h: Harness): Promise<void> {
   check('the card is executing after commit', card?.status === 'executing', JSON.stringify(card?.status))
   check('the dialogue phase maps to running', turn.dialogue.phase === 'running')
   check('the HSM view is EXECUTING', turn.agent.phase === 'executing', JSON.stringify(turn.agent))
+}
+
+async function researchCommit(h: Harness): Promise<void> {
+  process.stdout.write('\n— Part I: a THIN enrichable slot is expanded by ONE research turn at commit (Task 9) —\n')
+  h.reset()
+  const reply = JSON.stringify({ subject: 'Notre-Dame', summary: 'Gothic cathedral on the Ile de la Cite', palette: 'stone grey + rose glass', vignettes: ['rose window', 'flying buttresses'] })
+  const calls: { prompt: string; label: string; roomId: string }[] = []
+  const agent = new MovieAgent({
+    memory: h.memory, notifier: h.notifier, executor: h.executor, committer: h.committer,
+    llm: h.llm, availability: h.availability, store: h.store, films: h.films, blackboard: h.blackboard,
+    registry: h.registry, stills: h.stills,
+    researchTurn: async (prompt: string, label: string, roomId: string): Promise<string> => { calls.push({ prompt, label, roomId }); return reply },
+    roomHost: async (): Promise<MatrixUserId | null> => HOST,
+    logger, now: h.clock,
+  })
+  h.llm.belief = JSON.stringify({ kind: 'answer', axisUpdates: { style: { noir: 1 }, shotCount: { '6': 1 } }, freeText: { story: 'Notre-Dame' }, constraints: [], customOptions: {} })
+  const captured: unknown[][] = []
+  const realLog = console.log
+  console.log = (...args: unknown[]): void => { captured.push(args) }
+  const turn = await agent.submit(msg('make a short film: Notre-Dame', '!research1')).finally((): void => { console.log = realLog })
+  check('the card committed', turn.decision.action === 'commit', JSON.stringify(turn.decision))
+  check('exactly ONE research turn fired for the thin enrichable story slot', calls.length === 1, String(calls.length))
+  check("the research turn used the 'research' label + a one-JSON-object prompt naming the subject", calls[0]?.label === 'research' && (calls[0]?.prompt ?? '').includes('Notre-Dame') && (calls[0]?.prompt ?? '').includes('EXACTLY one JSON'), JSON.stringify(calls[0]))
+  const seeded = JSON.stringify(h.committer.commits[0]?.graph ?? {})
+  check('the researched descriptor reached the committed graph (the slot was expanded)', seeded.includes('rose window') && seeded.includes('Gothic cathedral'), seeded.slice(0, 160))
+  const researchFacet = captured.filter((args): boolean => typeof args[0] === 'string' && (args[0] as string).includes('[movie-agent] capability') && args.some((a): boolean => typeof a === 'string' && a.startsWith('research=')))
+  check('the research facet of the capability record logs subject + status=filled (not the researched text)', researchFacet.some((args): boolean => args.includes('research=Notre-Dame status=filled')), JSON.stringify(researchFacet))
+  agent.dispose()
+
+  // Fail-closed: an unparseable research reply leaves the original token untouched.
+  h.reset()
+  const failCalls: string[] = []
+  const failAgent = new MovieAgent({
+    memory: h.memory, notifier: h.notifier, executor: h.executor, committer: h.committer,
+    llm: h.llm, availability: h.availability, store: h.store, films: h.films, blackboard: h.blackboard,
+    registry: h.registry, stills: h.stills,
+    researchTurn: async (prompt: string): Promise<string> => { failCalls.push(prompt); return 'I cannot help with that.' },
+    roomHost: async (): Promise<MatrixUserId | null> => HOST,
+    logger, now: h.clock,
+  })
+  h.llm.belief = JSON.stringify({ kind: 'answer', axisUpdates: { style: { noir: 1 }, shotCount: { '6': 1 } }, freeText: { story: 'Notre-Dame' }, constraints: [], customOptions: {} })
+  await failAgent.submit(msg('make a short film: Notre-Dame', '!research2'))
+  const failSeeded = JSON.stringify(h.committer.commits[0]?.graph ?? {})
+  check('an unparseable research reply degraded to the original token (fail-closed)', failCalls.length === 1 && failSeeded.includes('Notre-Dame') && !failSeeded.includes('rose window'), failSeeded.slice(0, 120))
+  failAgent.dispose()
 }
 
 async function universalDecline(h: Harness): Promise<void> {

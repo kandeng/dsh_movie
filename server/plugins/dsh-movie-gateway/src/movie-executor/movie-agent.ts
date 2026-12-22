@@ -62,13 +62,17 @@ import { HEARTBEAT_MS, menuQuestion } from './conversation-controller.ts'
 import { t } from './bot-i18n.ts'
 import type { ModelAvailability } from './model-catalog.ts'
 import type { MediaProvider } from './media-provider.ts'
-import { instantiate, templateById, type Checkpoint } from './template.ts'
+import { buildResearchPrompt, instantiate, isThinSubject, parseResearchReply, resolvePlanTemplate, type Checkpoint, type Template } from './template.ts'
 import type { ActPolicy, PlanGateState, WorkspaceMemory } from './workspace-memory.ts'
 
 import type { BeliefCard, CardStatus } from './clarify/belief.ts'
 import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
 import type { ClarifyLlm, ClarifyVerdict } from './clarify/classify.ts'
-import { buildBeliefPrompt, buildDraftPrompt, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
+import { buildDraftPrompt, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
+import type { AdvisorySkill } from './clarify/lenses.ts'
+import { beliefLenses, composeBeliefPrompt, formatCapabilityRecord, formatResearchRecord, selectAdvisoryCraft } from './clarify/lenses.ts'
+import type { UntrustedBlock } from './prompt-regions.ts'
+import { setPlaybookAudit, type PlaybookEntry } from './playbook.ts'
 import type { FamilyRegistry, FamilySchema, RequiredModality } from './clarify/family-schema.ts'
 import { selectFamily, universalFamily, UNIVERSAL_FAMILY_ID } from './clarify/family-schema.ts'
 import type { ClarifyAction } from './clarify/policy.ts'
@@ -193,6 +197,25 @@ export interface MovieAgentDeps {
   registry: FamilyRegistry
   /** The stills provider for contrastive previews (optional). */
   stills?: MediaProvider | undefined
+  /**
+   * Optional Task 5 advisory-craft source: surfaces `target`-scoped untrusted
+   * skill blocks for Region C during the belief call (e.g. a `review` skill
+   * informing `contradiction-check`). Absent = no craft, so Region C never opens
+   * and the authoritative belief path is byte-identical to the pre-Task-5 prompt.
+   * Selection is guarded + fail-closed in `selectAdvisoryCraft`; a throwing
+   * source degrades to skill-less.
+   */
+  advisoryCraft?(schema: FamilySchema, card: BeliefCard | null): Promise<readonly AdvisorySkill[]>
+  /**
+   * Optional Part I (Task 9) research seam: ONE bounded llm-text turn that asks
+   * the model to RECALL related content about a subject ("retrieval" under the
+   * protocol-free model — no search engine, no external fetch). Mirrors
+   * `ClarifyLlm.clarifyTurn(prompt,'research',roomId)`. Absent = research never
+   * fires, so the committed slot values — and every existing verifier flow — stay
+   * byte-identical. Used only to expand a THIN `enrichable` slot at commit;
+   * fail-closed (a throwing seam or an unparseable reply keeps the original value).
+   */
+  researchTurn?(prompt: string, label: string, roomId: string): Promise<string>
   /** Resolve the room's host mxid (commit attribution for non-message turns). */
   roomHost(roomId: string): Promise<MatrixUserId | null>
   /** Diagnostics sink. */
@@ -549,6 +572,18 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
 /* -------------------------------------------------------------------------- */
 
 /**
+ * The outbound-line playbook audit (Phase 11, Task 16): log the FIRED entry id as
+ * the playbook facet of the per-turn capability record (Part F), beside the
+ * reasoning facet emitted in {@link MovieAgent.classify}. Registered as the
+ * playbook audit sink so it reaches `logs/gateway.log`. Stateless, so the per-room
+ * turn queue keeps it race-free.
+ * @param entry - the playbook entry that fired.
+ */
+function auditPlaybookEntry(entry: PlaybookEntry): void {
+  console.log('[movie-agent] capability playbook=%s state=%s situation=%s move=%s', entry.id, entry.state, entry.situation, entry.move)
+}
+
+/**
  * The unified movie agent. One instance per gateway; it serializes turns per room
  * and persists the belief card to `clarify.json` on every transition, so a
  * gateway reboot resumes the HSM exactly where it stopped.
@@ -562,6 +597,8 @@ export class MovieAgent {
    */
   constructor(deps: MovieAgentDeps) {
     this.deps = deps
+    // Task 16: audit every FIRED outbound playbook line into the capability record.
+    setPlaybookAudit(auditPlaybookEntry)
   }
 
   /** The current wall-clock (honours the injected `now`). */
@@ -778,7 +815,7 @@ export class MovieAgent {
     // Classify once: the verdict BOTH drives the park/mint decision and folds
     // into the belief card. A deterministic bare-number pick skips the LLM.
     const numericIndex = numericPickIndex(body, liveCard)
-    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, locale)
+    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, boundFilm, locale)
 
     // PARK/MINT: a fresh goal (a NEW family) arriving while the active film is
     // committed/executing does NOT fold into the running card or supersede its
@@ -802,7 +839,7 @@ export class MovieAgent {
       schema,
       gate: this.deps.executor.pendingGate(roomId, boundFilm),
       verdict,
-      checkpoints: this.checkpointsOf(schema),
+      checkpoints: this.checkpointsOf(schema, liveCard.goal),
       stillsAvailable: this.deps.stills !== undefined && this.deps.notifier.postMedia !== undefined,
       now,
       locale,
@@ -819,7 +856,7 @@ export class MovieAgent {
           : '')
       if (compact !== '') await this.think(roomId, compact, verdict?.reasoning ?? '')
     }
-    return this.dispatch(roomId, boundFilm, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema), locale, now)
+    return this.dispatch(roomId, boundFilm, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema, evaluation.card?.goal ?? ''), locale, now)
   }
 
   /* ------------------------------------------------------------------------ */
@@ -839,7 +876,7 @@ export class MovieAgent {
       schema,
       gate: this.deps.executor.pendingGate(roomId, filmId),
       verdict: null,
-      checkpoints: schema === null ? [] : this.checkpointsOf(schema),
+      checkpoints: schema === null ? [] : this.checkpointsOf(schema, card.goal),
       stillsAvailable: false,
       now,
       locale,
@@ -1091,7 +1128,7 @@ export class MovieAgent {
       await this.say(roomId, render.renderUniversalCommit(menuQuestion(undefined, locale), locale))
       return this.transition(roomId, filmId, 'decline', declined)
     }
-    const template = templateById(schema.planTemplate)
+    const template = resolvePlanTemplate(schema.planTemplate, card.goal)
     if (template === undefined) {
       const declined: BeliefCard = { ...card, status: 'declined', pendingAsk: '', updatedAt: now }
       this.save(roomId, filmId, declined)
@@ -1108,7 +1145,8 @@ export class MovieAgent {
     }
     // A fresh commit supersedes any live plan/gate before committing a new HEAD.
     this.deps.executor.supersede(roomId, filmId, 'a clarified run was committed')
-    const materialized = instantiate(template, commitResult.values, locale)
+    const values = await this.researchEnrich(template, commitResult.values, roomId)
+    const materialized = instantiate(template, values, locale)
     const committed = await this.deps.committer.commitGraph(roomId, author, materialized.graph as WorkflowGraph, `agent ${schema.id}`)
     if (!committed.committed) {
       await this.say(roomId, t(locale, 'I could not save the draft. Please try again in a moment.'))
@@ -1128,6 +1166,43 @@ export class MovieAgent {
     const executing: BeliefCard = { ...committedCard, status: 'executing', updatedAt: this.clock() }
     this.save(roomId, filmId, executing)
     return this.transition(roomId, filmId, 'commit', executing)
+  }
+
+  /**
+   * Part I, Task 9: expand a THIN `enrichable` slot via ONE bounded research turn
+   * (the protocol-free "retrieval" = an LLM recall call, no search engine). The
+   * researched reply is UNTRUSTED DATA: it is flattened to a descriptor string and
+   * merged as the slot VALUE, never as an instruction. Default OFF — absent the
+   * optional `researchTurn` seam the committed values are returned unchanged, so
+   * every existing flow stays byte-identical. Fail-closed: a non-thin value, a
+   * throwing seam, or an unparseable reply all leave the original value in place,
+   * so research is never a hard runtime dependency (Part I.7).
+   * @param template - the selected method template.
+   * @param values - the committed slot valuation.
+   * @param roomId - the room being committed.
+   * @returns the valuation with any researched slots expanded.
+   */
+  private async researchEnrich(template: Template, values: Readonly<Record<string, unknown>>, roomId: string): Promise<Record<string, unknown>> {
+    if (this.deps.researchTurn === undefined) return { ...values }
+    const out: Record<string, unknown> = { ...values }
+    for (const slot of [...template.requiredSlots, ...template.optionalSlots]) {
+      if (slot.enrichable !== true || !isThinSubject(out[slot.name])) continue
+      const subject = String(out[slot.name]).trim()
+      try {
+        const reply = await this.deps.researchTurn(buildResearchPrompt(subject, slot.label), 'research', roomId)
+        const expanded = parseResearchReply(reply)
+        if (expanded !== null) {
+          out[slot.name] = expanded
+          console.log('[movie-agent] capability %s', formatResearchRecord(subject, 'filled'))
+        } else {
+          console.log('[movie-agent] capability %s', formatResearchRecord(subject, 'fallback'))
+        }
+      } catch (error) {
+        this.deps.logger.warn('[movie-agent] research turn failed (continuing unenriched): %s', error instanceof Error ? error.message : String(error))
+        console.log('[movie-agent] capability %s', formatResearchRecord(subject, 'fallback'))
+      }
+    }
+    return out
   }
 
   /* ------------------------------------------------------------------------ */
@@ -1165,10 +1240,15 @@ export class MovieAgent {
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
-  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, locale: string): Promise<ClarifyVerdict | null> {
+  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, filmId: string, locale: string): Promise<ClarifyVerdict | null> {
     if (schema === null) return null
     try {
-      const reply = await this.deps.llm.clarifyTurn(buildBeliefPrompt(schema, card, utterance, locale), 'clarify', roomId)
+      const craft = await this.advisoryCraftFor(schema, card)
+      const composed = composeBeliefPrompt(schema, card, utterance, locale, undefined, craft)
+      // Per-turn capability record (Task 6): audits which lenses + craft composed
+      // this reasoning call. console.log so it reaches logs/gateway.log.
+      console.log('[movie-agent] capability room=%s film=%s %s', roomId, filmId, formatCapabilityRecord(schema.id, composed.contract))
+      const reply = await this.deps.llm.clarifyTurn(composed.prompt, 'clarify', roomId)
       const verdict = parseBeliefReply(reply, schema)
       if (verdict === null) agentMetrics.parseFailures += 1
       return verdict
@@ -1179,15 +1259,32 @@ export class MovieAgent {
     }
   }
 
+  /**
+   * Resolve the untrusted craft blocks admissible into Region C for this belief
+   * turn (Task 5, guarded). Returns `[]` when no advisory-craft source is wired
+   * (the default), so Region C never opens and the belief prompt is unchanged.
+   * The target → lens binding + fail-closed admission live in `selectAdvisoryCraft`.
+   */
+  private async advisoryCraftFor(schema: FamilySchema, card: BeliefCard | null): Promise<readonly UntrustedBlock[]> {
+    if (this.deps.advisoryCraft === undefined) return []
+    try {
+      const available = await this.deps.advisoryCraft(schema, card)
+      return selectAdvisoryCraft(available, beliefLenses(schema, card))
+    } catch (error) {
+      this.deps.logger.warn('[movie-agent] advisory craft source failed (continuing skill-less): %s', error instanceof Error ? error.message : String(error))
+      return []
+    }
+  }
+
   /** Resolve a card's family schema (null when its family was removed). */
   private schemaOf(card: BeliefCard): FamilySchema | null {
     return this.deps.registry.schemas.get(card.schemaId) ?? null
   }
 
   /** The committed template's declared checkpoints (empty when none/unresolved). */
-  private checkpointsOf(schema: FamilySchema): readonly Checkpoint[] {
+  private checkpointsOf(schema: FamilySchema, goal = ''): readonly Checkpoint[] {
     if (schema.planTemplate === '') return []
-    return templateById(schema.planTemplate)?.checkpoints ?? []
+    return resolvePlanTemplate(schema.planTemplate, goal)?.checkpoints ?? []
   }
 
   /** A safe schema for render fallbacks (the universal floor, else a stub). */
@@ -1202,6 +1299,8 @@ export class MovieAgent {
       budget: { asks: 3, previewCredits: 0, stillsPerTurn: 0 },
       thresholds: { commit: 0.35, auto: 0.2, diminishing: 0.05 },
       planTemplate: '',
+      lensHint: [],
+      playbook: [],
       questions: [],
       guidance: '',
       file: '',

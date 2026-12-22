@@ -15,6 +15,7 @@
  */
 
 import { t } from '../bot-i18n.ts'
+import { defaultPlaybook, playbookLine } from '../playbook.ts'
 import type { CommitResult } from './belief.ts'
 import type { FamilySchema, RequiredModality } from './family-schema.ts'
 
@@ -81,7 +82,18 @@ export function renderContrastFallback(schema: FamilySchema, questionId: string,
 export function renderOpenAsk(schema: FamilySchema, questionId: string, locale: string): string {
   const question = schema.questions.find((candidate): boolean => candidate.id === questionId)
   const label = t(locale, question?.ask ?? question?.label ?? questionId)
-  return `${label}\n${t(locale, 'A sentence or two is plenty — I will take it from there.')}`
+  // The hint line delegates to the playbook and is family-parameterized (Task 15):
+  // a family may override it for itself only via its inline `playbook` entries.
+  const hint = playbookLine(
+    defaultPlaybook(),
+    'talking.await-reply',
+    'open-ask-hint',
+    locale,
+    [],
+    t(locale, 'A sentence or two is plenty — I will take it from there.'),
+    schema.playbook,
+  )
+  return `${label}\n${hint}`
 }
 
 /**
@@ -93,7 +105,14 @@ export function renderOpenAsk(schema: FamilySchema, questionId: string, locale: 
  * @returns the note text.
  */
 export function renderWaitNote(locale: string): string {
-  return t(locale, 'I will wait quietly for your reply now — if I hear nothing for about four minutes I will check in once, and if it is still quiet I will prepare everything with my own choices for your approval. Nothing runs until you approve it.')
+  return playbookLine(
+    defaultPlaybook(),
+    'talking.await-reply',
+    'ask-wait-note',
+    locale,
+    [],
+    t(locale, 'I will wait quietly for your reply now — if I hear nothing for about four minutes I will check in once, and if it is still quiet I will prepare everything with my own choices for your approval. Nothing runs until you approve it.'),
+  )
 }
 
 /**
@@ -115,7 +134,14 @@ export function renderOutlinePacket(outlines: readonly string[], locale: string)
  * @returns the fallback text.
  */
 export function renderDraftFailed(locale: string): string {
-  return t(locale, 'I could not sketch your story just now — tell me a bit more about it and I will try again.')
+  return playbookLine(
+    defaultPlaybook(),
+    'talking',
+    'draft-failed',
+    locale,
+    [],
+    t(locale, 'I could not sketch your story just now — tell me a bit more about it and I will try again.'),
+  )
 }
 
 /**
@@ -192,39 +218,84 @@ export function renderUniversalCommit(menu: string, locale: string): string {
 
 /**
  * The silence nudge (Task 7): one gentle re-ask of the pending question.
+ * Delegates to the playbook (`talking.await-reply` / `silence-nudge`); the
+ * literal below is the degrade-safe fallback when no entry is authored.
  * @param locale - the room locale.
  * @returns the nudge text.
  */
 export function renderNudge(locale: string): string {
-  return t(locale, 'Still there? Just reply with a number or a word — or say "skip" and I will decide for you.')
+  return playbookLine(
+    defaultPlaybook(),
+    'talking.await-reply',
+    'silence-nudge',
+    locale,
+    [],
+    t(locale, 'Still there? Just reply with a number or a word — or say "skip" and I will decide for you.'),
+  )
 }
 
 /**
  * The force-commit line (Task 7): after a second silence the bot stops asking
- * and hands a step-mode plan to the host instead of looping.
+ * and hands a step-mode plan to the host instead of looping. Delegates to the
+ * playbook (`talking.await-reply` / `silence-force-commit`).
  * @param locale - the room locale.
  * @returns the text.
  */
 export function renderForceCommit(locale: string): string {
-  return t(locale, 'No reply for a while, so I prepared everything with my own choices — nothing will run until you approve it below.')
+  return playbookLine(
+    defaultPlaybook(),
+    'talking.await-reply',
+    'silence-force-commit',
+    locale,
+    [],
+    t(locale, 'No reply for a while, so I prepared everything with my own choices — nothing will run until you approve it below.'),
+  )
 }
 
 /** The execution heartbeat line while a committed plan runs. */
 export function renderHeartbeat(locale: string): string {
-  return t(locale, 'Still working on it — I will let you know the moment there is something to show.')
+  return playbookLine(
+    defaultPlaybook(),
+    'executing',
+    'heartbeat',
+    locale,
+    [],
+    t(locale, 'Still working on it — I will let you know the moment there is something to show.'),
+  )
 }
 
 /** The all-done line when the committed run succeeds. */
 export function renderDone(locale: string): string {
-  return t(locale, 'All done — your work is posted above.')
+  return playbookLine(
+    defaultPlaybook(),
+    'executing',
+    'run-done',
+    locale,
+    [],
+    t(locale, 'All done — your work is posted above.'),
+  )
 }
 
 /** The node-error report line (mirrors the classic controller's recovery voice). */
 export function renderNodeError(nodeLabel: string, message: string, locale: string): string {
-  return t(locale, 'Something went wrong while making "{0}" ({1}). I will pick it back up — tell me if you want changes.', nodeLabel, message)
+  return playbookLine(
+    defaultPlaybook(),
+    'executing',
+    'node-error',
+    locale,
+    [nodeLabel, message],
+    t(locale, 'Something went wrong while making "{0}" ({1}). I will pick it back up — tell me if you want changes.', nodeLabel, message),
+  )
 }
 
 /** The run-error report line. */
 export function renderRunError(message: string, locale: string): string {
-  return t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message)
+  return playbookLine(
+    defaultPlaybook(),
+    'executing',
+    'run-error',
+    locale,
+    [message],
+    t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message),
+  )
 }
