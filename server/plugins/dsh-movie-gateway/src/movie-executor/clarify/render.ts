@@ -16,8 +16,10 @@
 
 import { t } from '../bot-i18n.ts'
 import { defaultPlaybook, playbookLine } from '../playbook.ts'
-import type { CommitResult } from './belief.ts'
+import type { BeliefCard, CommitResult } from './belief.ts'
+import { commitAnswers } from './belief.ts'
 import type { FamilySchema, RequiredModality } from './family-schema.ts'
+import { optionsOf } from './policy.ts'
 
 /** Render a numbered option list (1-based) under a question line. */
 function numbered(question: string, options: readonly string[], locale: string): string {
@@ -298,4 +300,75 @@ export function renderRunError(message: string, locale: string): string {
     [message],
     t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message),
   )
+}
+
+/**
+ * The stateless card-info reply (a `kind=question` verdict): the asked-for
+ * slice of the belief, rendered from the card alone. `story` re-posts the
+ * drafted outline packet when candidates exist (the user's "what is the
+ * storyline?" earns the candidates, not silence); a known axis echoes its
+ * current pick plus the live option list; anything else (including `plan`)
+ * echoes the whole brief manifest-style, without the approval tail.
+ * @param card - the live card (never mutated by this reply).
+ * @param schema - the active family schema.
+ * @param topic - the asked-about axis id, or 'plan' / '' for the whole brief.
+ * @param locale - the room locale.
+ * @returns the reply text.
+ */
+export function renderCardInfo(card: BeliefCard, schema: FamilySchema, topic: string, locale: string): string {
+  if (topic === 'story') {
+    if (card.outlineCandidates.length > 0) return renderOutlinePacket(card.outlineCandidates, locale)
+    const storyQuestion = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')
+    const text = (card.freeText[storyQuestion?.id ?? 'story'] ?? '').trim()
+    if (text !== '') return `${t(locale, 'Here is your story so far:')}\n${text}`
+    return storyQuestion === undefined
+      ? t(locale, 'I do not have a story yet — tell me what it should be about.')
+      : renderOpenAsk(schema, storyQuestion.id, locale)
+  }
+  const question = schema.questions.find((candidate): boolean => candidate.id === topic)
+  if (question !== undefined) {
+    if (question.kind === 'open') {
+      const text = (card.freeText[question.id] ?? '').trim()
+      return text === ''
+        ? t(locale, 'I do not have that yet — tell me and I will fold it in.')
+        : `${t(locale, 'Here is what I have for {0}:', t(locale, question.label))}\n${text}`
+    }
+    const axis = card.axes.find((candidate): boolean => candidate.questionId === question.id)
+    const top = Object.entries(axis?.probs ?? {}).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
+    const current = top === '' ? t(locale, question.default) : t(locale, top)
+    return `${t(locale, 'Current {0}: {1}', t(locale, question.label), current)}\n${numbered(t(locale, 'Options so far:'), optionsOf(question, card), locale)}`
+  }
+  const commit: CommitResult = commitAnswers(card, schema)
+  const lines: string[] = [t(locale, 'Here is what I have so far — tell me what to change:')]
+  for (const answer of commit.answers) {
+    const value = answer.value === '' ? t(locale, '(left open)') : t(locale, answer.value)
+    lines.push(`- ${t(locale, answer.label)}: ${value}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * The confirm-brief echo: the SELECTED storyline (the picked outline candidate,
+ * already adapted to the settled preferences by the adapt round-trip) quoted
+ * under its packet number, the settled choice-axis picks beneath it, and a
+ * confirm-or-change tail. This is the reply the host expects after steering an
+ * outlined brief ("option B, but oil-painting"): they see the exact storyline
+ * that will be filmed BEFORE anything commits.
+ * @param card - the live card (must carry a picked outline candidate).
+ * @param schema - the active family schema.
+ * @param locale - the room locale.
+ * @returns the echo text.
+ */
+export function renderBriefConfirm(card: BeliefCard, schema: FamilySchema, locale: string): string {
+  const picked = card.outlineCandidates[card.outlineChoice] ?? ''
+  const lines: string[] = [t(locale, 'Here is the storyline I will film — tell me if anything is wrong:')]
+  lines.push(`${card.outlineChoice + 1}. ${picked}`)
+  for (const question of schema.questions) {
+    if (question.kind !== 'choice') continue
+    const axis = card.axes.find((candidate): boolean => candidate.questionId === question.id)
+    const top = Object.entries(axis?.probs ?? {}).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
+    if (top !== '') lines.push(`- ${t(locale, question.label)}: ${t(locale, top)}`)
+  }
+  lines.push(t(locale, 'Reply approve to film this version, or tell me what to change.'))
+  return lines.join('\n')
 }

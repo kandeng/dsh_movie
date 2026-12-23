@@ -14,6 +14,11 @@
  *                                     choice axis  -> ask-choice (numbered),
  *                                     open axis    -> ask-open.
  *
+ * One rung precedes the ladder: a card flagged `confirmBrief` (a turn just
+ * steered an already-outlined brief — an outline pick or a restyle of a picked
+ * outline) is echoed back for confirmation BEFORE anything commits, so the
+ * host sees the selected storyline rather than a bare manifest.
+ *
  * The commit's recommended execution mode rides the residual score: at/below
  * `auto` we recommend hands-off `auto`, otherwise `step` (ask each step) — the
  * host still has the final say through the existing plan gate.
@@ -36,6 +41,7 @@ export type RecommendedMode = 'auto' | 'step'
 /** One policy decision (a discriminated union the controller dispatches). */
 export type ClarifyAction =
   | { type: 'decline'; missing: RequiredModality[] }
+  | { type: 'confirm-brief' }
   | { type: 'draft-plan' }
   | { type: 'ask-choice'; questionId: string; options: string[] }
   | { type: 'ask-contrast'; questionId: string; options: [string, string] }
@@ -97,6 +103,9 @@ function storyQuestion(schema: FamilySchema): FamilyQuestion | undefined {
  */
 export function nextAction(input: PolicyInput): ClarifyAction {
   const { card, schema, score, moved, stillsAvailable } = input
+  // 0. A just-steered outlined brief is echoed back (selected outline + settled
+  //    preferences) for confirmation before anything commits.
+  if (card.confirmBrief === true) return { type: 'confirm-brief' }
   // 1. Confident enough: commit now.
   if (score <= schema.thresholds.commit) return { type: 'commit', recommendedMode: recommendedMode(score, schema) }
   // 2. Ask budget exhausted: commit with an honest assumption manifest.

@@ -97,15 +97,17 @@ function selectionChecks(): void {
 
   const outlined: BeliefCard = { ...storied, outlineCandidates: ['a -> b', 'c -> d'] }
   check('existing outlines suppress candidate-approaches', !selectLenses(lensContext(movie, outlined)).includes('candidate-approaches'), selectLenses(lensContext(movie, outlined)).join(','))
+  check('unpicked outlines add answer-interpretation without a pending ask', selectLenses(lensContext(movie, outlined)).includes('answer-interpretation'), selectLenses(lensContext(movie, outlined)).join(','))
 
   const constrained: BeliefCard = { ...storied, constraints: ['no dialogue'], outlineChoice: 0 }
   check('a constraint + plan candidate adds contradiction-check', selectLenses(lensContext(movie, constrained)).includes('contradiction-check'), selectLenses(lensContext(movie, constrained)).join(','))
+  check('a picked outline alone does not add answer-interpretation', !selectLenses(lensContext(movie, constrained)).includes('answer-interpretation'), selectLenses(lensContext(movie, constrained)).join(','))
 
   const midLoop: BeliefCard = { ...fresh, asksUsed: 1 }
   check('a mid-clarify loop (asksUsed>=1) adds the advisory uncertainty-scan', selectLenses(lensContext(movie, midLoop)).includes('uncertainty-scan'), selectLenses(lensContext(movie, midLoop)).join(','))
   check('a first-turn card does NOT add uncertainty-scan', !selectLenses(lensContext(movie, fresh)).includes('uncertainty-scan'))
 
-  const everything: LensContext = { status: 'clarifying', pendingAsk: true, storySettled: true, hasOutlines: false, hasConstraints: true, hasPlanCandidate: true, asksUsed: 2 }
+  const everything: LensContext = { status: 'clarifying', pendingAsk: true, storySettled: true, hasOutlines: false, outlinePicked: false, hasConstraints: true, hasPlanCandidate: true, asksUsed: 2 }
   check('selection is capped at MAX_ACTIVE_LENSES', selectLenses(everything).length <= MAX_ACTIVE_LENSES, `${selectLenses(everything).length}/${MAX_ACTIVE_LENSES}`)
   check('belief-extraction is always the first composed lens', selectLenses(everything)[0] === 'belief-extraction')
   check('lensContext maps card fields deterministically', (() => { const ctx = lensContext(movie, constrained); return ctx.status === 'clarifying' && ctx.storySettled && ctx.hasConstraints && ctx.hasPlanCandidate })())
@@ -197,7 +199,7 @@ function hintChecks(): void {
   check('a hint ADDS a lens the substate did not pick', selectLenses(baseCtx, ['contradiction-check']).join(',') === 'belief-extraction,contradiction-check', selectLenses(baseCtx, ['contradiction-check']).join(','))
   check('a hint never reorders (belief-extraction stays first)', selectLenses(baseCtx, ['uncertainty-scan'])[0] === 'belief-extraction')
   check('a hint cannot duplicate an already-selected lens', selectLenses({ ...baseCtx, pendingAsk: true }, ['answer-interpretation']).join(',') === 'belief-extraction,answer-interpretation')
-  const everything: LensContext = { status: 'clarifying', pendingAsk: true, storySettled: true, hasOutlines: false, hasConstraints: true, hasPlanCandidate: true, asksUsed: 2 }
+  const everything: LensContext = { status: 'clarifying', pendingAsk: true, storySettled: true, hasOutlines: false, outlinePicked: false, hasConstraints: true, hasPlanCandidate: true, asksUsed: 2 }
   check('a hint is still capped at MAX_ACTIVE_LENSES', selectLenses(everything, ['contradiction-check', 'uncertainty-scan']).length <= MAX_ACTIVE_LENSES, String(selectLenses(everything, ['contradiction-check', 'uncertainty-scan']).length))
 
   // The hint rides the schema into the composer (no explicit lens set).

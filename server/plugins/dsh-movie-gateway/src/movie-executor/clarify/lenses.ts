@@ -69,14 +69,14 @@ export const LENS_LIBRARY: readonly Lens[] = [
   {
     id: 'belief-extraction',
     move: '',
-    slots: ['reasoning', 'reasoningCompact', 'kind', 'family', 'axisUpdates', 'freeText', 'constraints', 'customOptions'],
+    slots: ['reasoning', 'reasoningCompact', 'kind', 'family', 'topic', 'axisUpdates', 'freeText', 'constraints', 'customOptions'],
     contractLines: [],
     authority: 'writes-card',
     allowsUntrusted: false,
   },
   {
     id: 'answer-interpretation',
-    move: 'A question is PENDING — read this message primarily as its answer: pick an option (or its number), restate verbatim text, or reject the proposal.',
+    move: 'Read this message as the answer to what the card waits on: a pending question (pick an option or its number, restate verbatim text, or reject the proposal), or an outline pick — the user may reference a drafted outline by number ("2"), by letter ("option B" = the 2nd candidate), or by describing its beats; map it to the 0-based "outlineChoice" index.',
     slots: ['outlineChoice'],
     contractLines: [],
     authority: 'writes-card',
@@ -123,6 +123,8 @@ export interface LensContext {
   readonly storySettled: boolean
   /** Whether outline candidates were already drafted. */
   readonly hasOutlines: boolean
+  /** Whether one of the drafted outlines is already picked. */
+  readonly outlinePicked: boolean
   /** Whether any hard constraint is on the card. */
   readonly hasConstraints: boolean
   /** Whether a plan/outline candidate exists to contradict-check against. */
@@ -139,7 +141,7 @@ export interface LensContext {
  */
 export function lensContext(schema: FamilySchema, card: BeliefCard | null): LensContext {
   if (card === null) {
-    return { status: 'no-card', pendingAsk: false, storySettled: false, hasOutlines: false, hasConstraints: false, hasPlanCandidate: false, asksUsed: 0 }
+    return { status: 'no-card', pendingAsk: false, storySettled: false, hasOutlines: false, outlinePicked: false, hasConstraints: false, hasPlanCandidate: false, asksUsed: 0 }
   }
   const storyQuestion = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')
   const storyText = storyQuestion === undefined ? (card.freeText['story'] ?? '') : (card.freeText[storyQuestion.id] ?? '')
@@ -148,6 +150,7 @@ export function lensContext(schema: FamilySchema, card: BeliefCard | null): Lens
     pendingAsk: card.pendingAsk !== '',
     storySettled: storyText.trim() !== '',
     hasOutlines: card.outlineCandidates.length > 0,
+    outlinePicked: card.outlineChoice >= 0,
     hasConstraints: card.constraints.length > 0,
     hasPlanCandidate: card.outlineChoice >= 0 || card.status === 'committed' || card.status === 'executing',
     asksUsed: card.asksUsed,
@@ -184,7 +187,9 @@ export function resolveLensHint(hint: readonly string[]): readonly LensId[] {
  */
 export function selectLenses(ctx: LensContext, hint: readonly string[] = []): readonly LensId[] {
   const active: LensId[] = ['belief-extraction']
-  if (ctx.pendingAsk) active.push('answer-interpretation')
+  // An unpicked outline packet is itself an open question: the pick may arrive
+  // phrased by number, letter, or description, with no pendingAsk on the card.
+  if (ctx.pendingAsk || (ctx.hasOutlines && !ctx.outlinePicked)) active.push('answer-interpretation')
   if (ctx.storySettled && !ctx.hasOutlines) active.push('candidate-approaches')
   if (ctx.status === 'clarifying' && ctx.asksUsed >= 1) active.push('uncertainty-scan')
   if (ctx.hasConstraints && ctx.hasPlanCandidate) active.push('contradiction-check')
@@ -370,13 +375,14 @@ export function composeBeliefPrompt(
   const jsonInner: string[] = [
     '  "reasoning": "<your step-by-step chain of thought — at most ~120 words>",',
     '  "reasoningCompact": "<ONE sentence (<= 25 words) user-facing summary of the reasoning above>",',
-    '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject",',
+    '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject" | "question",',
+    '  "topic": "<axis id or plan, only when kind=question>",',
     '  "family": "<family id, only when kind=goal and the message names a NEW goal>",',
     '  "axisUpdates": { "<questionId>": { "<option>": <weight 0..1> } },',
     '  "freeText": { "<questionId>": "<verbatim text the user stated>" },',
     '  "constraints": ["<each new hard constraint, verbatim>"],',
     '  "customOptions": { "<questionId>": ["<option label the user invented>"] },',
-    '  "outlineChoice": <0-based index when the user picks a drafted outline, else omit>',
+    '  "outlineChoice": <0-based index when the user picks a drafted outline (by number, letter, or description), else omit>',
     ...extra.flatMap((lens): string[] => [...lens.contractLines]),
   ]
 
@@ -398,7 +404,7 @@ export function composeBeliefPrompt(
     '{',
     ...jsonInner,
     '}',
-    'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=chatter otherwise.',
+    'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=question when the user asks YOU about the card (the story, one axis, or the plan) instead of moving the belief — set "topic" to the axis id or "plan" and leave axisUpdates/freeText/constraints/customOptions empty; kind=chatter otherwise.',
     'Use the weights to express confidence (1 = the user stated it outright). Do NOT invent information the message does not carry. Empty objects/arrays are fine.',
     ...(extraMoves.length > 0 ? ['', '## Also this turn', ...extraMoves] : []),
     ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write "reasoning" and "reasoningCompact" in ${language} (the user's chosen interface language), regardless of the language the message is written in; keep axis ids, option ids and any verbatim user text exactly as they are.`]),

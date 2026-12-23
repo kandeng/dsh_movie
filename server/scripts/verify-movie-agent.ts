@@ -42,6 +42,7 @@ import {
   type AgentNotifier,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/movie-agent.ts'
 import type { ClarifyLlm, ClarifyVerdict } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
+import { parseBeliefReply } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
 import { loadFamilySchemas, type FamilyRegistry, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
@@ -132,9 +133,12 @@ class FakeLlm implements ClarifyLlm {
   readonly calls: { prompt: string; label: string }[] = []
   belief = ''
   draft = ''
+  adapt = ''
   async clarifyTurn(prompt: string, label: string): Promise<string> {
     this.calls.push({ prompt, label })
-    return label === 'clarify-draft' ? this.draft : this.belief
+    if (label === 'clarify-draft') return this.draft
+    if (label === 'clarify-adapt') return this.adapt
+    return this.belief
   }
 }
 
@@ -274,6 +278,7 @@ async function run(): Promise<void> {
     await gateDelegation(harness)
     await gateApprove(harness)
     await gatePreempt(harness)
+    await briefConfirm(harness)
     await reviewFinish(harness)
     await graphLifecycle(harness)
     await checkpointReview(harness)
@@ -514,6 +519,10 @@ async function gatePreempt(h: Harness): Promise<void> {
   check('a suspended gate suppresses the heartbeat', gated.decision.action === 'silent', gated.decision.action)
   const running = evaluateAgent({ event: timerEv('!s8'), card: quiet, schema: h.movie, gate: null, verdict: null, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
   check('a genuinely running plan still heartbeats', running.decision.action === 'heartbeat', running.decision.action)
+  const questioned = evaluateAgent({ event: msg('what is the storyline?', '!s8'), card: committed, schema: h.movie, gate: 'awaiting-mode', verdict: { ...verdict, kind: 'question', topic: 'story', axisUpdates: {} }, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a user question at a mode gate earns a stateless card-info reply', questioned.decision.action === 'card-info' && questioned.card?.status === 'committed', questioned.decision.action)
+  const openQuestion = evaluateAgent({ event: msg('what style did I pick?', '!s8'), card: base, schema: h.movie, gate: null, verdict: { ...verdict, kind: 'question', topic: 'style', axisUpdates: {} }, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a user question outside a gate also earns card-info', openQuestion.decision.action === 'card-info', openQuestion.decision.action)
 
   h.reset()
   seedFilm(h, '!s8', instantiateCard(h.movie, 'a film', h.clock()))
@@ -525,6 +534,53 @@ async function gatePreempt(h: Harness): Promise<void> {
   const card = activeCard(h, '!s8')
   const styleAxis = card?.axes.find((axis): boolean => axis.questionId === 'style')
   check('the card reopens clarifying with the update folded', card !== null && card.status === 'clarifying' && (styleAxis?.probs['noir'] ?? 0) > 0, `${String(card?.status)} noir=${String(styleAxis?.probs['noir'])}`)
+
+  h.reset()
+  const outlined: BeliefCard = { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'committed', outlineCandidates: ['arrive -> survey -> vanish', 'open -> rise -> hold', 'dusk -> recall -> dawn'] }
+  seedFilm(h, '!s9', outlined)
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'question', topic: 'story' })
+  const info = await h.agent.submit(msg('what is the storyline?', '!s9'))
+  check('the question posts the outline packet and vetoes nothing', info.decision.action === 'card-info' && h.executor.gateDecisions.length === 0 && h.notifier.posts.some((post): boolean => post.includes('1. arrive -> survey -> vanish')), `${info.decision.action} posts=${h.notifier.posts.length}`)
+  check('an info reply leaves the card untouched', activeCard(h, '!s9')?.status === 'committed', String(activeCard(h, '!s9')?.status))
+}
+
+async function briefConfirm(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow: a phrased outline pick + restyle echoes the brief —\n')
+  const parsed = parseBeliefReply(JSON.stringify({ kind: 'answer', outlineChoice: 1, axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} }), h.movie)
+  check('the classifier verdict carries a phrased outline pick', parsed?.outlineChoice === 1, String(parsed?.outlineChoice))
+  const outlined: BeliefCard = {
+    ...instantiateCard(h.movie, 'a film', NOW),
+    status: 'committed',
+    outlineCandidates: ['arrive -> survey -> vanish', 'open -> rise -> hold', 'dusk -> recall -> dawn'],
+  }
+  const verdict: ClarifyVerdict = { kind: 'answer', outlineChoice: 1, axisUpdates: { style: { 'oil-painting': 1 } }, freeText: {}, constraints: [], customOptions: {}, fromUser: true }
+  const preempted = evaluateAgent({ event: msg('let us select option B but restyle it', '!s11'), card: outlined, schema: h.movie, gate: 'awaiting-mode', verdict, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a phrased pick at a mode gate preempts WITH the outline pick', preempted.decision.action === 'gate-preempt' && preempted.decision.update.outlineChoice === 1, preempted.decision.action)
+  const open = evaluateAgent({ event: msg('let us select option B but restyle it', '!s11'), card: { ...outlined, status: 'clarifying' }, schema: h.movie, gate: null, verdict, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a phrased pick outside a gate folds into a confirm-brief echo', open.decision.action === 'confirm-brief' && open.card?.outlineChoice === 1 && open.card?.confirmBrief === false, `${open.decision.action} pick=${String(open.card?.outlineChoice)}`)
+
+  h.reset()
+  seedFilm(h, '!s11', {
+    ...instantiateCard(h.movie, 'a film', h.clock()),
+    status: 'committed',
+    freeText: { story: 'the architectural beauty of Notre-Dame' },
+    outlineCandidates: ['arrive -> survey -> vanish', 'open -> rise -> hold', 'dusk -> recall -> dawn'],
+  })
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'answer', outlineChoice: 1, axisUpdates: { style: { 'oil-painting': 1 } }, freeText: {}, constraints: [], customOptions: {} })
+  h.llm.adapt = JSON.stringify({ outline: 'open -> rise -> hold, oiled' })
+  const turn = await h.agent.submit(msg('let us select option B but change its style to oil-painting', '!s11'))
+  check('the pick vetoes the parked plan once', h.executor.gateDecisions.length === 1 && h.executor.gateDecisions[0]!.decision.action === 'veto', JSON.stringify(h.executor.gateDecisions))
+  check('the echo quotes the ADAPTED selected outline', turn.decision.action === 'confirm-brief' && h.notifier.posts.some((post): boolean => post.includes('2. open -> rise -> hold, oiled')), `${turn.decision.action} posts=${h.notifier.posts.length}`)
+  check('the echo states the settled style', h.notifier.posts.some((post): boolean => post.includes('oil-painting')), JSON.stringify(h.notifier.posts))
+  check('nothing commits before the host confirms', h.executor.starts.length === 0 && h.committer.commits.length === 0, `${h.executor.starts.length}/${h.committer.commits.length}`)
+  const card = activeCard(h, '!s11')
+  check('the card keeps the adapted pick and clears the flag', card?.outlineChoice === 1 && card.confirmBrief === false && (card.outlineCandidates[1] ?? '') === 'open -> rise -> hold, oiled', `pick=${String(card?.outlineChoice)} flag=${String(card?.confirmBrief)}`)
+  h.executor.gate = null
+  h.llm.belief = JSON.stringify({ kind: 'approve' })
+  const approved = await h.agent.submit(msg('approve', '!s11'))
+  check('approve after the echo commits and starts the plan', h.executor.starts.length === 1, `${approved.decision.action} starts=${h.executor.starts.length}`)
 }
 
 async function reviewFinish(h: Harness): Promise<void> {

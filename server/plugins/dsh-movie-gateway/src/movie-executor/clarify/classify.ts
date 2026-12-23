@@ -35,7 +35,7 @@ export interface ClarifyLlm {
 }
 
 /** What kind of move the user's message makes. */
-export type VerdictKind = 'goal' | 'answer' | 'chatter' | 'approve' | 'reject'
+export type VerdictKind = 'goal' | 'answer' | 'chatter' | 'approve' | 'reject' | 'question'
 
 /** The validated classifier verdict (the `BeliefUpdate` superset). */
 export interface ClarifyVerdict {
@@ -43,6 +43,14 @@ export interface ClarifyVerdict {
   kind: VerdictKind
   /** Family hint when `kind === 'goal'` (the controller re-checks it). */
   family?: string | undefined
+  /** The card topic a `kind === 'question'` asks about (an axis id, or 'plan'). */
+  topic?: string | undefined
+  /**
+   * The drafted outline the user picked (0-based index into
+   * `card.outlineCandidates`), however they phrased it ("2", "option B", "the
+   * second one"). Absent when the message picks nothing.
+   */
+  outlineChoice?: number | undefined
   /** Per-axis probability updates (question id -> option -> weight). */
   axisUpdates: Record<string, Record<string, number>>
   /** Per-open-axis verbatim text updates (question id -> text). */
@@ -67,7 +75,7 @@ export interface ClarifyVerdict {
   reasoningCompact?: string | undefined
 }
 
-const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject']
+const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject', 'question']
 
 /**
  * Build the belief-update classifier prompt for one inbound message.
@@ -220,6 +228,14 @@ export function parseBeliefReply(reply: string, schema: FamilySchema): ClarifyVe
   const reasoningCompact = optStr(entry['reasoningCompact'])
   if (reasoning !== '') verdict.reasoning = reasoning
   if (reasoningCompact !== '') verdict.reasoningCompact = reasoningCompact
+  const topic = optStr(entry['topic'])
+  if (topic !== '') verdict.topic = topic
+  // Outline picks arrive phrased any way the user likes ("option B", "the
+  // second one"); the model resolves them to a 0-based index here.
+  const outlineChoice = entry['outlineChoice']
+  if (typeof outlineChoice === 'number' && Number.isFinite(outlineChoice) && outlineChoice >= 0) {
+    verdict.outlineChoice = Math.floor(outlineChoice)
+  }
   return verdict
 }
 
@@ -237,4 +253,56 @@ export function parseDraftReply(reply: string): string[] {
     .filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '')
     .map((entry): string => entry.trim())
     .slice(0, 3)
+}
+
+/**
+ * Build the outline-adaptation prompt (the confirm-brief action): rewrite ONLY
+ * the style-specific beats of the picked outline so its wording matches the
+ * settled visual preferences (e.g. a watercolor beat reworded for oil paint).
+ *
+ * Family-agnostic like {@link buildDraftPrompt}: the picked outline is quoted
+ * verbatim, every choice axis is surfaced by its current argmax, and the
+ * rewrite contract keeps the beat count/order and the " -> " separator.
+ * @param schema - the active family schema.
+ * @param card - the live card (must carry a picked outline candidate).
+ * @param locale - the room locale; pins the OUTPUT LANGUAGE of the rewrite.
+ * @returns the full prompt.
+ */
+export function buildOutlineAdaptPrompt(schema: FamilySchema, card: BeliefCard, locale?: string): string {
+  const language = locale === undefined ? undefined : botLanguageName(locale)
+  const picked = card.outlineCandidates[card.outlineChoice] ?? ''
+  const picks = schema.questions
+    .filter((question): boolean => question.kind === 'choice')
+    .map((question): string => {
+      const axis = axisOf(card, question.id)
+      const top = Object.entries(axis?.probs ?? {}).sort((a, b): number => b[1] - a[1])[0]?.[0] ?? ''
+      return top === '' ? '' : `- ${question.label}: ${top}`
+    })
+    .filter((line): boolean => line !== '')
+  return [
+    `You revise ONE drafted beat outline for the "${schema.displayName}" pipeline so its wording matches the settled visual preferences.`,
+    '',
+    '## Family guidance',
+    schema.guidance,
+    '',
+    `Outline (verbatim): ${JSON.stringify(picked)}`,
+    picks.length > 0 ? `Settled preferences:\n${picks.join('\n')}` : 'Settled preferences: none',
+    '',
+    'Rewrite ONLY the beats whose wording belongs to a different visual style or medium (e.g. a watercolor beat under an oil-painting style). Keep the same beat count, the same order, the same overall structure and the " -> " separator. Do not add, remove or reorder beats.',
+    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write the revised beats in ${language}; keep proper nouns and the " -> " separator exactly.`]),
+    'Reply with ONE JSON object and nothing else: { "outline": "<the revised outline on one line>" }',
+  ].join('\n')
+}
+
+/**
+ * Parse one outline-adaptation reply into a single outline string (never
+ * throws). Degrades to '' so the caller keeps the original outline verbatim.
+ * @param reply - the raw LLM reply.
+ * @returns the revised outline ('' when unusable).
+ */
+export function parseAdaptReply(reply: string): string {
+  const raw = extractJson(reply)
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return ''
+  const outline = (raw as Record<string, unknown>)['outline']
+  return typeof outline === 'string' ? outline.trim() : ''
 }

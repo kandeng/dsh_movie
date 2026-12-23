@@ -152,5 +152,7 @@
   "review": "审阅中",
   "done": "已完成",
   "declined": "已拒绝",
-  "stopped": "已停止"
+  "stopped": "已停止",
+  "Here is the storyline I will film — tell me if anything is wrong:": "以下是我要拍的故事线——有不对的地方请告诉我：",
+  "Reply approve to film this version, or tell me what to change.": "回复 approve 按这一版开拍，或告诉我要改什么。"
 }

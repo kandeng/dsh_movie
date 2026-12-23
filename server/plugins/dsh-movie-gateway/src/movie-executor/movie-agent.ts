@@ -68,7 +68,7 @@ import type { ActPolicy, PlanGateState, WorkspaceMemory } from './workspace-memo
 import type { BeliefCard, CardStatus } from './clarify/belief.ts'
 import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
 import type { ClarifyLlm, ClarifyVerdict } from './clarify/classify.ts'
-import { buildDraftPrompt, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
+import { buildDraftPrompt, buildOutlineAdaptPrompt, parseAdaptReply, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
 import type { AdvisorySkill } from './clarify/lenses.ts'
 import { beliefLenses, composeBeliefPrompt, formatCapabilityRecord, formatResearchRecord, selectAdvisoryCraft } from './clarify/lenses.ts'
 import type { UntrustedBlock } from './prompt-regions.ts'
@@ -294,6 +294,8 @@ export type AgentDecision =
   | { action: 'answer-question'; body: string }
   | { action: 'gate'; approve: boolean }
   | { action: 'gate-preempt'; update: BeliefUpdate }
+  | { action: 'card-info'; topic: string }
+  | { action: 'confirm-brief' }
   | { action: 'review-approve' }
   | { action: 'ask-choice'; questionId: string; options: string[]; outline: boolean; reason: string }
   | { action: 'ask-contrast'; questionId: string; options: [string, string] }
@@ -375,6 +377,18 @@ function withPendingAsk(
 function advance(card: BeliefCard, schema: FamilySchema, update: BeliefUpdate, stillsAvailable: boolean, now: number): AgentEvaluation {
   const prevScore = card.lastScore
   let next = applyUpdate(card, schema, update, now)
+  // Steering an already-outlined brief (a restyle / custom option / text /
+  // constraint on top of a picked outline, or arriving together with the pick)
+  // earns a confirm echo before commit: the host must SEE the selected
+  // storyline, not just a manifest bullet. A PURE pick (no other movement)
+  // keeps riding the normal ladder (the next axis ask / contrast pair).
+  const carriesMovement =
+    Object.keys(update.axisUpdates).length > 0 ||
+    Object.keys(update.customOptions).length > 0 ||
+    Object.keys(update.freeText).length > 0 ||
+    update.constraints.length > 0
+  const steering = next.outlineChoice >= 0 && carriesMovement
+  if (steering) next = { ...next, confirmBrief: true }
   // A resolved ask clears the pending prompt regardless of the next action.
   next = { ...next, pendingAsk: '', pendingKind: 'none', pendingOptions: [] }
   const score = confusionScore(next, schema)
@@ -405,6 +419,13 @@ function mapAction(card: BeliefCard, action: ClarifyAction, now: number): AgentE
       const next = withPendingAsk(card, action.questionId, 'none', [], now)
       return { decision: { action: 'ask-open', questionId: action.questionId, reason: 'ask-open' }, card: next }
     }
+    case 'confirm-brief':
+      // One-shot flag: the echo is posted once, then the card waits for the
+      // host's approve/change with no pending ask (silence = wait, not nag).
+      return {
+        decision: { action: 'confirm-brief' },
+        card: { ...card, confirmBrief: false, pendingAsk: '', pendingKind: 'none', pendingOptions: [], nudges: 0, lastNudgeAt: now, updatedAt: now },
+      }
     case 'draft-plan':
       return { decision: { action: 'draft-plan' }, card }
     case 'commit':
@@ -465,11 +486,16 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
             constraints: verdict.constraints,
             customOptions: verdict.customOptions,
             fromUser: verdict.fromUser,
+            ...(verdict.outlineChoice !== undefined ? { outlineChoice: verdict.outlineChoice } : {}),
           }
           return { decision: { action: 'gate-preempt', update }, card: reopened }
         }
         return { decision: { action: 'gate', approve: false }, card: reopened }
       }
+      // A user QUESTION about the card (story / an axis / the plan) is neither a
+      // gate answer nor chatter: answer it from the card WITHOUT touching the
+      // suspended plan or the belief (info replies never mutate state).
+      if (verdict?.kind === 'question') return { decision: { action: 'card-info', topic: verdict.topic ?? '' }, card }
       return { decision: { action: 'silent' }, card }
     }
     if (card === null) return { decision: { action: 'silent' }, card }
@@ -495,6 +521,7 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
         const asked = withPendingAsk({ ...reopen, asksUsed: reopen.asksUsed }, 'story', 'none', [], now)
         return { decision: { action: 'ask-open', questionId: 'story', reason: 'review-reopen' }, card: asked }
       }
+      if (verdict?.kind === 'question') return { decision: { action: 'card-info', topic: verdict.topic ?? '' }, card }
       return { decision: { action: 'silent' }, card }
     }
 
@@ -511,15 +538,18 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
       return advance(card, schema, update, input.stillsAvailable, now)
     }
 
-    // Rule 2b: fold the classifier verdict in (chatter / null -> silent).
+    // Rule 2b: fold the classifier verdict in (chatter / null -> silent); a
+    // user QUESTION about the card earns a stateless info reply instead.
     const verdict = input.verdict
     if (verdict === null || verdict.kind === 'chatter') return { decision: { action: 'silent' }, card }
+    if (verdict.kind === 'question') return { decision: { action: 'card-info', topic: verdict.topic ?? '' }, card }
     const update: BeliefUpdate = {
       axisUpdates: verdict.axisUpdates,
       freeText: verdict.freeText,
       constraints: verdict.constraints,
       customOptions: verdict.customOptions,
       fromUser: verdict.fromUser,
+      ...(verdict.outlineChoice !== undefined ? { outlineChoice: verdict.outlineChoice } : {}),
     }
     return advance(card, schema, update, input.stillsAvailable, now)
   }
@@ -943,6 +973,22 @@ export class MovieAgent {
   /* ------------------------------------------------------------------------ */
 
   /**
+   * One bounded LLM round-trip rewriting ONLY the style-specific beats of the
+   * picked outline so the echoed storyline matches the settled preferences (a
+   * watercolor beat under an oil-painting style reads wrong). Degrade-safe:
+   * any failure keeps the drafted outline verbatim.
+   */
+  private async adaptOutline(roomId: string, card: BeliefCard, schema: FamilySchema, locale: string): Promise<string> {
+    try {
+      const reply = await this.deps.llm.clarifyTurn(buildOutlineAdaptPrompt(schema, card, locale), 'clarify-adapt', roomId)
+      return parseAdaptReply(reply)
+    } catch (error) {
+      console.log(`[movie-agent] outline adapt degraded: ${String(error)}`)
+      return ''
+    }
+  }
+
+  /**
    * Dispatch ONE decision's effects, persist the resulting card, and build the
    * gateway-compatible transition. Every effect failure is caught + logged.
    */
@@ -980,6 +1026,32 @@ export class MovieAgent {
         }
         const folded = advance(card, schema, decision.update, this.deps.stills !== undefined && this.deps.notifier.postMedia !== undefined, now)
         return this.dispatch(roomId, filmId, senderId, folded.decision, folded.card, schema, _checkpoints, locale, now)
+      }
+      case 'card-info': {
+        // Stateless info reply: persist the card unchanged and post the
+        // asked-for slice of the belief (outline packet / axis echo / full
+        // brief) so a question about the card never reads as silence.
+        if (card === null || schema === null) return this.transition(roomId, filmId, 'silent', card)
+        this.save(roomId, filmId, card)
+        await this.say(roomId, render.renderCardInfo(card, schema, decision.topic, locale))
+        return this.transition(roomId, filmId, 'card-info', card)
+      }
+      case 'confirm-brief': {
+        // Echo the SELECTED storyline (adapted to the settled preferences) and
+        // wait for the host's approve/change before anything commits.
+        if (card === null || schema === null) return this.transition(roomId, filmId, 'silent', card)
+        let live = card
+        if (card.outlineChoice >= 0 && card.outlineChoice < card.outlineCandidates.length) {
+          const adapted = await this.adaptOutline(roomId, card, schema, locale)
+          if (adapted !== '') {
+            const candidates = card.outlineCandidates.slice()
+            candidates[card.outlineChoice] = adapted
+            live = { ...card, outlineCandidates: candidates }
+          }
+        }
+        this.save(roomId, filmId, live)
+        await this.say(roomId, render.renderBriefConfirm(live, schema, locale))
+        return this.transition(roomId, filmId, 'confirm-brief', live)
       }
       case 'review-approve':
         if (card !== null) this.save(roomId, filmId, card)

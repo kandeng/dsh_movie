@@ -96,6 +96,13 @@ export interface BeliefCard {
    * additive so pre-unification `clarify.json` cards stay loadable (absent = 0).
    */
   replanCount?: number | undefined
+  /**
+   * Echo the selected outline back for confirmation before committing. Set by
+   * the policy when a turn steers an already-outlined brief (an outline pick or
+   * a restyle of a picked outline); cleared once the echo is posted. Optional
+   * and additive so older cards stay loadable (absent = false).
+   */
+  confirmBrief?: boolean | undefined
 }
 
 /** A validated classifier verdict folded into the card. */
