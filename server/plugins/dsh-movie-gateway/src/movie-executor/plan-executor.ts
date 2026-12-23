@@ -34,6 +34,7 @@ import type { WorkspaceStore } from '../workspace-store.ts'
 import type { CanvasScriptAgent } from '../canvas-agent.ts'
 import { workflowToPrompt } from './workflow-to-prompt.ts'
 import { t } from './bot-i18n.ts'
+import { diagnoseFailure } from './clarify/diagnose.ts'
 import { defaultPlaybook, playbookLine } from './playbook.ts'
 import type { RoomNotifier } from './room-notifier.ts'
 import type {
@@ -598,7 +599,12 @@ export class PlanExecutor {
     this.deps.memory.writePlan(roomId, filmId, fresh)
     if (!ok) {
       this.deps.memory.appendConclusion(roomId, `Plan step ${index + 1} (${step.kind}) failed: ${note}`)
-      await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Step {0} ({1}) failed: {2}. Stopping the plan "{3}".', index + 1, step.kind, note, fresh.goal))
+      const locale = this.roomLocale(roomId)
+      const diag = diagnoseFailure(note)
+      await this.deps.notifier.postText(
+        roomId,
+        `${t(locale, 'Step {0} ({1}) failed: {2}. Stopping the plan "{3}".', index + 1, step.kind, note, fresh.goal)}\n${t(locale, diag.cause)}\n${t(locale, diag.fix)}`,
+      )
       this.deps.memory.clearPlan(roomId, filmId)
     }
     return ok

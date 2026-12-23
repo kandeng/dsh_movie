@@ -97,6 +97,12 @@ export interface BeliefCard {
    */
   replanCount?: number | undefined
   /**
+   * The most recent execution failure (node label, raw message, timestamp), so
+   * a follow-up "why did it fail?" question can be answered from the card.
+   * Optional and additive so older cards stay loadable (absent = no failure).
+   */
+  lastFailure?: { nodeLabel: string; message: string; at: number } | undefined
+  /**
    * Echo the selected outline back for confirmation before committing. Set by
    * the policy when a turn steers an already-outlined brief (an outline pick or
    * a restyle of a picked outline); cleared once the echo is posted. Optional

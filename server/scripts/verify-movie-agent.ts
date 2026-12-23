@@ -44,6 +44,8 @@ import {
 import type { ClarifyLlm, ClarifyVerdict } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { parseBeliefReply } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
+import { diagnoseFailure } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/diagnose.ts'
+import { renderNodeError, renderRunError } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/render.ts'
 import { loadFamilySchemas, type FamilyRegistry, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
 import { createFilmStore, type FilmStore } from '../plugins/dsh-movie-gateway/src/movie-executor/film-store.ts'
@@ -281,6 +283,7 @@ async function run(): Promise<void> {
     await briefConfirm(harness)
     await reviewFinish(harness)
     await graphLifecycle(harness)
+    await failureDiagnosis(harness)
     await checkpointReview(harness)
     await replanBounded(harness)
     await silenceLadder(harness)
@@ -543,6 +546,15 @@ async function gatePreempt(h: Harness): Promise<void> {
   const info = await h.agent.submit(msg('what is the storyline?', '!s9'))
   check('the question posts the outline packet and vetoes nothing', info.decision.action === 'card-info' && h.executor.gateDecisions.length === 0 && h.notifier.posts.some((post): boolean => post.includes('1. arrive -> survey -> vanish')), `${info.decision.action} posts=${h.notifier.posts.length}`)
   check('an info reply leaves the card untouched', activeCard(h, '!s9')?.status === 'committed', String(activeCard(h, '!s9')?.status))
+  check('the info reply closes with the next-intent tail', h.notifier.posts.some((post): boolean => post.includes('Next: I will keep waiting for your approval')), JSON.stringify(h.notifier.posts))
+
+  h.reset()
+  seedFilm(h, '!s12', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'committed' })
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'question', topic: 'plan' })
+  const stepped = await h.agent.submit(msg('step', '!s12'))
+  const gateCall = h.executor.gateDecisions[0]?.decision as { action: string; choice?: string } | undefined
+  check('a bare mode token approves the gate deterministically', stepped.decision.action === 'gate-approve' && gateCall?.action === 'approve' && gateCall?.choice === 'step', JSON.stringify(h.executor.gateDecisions))
 }
 
 async function briefConfirm(h: Harness): Promise<void> {
@@ -611,6 +623,29 @@ async function graphLifecycle(h: Harness): Promise<void> {
   const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9b', f9b))
   check('run-success on an executing card finishes it', okTurn.decision.action === 'finish' && h.store.load('!s9b', f9b)?.status === 'done', JSON.stringify(h.store.load('!s9b', f9b)?.status))
   check('the dialogue phase maps to done', okTurn.dialogue.phase === 'done')
+}
+
+async function failureDiagnosis(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): a failure reports its root cause + suggested fix —\n')
+  const raw = 'video generation failed: Output data is suspected of being involved in IP infringement'
+  const ip = diagnoseFailure(raw)
+  check('the IP-infringement signature matches the content-guard rule', ip.matched && ip.cause.includes('content guard'), JSON.stringify(ip))
+  check('an unknown error degrades to the generic pair', diagnoseFailure('zzz totally unknown zzz').matched === false, 'matched=true')
+  const nodeErr = renderNodeError('VideoGenerator', raw, 'en')
+  check('renderNodeError carries root cause + fix lines', nodeErr.includes('Root cause:') && nodeErr.includes('Suggested fix:'), nodeErr)
+  check('renderRunError carries root cause + fix lines', renderRunError('timeout while rendering', 'en').includes('Root cause:'), renderRunError('timeout while rendering', 'en'))
+
+  h.reset()
+  const fd = seedFilm(h, '!fd', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  const errTurn = await h.agent.submit(graphEv({ type: 'node-error', nodeId: '5', classType: 'VideoGenerator', message: raw }, '!fd', fd))
+  const card = h.store.load('!fd', fd)
+  check('a node-error stores lastFailure on the card', errTurn.decision.action === 'node-error' && card?.lastFailure?.nodeLabel === 'VideoGenerator' && (card.lastFailure?.message ?? '').includes('IP infringement'), JSON.stringify(card?.lastFailure))
+  check('the node-error post carries root cause + fix', h.notifier.posts.some((p): boolean => p.includes('content guard') && p.includes('Suggested fix:')), JSON.stringify(h.notifier.posts))
+
+  h.notifier.posts.length = 0
+  h.llm.belief = JSON.stringify({ kind: 'question', topic: 'failure' })
+  const ask = await h.agent.submit(msg('What is the root cause of the failure?', '!fd'))
+  check('a failure question earns a card-info diagnosis', ask.decision.action === 'card-info' && h.notifier.posts.some((p): boolean => p.includes('content guard') && p.includes('IP infringement')), JSON.stringify({ d: ask.decision, posts: h.notifier.posts }))
 }
 
 async function checkpointReview(h: Harness): Promise<void> {

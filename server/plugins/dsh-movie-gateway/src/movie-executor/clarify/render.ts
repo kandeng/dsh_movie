@@ -18,6 +18,7 @@ import { t } from '../bot-i18n.ts'
 import { defaultPlaybook, playbookLine } from '../playbook.ts'
 import type { BeliefCard, CommitResult } from './belief.ts'
 import { commitAnswers } from './belief.ts'
+import { diagnoseFailure } from './diagnose.ts'
 import type { FamilySchema, RequiredModality } from './family-schema.ts'
 import { optionsOf } from './policy.ts'
 
@@ -278,27 +279,44 @@ export function renderDone(locale: string): string {
   )
 }
 
+/**
+ * The two localized diagnosis lines (root cause + suggested fix) for one raw
+ * failure message. Appended to every failure report so the host always learns
+ * WHY a step failed and WHAT to do about it, not just the raw error string.
+ * @param message - the raw error string from the runner / node.
+ * @param locale - the room locale.
+ * @returns the two-line diagnosis.
+ */
+export function renderFailureDiagnosis(message: string, locale: string): string {
+  const diag = diagnoseFailure(message)
+  return `${t(locale, diag.cause)}\n${t(locale, diag.fix)}`
+}
+
 /** The node-error report line (mirrors the classic controller's recovery voice). */
 export function renderNodeError(nodeLabel: string, message: string, locale: string): string {
-  return playbookLine(
-    defaultPlaybook(),
-    'executing',
-    'node-error',
-    locale,
-    [nodeLabel, message],
-    t(locale, 'Something went wrong while making "{0}" ({1}). I will pick it back up — tell me if you want changes.', nodeLabel, message),
+  return (
+    playbookLine(
+      defaultPlaybook(),
+      'executing',
+      'node-error',
+      locale,
+      [nodeLabel, message],
+      t(locale, 'Something went wrong while making "{0}" ({1}). I will pick it back up — tell me if you want changes.', nodeLabel, message),
+    ) + `\n${renderFailureDiagnosis(message, locale)}`
   )
 }
 
 /** The run-error report line. */
 export function renderRunError(message: string, locale: string): string {
-  return playbookLine(
-    defaultPlaybook(),
-    'executing',
-    'run-error',
-    locale,
-    [message],
-    t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message),
+  return (
+    playbookLine(
+      defaultPlaybook(),
+      'executing',
+      'run-error',
+      locale,
+      [message],
+      t(locale, 'The run stopped: {0}. Ask me to try again when you are ready.', message),
+    ) + `\n${renderFailureDiagnosis(message, locale)}`
   )
 }
 
@@ -316,6 +334,14 @@ export function renderRunError(message: string, locale: string): string {
  * @returns the reply text.
  */
 export function renderCardInfo(card: BeliefCard, schema: FamilySchema, topic: string, locale: string): string {
+  if (topic === 'failure' || topic === 'error') {
+    const fail = card.lastFailure
+    if (fail === undefined) return t(locale, 'I have no failure recorded — every step so far succeeded.')
+    const head = fail.nodeLabel === ''
+      ? t(locale, 'The last run failed:')
+      : t(locale, 'The last failure was in "{0}":', fail.nodeLabel)
+    return `${head}\n${fail.message}\n${renderFailureDiagnosis(fail.message, locale)}`
+  }
   if (topic === 'story') {
     if (card.outlineCandidates.length > 0) return renderOutlinePacket(card.outlineCandidates, locale)
     const storyQuestion = schema.questions.find((question): boolean => question.kind === 'open' && question.slot === 'story')
@@ -371,4 +397,28 @@ export function renderBriefConfirm(card: BeliefCard, schema: FamilySchema, local
   }
   lines.push(t(locale, 'Reply approve to film this version, or tell me what to change.'))
   return lines.join('\n')
+}
+
+/**
+ * The next-intent tail: EVERY dead-end reply closes by telling the host what
+ * the agent will do next (and, where the state waits on the host, asking for
+ * the go-ahead). A reply that ends in silence reads as a stuck bot; a reply
+ * that names its next move never does. Pure + localized like every other
+ * render function.
+ * @param card - the live card (null = no tail).
+ * @param gate - the plan gate state coupled to the card.
+ * @param locale - the room locale.
+ * @returns the tail line ('' when the state needs no tail).
+ */
+export function renderNextIntent(card: BeliefCard | null, gate: string | null, locale: string): string {
+  if (card === null) return ''
+  if (card.status === 'declined' || card.status === 'stopped') return ''
+  if (card.status === 'done') return t(locale, 'Nothing is pending — a new goal starts a new film.')
+  if (gate === 'awaiting-mode') return t(locale, 'Next: I will keep waiting for your approval of the plan (reply auto or step).')
+  if (gate === 'awaiting-step') return t(locale, 'Next: I will pause before each step and wait for your go-ahead.')
+  if (gate === 'awaiting-answer') return t(locale, 'Next: I will wait for your answer to the plan question above.')
+  if (card.status === 'review') return t(locale, 'Next: I will wait for your review of the last step.')
+  if (card.status === 'executing') return t(locale, 'Next: I will run the plan and report progress here; interrupt me any time.')
+  if (card.pendingAsk !== '') return t(locale, 'Next: I will wait for your reply to the question above.')
+  return t(locale, 'Next: I will keep shaping the brief from your messages; say approve when it reads right.')
 }

@@ -292,7 +292,7 @@ function bump(map: Record<string, number>, key: string): void {
 export type AgentDecision =
   | { action: 'silent' }
   | { action: 'answer-question'; body: string }
-  | { action: 'gate'; approve: boolean }
+  | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step' }
   | { action: 'gate-preempt'; update: BeliefUpdate }
   | { action: 'card-info'; topic: string }
   | { action: 'confirm-brief' }
@@ -471,6 +471,14 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
     // is folded so the agent ANSWERS the new instruction instead of silently
     // waiting for a mode token (a swallowed update reads as a stuck bot).
     if (gate === 'awaiting-mode' || gate === 'awaiting-step') {
+      // Deterministic mode tokens: the gate's OWN vocabulary ("auto"/"step")
+      // never rides the classifier — a bare "step" reads to the model as
+      // chatter or a question about the plan, which dead-ends an approved
+      // plan behind a brief dump instead of starting it.
+      if (gate === 'awaiting-mode') {
+        const token = event.body.trim().toLowerCase()
+        if (token === 'auto' || token === 'step') return { decision: { action: 'gate', approve: true, choice: token }, card }
+      }
       const verdict = input.verdict
       if (verdict?.kind === 'approve') return { decision: { action: 'gate', approve: true }, card }
       if (verdict?.kind === 'reject') {
@@ -560,18 +568,18 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
     const graph: GraphEvent = event.event
 
     if (graph.type === 'node-error') {
-      const next: BeliefCard = { ...card, status: 'review', pendingReview: graph.nodeId, lastProgressAt: now, lastNudgeAt: now, updatedAt: now }
+      const next: BeliefCard = { ...card, status: 'review', pendingReview: graph.nodeId, lastProgressAt: now, lastNudgeAt: now, updatedAt: now, lastFailure: { nodeLabel: graph.classType ?? graph.nodeId, message: graph.message, at: now } }
       return { decision: { action: 'node-error', nodeId: graph.nodeId, ...(graph.classType === undefined ? {} : { classType: graph.classType }), message: graph.message }, card: next }
     }
     if (graph.type === 'run-error') {
       const replans = card.replanCount ?? 0
       if (replans >= MAX_AGENT_REPLANS) {
-        const next: BeliefCard = { ...card, status: 'review', pendingReview: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now }
+        const next: BeliefCard = { ...card, status: 'review', pendingReview: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now, lastFailure: { nodeLabel: '', message: graph.message, at: now } }
         return { decision: { action: 'replan-exhausted', message: graph.message }, card: next }
       }
       // Bounded autonomous replan: reopen the card to THINKING (clarifying) so
       // the next turn re-triages the belief against the failed observation.
-      const next: BeliefCard = { ...card, status: 'clarifying', pendingReview: '', replanCount: replans + 1, lastProgressAt: now, lastNudgeAt: now, updatedAt: now }
+      const next: BeliefCard = { ...card, status: 'clarifying', pendingReview: '', replanCount: replans + 1, lastProgressAt: now, lastNudgeAt: now, updatedAt: now, lastFailure: { nodeLabel: '', message: graph.message, at: now } }
       return { decision: { action: 'run-error', message: graph.message }, card: next }
     }
     if (graph.type === 'node-complete') {
@@ -973,6 +981,18 @@ export class MovieAgent {
   /* ------------------------------------------------------------------------ */
 
   /**
+   * Post one line PLUS the localized next-intent tail, so a dead-end reply
+   * (info echo, heartbeat, all-done) never ends in silence: the host always
+   * sees what the agent will do next and, where the state waits on them, what
+   * to reply. Ask/manifest/echo replies already close with their own question
+   * and keep using the plain {@link say}.
+   */
+  private async sayWithIntent(roomId: string, filmId: string, card: BeliefCard | null, locale: string, body: string): Promise<void> {
+    const tail = render.renderNextIntent(card, this.deps.executor.pendingGate(roomId, filmId), locale)
+    await this.say(roomId, tail === '' ? body : `${body}\n${tail}`)
+  }
+
+  /**
    * One bounded LLM round-trip rewriting ONLY the style-specific beats of the
    * picked outline so the echoed storyline matches the settled preferences (a
    * watercolor beat under an oil-painting style reads wrong). Degrade-safe:
@@ -1012,7 +1032,12 @@ export class MovieAgent {
         await this.deps.executor.answerQuestion(roomId, filmId, senderId, decision.body)
         return this.transition(roomId, filmId, 'answer-question', card)
       case 'gate':
-        await this.deps.executor.onGateDecision(roomId, filmId, senderId, decision.approve ? { action: 'approve' } : { action: 'veto' })
+        await this.deps.executor.onGateDecision(
+          roomId,
+          filmId,
+          senderId,
+          decision.approve ? { action: 'approve', ...(decision.choice !== undefined ? { choice: decision.choice } : {}) } : { action: 'veto' },
+        )
         if (card !== null) this.save(roomId, filmId, card)
         return this.transition(roomId, filmId, decision.approve ? 'gate-approve' : 'gate-veto', card)
       case 'gate-preempt': {
@@ -1033,7 +1058,7 @@ export class MovieAgent {
         // brief) so a question about the card never reads as silence.
         if (card === null || schema === null) return this.transition(roomId, filmId, 'silent', card)
         this.save(roomId, filmId, card)
-        await this.say(roomId, render.renderCardInfo(card, schema, decision.topic, locale))
+        await this.sayWithIntent(roomId, filmId, card, locale, render.renderCardInfo(card, schema, decision.topic, locale))
         return this.transition(roomId, filmId, 'card-info', card)
       }
       case 'confirm-brief': {
@@ -1055,7 +1080,7 @@ export class MovieAgent {
       }
       case 'review-approve':
         if (card !== null) this.save(roomId, filmId, card)
-        await this.say(roomId, render.renderDone(locale))
+        await this.sayWithIntent(roomId, filmId, card, locale, render.renderDone(locale))
         return this.transition(roomId, filmId, 'finish', card)
       case 'ask-choice': {
         if (card !== null) this.save(roomId, filmId, card)
@@ -1111,11 +1136,11 @@ export class MovieAgent {
       }
       case 'finish':
         if (card !== null) this.save(roomId, filmId, card)
-        await this.say(roomId, render.renderDone(locale))
+        await this.sayWithIntent(roomId, filmId, card, locale, render.renderDone(locale))
         return this.transition(roomId, filmId, 'finish', card)
       case 'heartbeat':
         if (card !== null) this.save(roomId, filmId, card)
-        await this.say(roomId, render.renderHeartbeat(locale))
+        await this.sayWithIntent(roomId, filmId, card, locale, render.renderHeartbeat(locale))
         return this.transition(roomId, filmId, 'heartbeat', card)
       case 'nudge':
         if (card !== null) this.save(roomId, filmId, card)
