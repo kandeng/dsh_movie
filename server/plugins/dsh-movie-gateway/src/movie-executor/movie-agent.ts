@@ -293,6 +293,7 @@ export type AgentDecision =
   | { action: 'silent' }
   | { action: 'answer-question'; body: string }
   | { action: 'gate'; approve: boolean }
+  | { action: 'gate-preempt'; update: BeliefUpdate }
   | { action: 'review-approve' }
   | { action: 'ask-choice'; questionId: string; options: string[]; outline: boolean; reason: string }
   | { action: 'ask-contrast'; questionId: string; options: [string, string] }
@@ -420,7 +421,8 @@ function mapAction(card: BeliefCard, action: ClarifyAction, now: number): AgentE
  * `scripts/verify-movie-agent.ts` asserts every rung against it.
  *
  * Message source: (1) a plan `ask` gate absorbs the body (delegate); (1a) a host
- * mode/step gate absorbs an approve/reject; (1b) a checkpoint review absorbs an
+ * mode/step gate absorbs an approve/reject while a belief answer/goal PREEMPTS
+ * it (veto the parked plan + reopen + fold); (1b) a checkpoint review absorbs an
  * approve/reject; (2) a bare-number reply or the classifier verdict folds into
  * the belief card, re-scores, and runs the policy ladder (commit / draft-plan /
  * ask-choice / ask-contrast / ask-open / decline / silent). Graph source: (3) a
@@ -443,12 +445,30 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
     }
     // Rule 1a: a host mode/step gate absorbs an approve/reject; a veto reopens
     // the card so the host can steer the clarification again (D6 authority).
+    // An updated task / belief answer PREEMPTS the suspended gate the same way:
+    // the parked plan is vetoed, the card reopens to clarifying, and the update
+    // is folded so the agent ANSWERS the new instruction instead of silently
+    // waiting for a mode token (a swallowed update reads as a stuck bot).
     if (gate === 'awaiting-mode' || gate === 'awaiting-step') {
       const verdict = input.verdict
       if (verdict?.kind === 'approve') return { decision: { action: 'gate', approve: true }, card }
       if (verdict?.kind === 'reject') {
         const next = card === null ? null : { ...card, status: 'clarifying' as const, pendingAsk: '', lastNudgeAt: now, updatedAt: now }
         return { decision: { action: 'gate', approve: false }, card: next }
+      }
+      if (verdict !== null && (verdict.kind === 'answer' || verdict.kind === 'goal')) {
+        const reopened = card === null ? null : { ...card, status: 'clarifying' as const, pendingAsk: '', pendingReview: '', lastNudgeAt: now, updatedAt: now }
+        if (reopened !== null && input.schema !== null) {
+          const update: BeliefUpdate = {
+            axisUpdates: verdict.axisUpdates,
+            freeText: verdict.freeText,
+            constraints: verdict.constraints,
+            customOptions: verdict.customOptions,
+            fromUser: verdict.fromUser,
+          }
+          return { decision: { action: 'gate-preempt', update }, card: reopened }
+        }
+        return { decision: { action: 'gate', approve: false }, card: reopened }
       }
       return { decision: { action: 'silent' }, card }
     }
@@ -553,7 +573,10 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
   /* --- Source: TIMER (proactive sweeps) --- */
   if (card === null) return { decision: { action: 'silent' }, card }
   // Rule 8: a committed/executing run that went quiet earns one heartbeat line.
-  if ((card.status === 'committed' || card.status === 'executing') && now - card.lastProgressAt >= HEARTBEAT_MS && now - card.lastNudgeAt >= HEARTBEAT_MS) {
+  // A SUSPENDED gate (awaiting-mode/step/answer) is waiting on the HOST, not
+  // working: a "still processing" line there would be a lie that reads as a
+  // stuck bot, so the heartbeat stays silent until the gate resolves.
+  if (gate === null && (card.status === 'committed' || card.status === 'executing') && now - card.lastProgressAt >= HEARTBEAT_MS && now - card.lastNudgeAt >= HEARTBEAT_MS) {
     return { decision: { action: 'heartbeat' }, card: { ...card, lastNudgeAt: now, updatedAt: now } }
   }
   // Rule 9: a stalled clarification ask climbs the silence nudge ladder.
@@ -946,6 +969,18 @@ export class MovieAgent {
         await this.deps.executor.onGateDecision(roomId, filmId, senderId, decision.approve ? { action: 'approve' } : { action: 'veto' })
         if (card !== null) this.save(roomId, filmId, card)
         return this.transition(roomId, filmId, decision.approve ? 'gate-approve' : 'gate-veto', card)
+      case 'gate-preempt': {
+        // Veto the suspended plan, then fold the preempting update and dispatch
+        // the resulting clarify decision (manifest / ask / commit) in the SAME
+        // turn so the host's new instruction always earns an answer.
+        await this.deps.executor.onGateDecision(roomId, filmId, senderId, { action: 'veto' })
+        if (card === null || schema === null) {
+          if (card !== null) this.save(roomId, filmId, card)
+          return this.transition(roomId, filmId, 'gate-veto', card)
+        }
+        const folded = advance(card, schema, decision.update, this.deps.stills !== undefined && this.deps.notifier.postMedia !== undefined, now)
+        return this.dispatch(roomId, filmId, senderId, folded.decision, folded.card, schema, _checkpoints, locale, now)
+      }
       case 'review-approve':
         if (card !== null) this.save(roomId, filmId, card)
         await this.say(roomId, render.renderDone(locale))

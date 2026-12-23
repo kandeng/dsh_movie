@@ -38,9 +38,10 @@ import {
   agentMetrics,
   agentPhase,
   agentSubphase,
+  evaluateAgent,
   type AgentNotifier,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/movie-agent.ts'
-import type { ClarifyLlm } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
+import type { ClarifyLlm, ClarifyVerdict } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
 import { loadFamilySchemas, type FamilyRegistry, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import { createClarifyStore, type ClarifyStore } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/store.ts'
@@ -272,6 +273,7 @@ async function run(): Promise<void> {
     await envelopeDecline(harness)
     await gateDelegation(harness)
     await gateApprove(harness)
+    await gatePreempt(harness)
     await reviewFinish(harness)
     await graphLifecycle(harness)
     await checkpointReview(harness)
@@ -489,6 +491,40 @@ async function gateApprove(h: Harness): Promise<void> {
   h.llm.belief = JSON.stringify({ kind: 'approve' })
   const turn = await h.agent.submit(msg('yes go', '!s7'))
   check('approve at a host gate calls onGateDecision(approve) as the user', turn.decision.action === 'gate-approve' && h.executor.gateDecisions.length === 1 && h.executor.gateDecisions[0]!.decision.action === 'approve' && h.executor.gateDecisions[0]!.senderId === USER, JSON.stringify(h.executor.gateDecisions))
+}
+
+async function gatePreempt(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow: an updated task at a host gate preempts it —\n')
+  const base = instantiateCard(h.movie, 'a film', NOW)
+  const committed: BeliefCard = { ...base, status: 'committed' }
+  const verdict: ClarifyVerdict = {
+    kind: 'answer',
+    axisUpdates: { style: { noir: 1 } },
+    freeText: {},
+    constraints: [],
+    customOptions: {},
+    fromUser: true,
+  }
+  const preempted = evaluateAgent({ event: msg('use noir instead', '!s8'), card: committed, schema: h.movie, gate: 'awaiting-mode', verdict, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a belief answer at a mode gate preempts (reopen + fold)', preempted.decision.action === 'gate-preempt' && preempted.card?.status === 'clarifying', preempted.decision.action)
+  const chatty = evaluateAgent({ event: msg('hello there', '!s8'), card: committed, schema: h.movie, gate: 'awaiting-mode', verdict: { ...verdict, kind: 'chatter' }, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('chatter at a mode gate stays silent', chatty.decision.action === 'silent', chatty.decision.action)
+  const quiet: BeliefCard = { ...committed, status: 'executing', lastProgressAt: NOW - 60 * 60 * 1000, lastNudgeAt: NOW - 60 * 60 * 1000 }
+  const gated = evaluateAgent({ event: timerEv('!s8'), card: quiet, schema: h.movie, gate: 'awaiting-mode', verdict: null, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a suspended gate suppresses the heartbeat', gated.decision.action === 'silent', gated.decision.action)
+  const running = evaluateAgent({ event: timerEv('!s8'), card: quiet, schema: h.movie, gate: null, verdict: null, checkpoints: [], stillsAvailable: false, now: NOW, locale: 'en' })
+  check('a genuinely running plan still heartbeats', running.decision.action === 'heartbeat', running.decision.action)
+
+  h.reset()
+  seedFilm(h, '!s8', instantiateCard(h.movie, 'a film', h.clock()))
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'answer', axisUpdates: { style: { noir: 1 } }, freeText: {}, constraints: [], customOptions: {} })
+  const turn = await h.agent.submit(msg('use noir instead of watercolor', '!s8'))
+  check('the preempt vetoes the suspended plan', h.executor.gateDecisions.length === 1 && h.executor.gateDecisions[0]!.decision.action === 'veto', JSON.stringify(h.executor.gateDecisions))
+  check('the preempting update earns an in-turn reply', turn.decision.action !== 'silent' && h.notifier.posts.length > 0, `${turn.decision.action} posts=${h.notifier.posts.length}`)
+  const card = activeCard(h, '!s8')
+  const styleAxis = card?.axes.find((axis): boolean => axis.questionId === 'style')
+  check('the card reopens clarifying with the update folded', card !== null && card.status === 'clarifying' && (styleAxis?.probs['noir'] ?? 0) > 0, `${String(card?.status)} noir=${String(styleAxis?.probs['noir'])}`)
 }
 
 async function reviewFinish(h: Harness): Promise<void> {
