@@ -181,6 +181,30 @@ function topTwo(question: FamilyQuestion, card: BeliefCard): [string, string] {
 }
 
 /**
+ * The re-ask action for a still-pending AXIS ask (the off-topic-reply guard).
+ * When the user's message carries no belief movement for the open question
+ * (an unrelated remark, a greeting, a question of their own), the controller
+ * must re-render the SAME question the user is looking at instead of dropping
+ * the pending ask and drifting to another axis or a draft-plan packet.
+ * Mirrors the step-5 ask construction of {@link nextAction} for the pending id.
+ * @param card - the live card carrying the pending ask.
+ * @param schema - its family schema.
+ * @param stillsAvailable - whether contrastive previews are possible.
+ * @returns the ask action for the pending axis, or null when nothing is pending.
+ */
+export function pendingReaskAction(card: BeliefCard, schema: FamilySchema, stillsAvailable: boolean): ClarifyAction | null {
+  if (card.pendingAsk === '' || card.pendingKind !== 'axis') return null
+  const question = schema.questions.find((candidate): boolean => candidate.id === card.pendingAsk)
+  if (question === undefined) return null
+  if (question.kind === 'open') return { type: 'ask-open', questionId: question.id }
+  const options = optionsOf(question, card)
+  if (question.medium === 'image' && stillsAvailable && contrastAffordable(question, card, schema) && options.length >= 2) {
+    return { type: 'ask-contrast', questionId: question.id, options: topTwo(question, card) }
+  }
+  return { type: 'ask-choice', questionId: question.id, options }
+}
+
+/**
  * Silence handling (Task 7): decide whether a stalled pending ask earns a
  * nudge. At most one nudge per pending ask; a second silence after the nudge
  * forces a step-mode commit so the host regains control instead of the bot

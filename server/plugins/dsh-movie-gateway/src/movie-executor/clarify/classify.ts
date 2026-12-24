@@ -62,6 +62,17 @@ export interface ClarifyVerdict {
   /** Whether the update reflects an explicit user answer (locks axes). */
   fromUser: boolean
   /**
+   * The execution mode the user named while answering a pending mode gate,
+   * however they phrased it ("step by step", "run it automatically"). Absent
+   * when the message grants without naming a mode.
+   */
+  modeChoice?: 'auto' | 'step' | undefined
+  /**
+   * True when the user switches the REMAINING steps of a step-by-step plan to
+   * automatic while approving the current step.
+   */
+  restAuto?: boolean | undefined
+  /**
    * The model's verbose step-by-step chain of thought for this turn. Kept
    * SERVER-SIDE only (diagnostics log); never posted to the room. Absent when
    * the model omitted it or the turn took a deterministic (no-LLM) path.
@@ -236,6 +247,11 @@ export function parseBeliefReply(reply: string, schema: FamilySchema): ClarifyVe
   if (typeof outlineChoice === 'number' && Number.isFinite(outlineChoice) && outlineChoice >= 0) {
     verdict.outlineChoice = Math.floor(outlineChoice)
   }
+  // Gate vocabulary: a natural-language mode / rest-of-plan answer rides the
+  // approve kind; anything else is dropped so a stale field can never flip a gate.
+  const modeChoice = optStr(entry['modeChoice'])
+  if (kind === 'approve' && (modeChoice === 'auto' || modeChoice === 'step')) verdict.modeChoice = modeChoice
+  if (kind === 'approve' && entry['restAuto'] === true) verdict.restAuto = true
   return verdict
 }
 

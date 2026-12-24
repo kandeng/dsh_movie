@@ -300,9 +300,30 @@ function renderCardState(schema: FamilySchema, card: BeliefCard | null): string 
     lines.push(`Outline picked: ${card.outlineChoice >= 0 ? card.outlineChoice + 1 : 'none'}`)
   }
   if (card.constraints.length > 0) lines.push(`Constraints so far: ${card.constraints.map((entry): string => JSON.stringify(entry)).join(', ')}`)
-  if (card.pendingAsk !== '') lines.push(`A question is PENDING (id: ${card.pendingAsk}) — the user's message is likely its answer.`)
+  if (card.pendingAsk !== '') {
+    // Surface the FULL pending ask (kind + label + the exact numbered choices
+    // the user is looking at) so a reply that names a DIFFERENT value is read
+    // against this question instead of being mistaken for a new goal / chatter.
+    const pending = schema.questions.find((question): boolean => question.id === card.pendingAsk)
+    const label = pending === undefined ? card.pendingAsk : pending.label
+    lines.push(`A question is PENDING (id: ${card.pendingAsk}, kind: ${card.pendingKind}) — the bot last asked: "${label}". The user message is likely its answer.`)
+    if (card.pendingOptions.length > 0) {
+      lines.push('The numbered choices the user is looking at right now:')
+      card.pendingOptions.forEach((option, index): void => {
+        lines.push(`  ${index + 1}. ${option}`)
+      })
+    }
+    lines.push(
+      card.pendingKind === 'outline'
+        ? 'Read the message against THIS pending pick: a number, letter, or description naming one of the numbered choices sets outlineChoice (0-based); a message that steers the chosen story (restyle, constraint, new text) is kind=answer carrying that movement; only an explicit NEW creation request is kind=goal; an unrelated remark is kind=chatter.'
+        : 'Read the message against THIS pending question: a number, letter, or description naming one of the numbered choices is a pick (axisUpdates weight 1 for that option); a message offering a DIFFERENT value for the same axis (for example a style they prefer) is kind=answer carrying that value in customOptions AND axisUpdates weight 1 for it; only an explicit NEW creation request is kind=goal; an unrelated remark is kind=chatter.',
+    )
+  }
   return lines.join('\n')
 }
+
+/** The gate states that change how an inbound reply must be read. */
+export type GateHint = 'awaiting-mode' | 'awaiting-step'
 
 /** The audit contract of a composed call (which lenses fired, which keys to expect). */
 export interface ComposedContract {
@@ -347,6 +368,9 @@ export interface ComposedCall {
  * @param locale - the room locale; pins the OUTPUT LANGUAGE directive.
  * @param lenses - an explicit lens set (defaults to {@link selectLenses}).
  * @param craft - optional untrusted craft blocks for Region C (advisory lenses only).
+ * @param gate - a pending host gate hint; teaches the classifier the gate's
+ *   vocabulary so a NATURAL-LANGUAGE reply ("step by step", "run the rest
+ *   automatically") is read as the gate's answer instead of chatter.
  * @returns the composed prompt + its audit contract.
  */
 export function composeBeliefPrompt(
@@ -356,6 +380,7 @@ export function composeBeliefPrompt(
   locale?: string,
   lenses?: readonly LensId[],
   craft?: readonly UntrustedBlock[],
+  gate?: GateHint,
 ): ComposedCall {
   const active = beliefLenses(schema, card, lenses)
   const activeLenses = active
@@ -383,6 +408,12 @@ export function composeBeliefPrompt(
     '  "constraints": ["<each new hard constraint, verbatim>"],',
     '  "customOptions": { "<questionId>": ["<option label the user invented>"] },',
     '  "outlineChoice": <0-based index when the user picks a drafted outline (by number, letter, or description), else omit>',
+    ...(gate === undefined
+      ? []
+      : [
+        '  "modeChoice": "auto" | "step" (only when kind=approve and the user names an execution mode, however phrased),',
+        '  "restAuto": true (only when the user switches the remaining steps to automatic),',
+      ]),
     ...extra.flatMap((lens): string[] => [...lens.contractLines]),
   ]
 
@@ -406,6 +437,15 @@ export function composeBeliefPrompt(
     '}',
     'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=question when the user asks YOU about the card (the story, one axis, the plan, or WHY a step failed) instead of moving the belief — set "topic" to the axis id, "plan", or "failure" (use "failure" when they ask about the root cause / reason of an error) and leave axisUpdates/freeText/constraints/customOptions empty; kind=chatter otherwise.',
     'Use the weights to express confidence (1 = the user stated it outright). Do NOT invent information the message does not carry. Empty objects/arrays are fine.',
+    ...(gate === undefined
+      ? []
+      : [
+        '',
+        '## Pending host gate',
+        gate === 'awaiting-mode'
+          ? 'The bot is waiting on HOW to run the drafted plan: run every step automatically ("auto") or ask before each step ("step"). The user answers in NATURAL LANGUAGE, in any language: "run it automatically", "just go", "hands off", "no need to ask" mean auto; "step by step", "one at a time", "ask me first", "let me approve each step" mean step. Reply kind=approve with "modeChoice" set accordingly; a bare grant that names no mode is kind=approve with no modeChoice; a refusal or cancel is kind=reject. Do NOT treat a mode answer as chatter, a question, or a new goal.'
+          : 'The bot is waiting on whether to run the NEXT step: approve it, switch the remaining steps to automatic, or cancel. The user answers in NATURAL LANGUAGE, in any language: "yes", "go ahead", "run it", "looks good" mean approve; "the rest automatically", "stop asking me" mean approve with "restAuto":true; "no", "stop", "cancel" mean kind=reject. Reply kind=approve (plus "restAuto":true when they switch the remainder to automatic) or kind=reject. Do NOT treat a gate answer as chatter, a question, or a new goal.',
+      ]),
     ...(extraMoves.length > 0 ? ['', '## Also this turn', ...extraMoves] : []),
     ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write "reasoning" and "reasoningCompact" in ${language} (the user's chosen interface language), regardless of the language the message is written in; keep axis ids, option ids and any verbatim user text exactly as they are.`]),
   ]

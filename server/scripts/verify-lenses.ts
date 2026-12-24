@@ -128,6 +128,12 @@ function compositionChecks(): void {
   check('the belief-only prompt adds NO extra-moves section', !base.prompt.includes('## Also this turn'))
   check('buildBeliefPrompt delegates to composeBeliefPrompt (single source of truth)', buildBeliefPrompt(movie, fresh, 'make it noir') === base.prompt)
 
+  const gatedMode = composeBeliefPrompt(movie, fresh, 'step by step please', undefined, undefined, undefined, 'awaiting-mode')
+  check('a mode-gate hint injects the gate vocabulary', gatedMode.prompt.includes('## Pending host gate') && gatedMode.prompt.includes('"modeChoice"'), gatedMode.contract.lenses.join(','))
+  const gatedStep = composeBeliefPrompt(movie, fresh, 'run the rest automatically', undefined, undefined, undefined, 'awaiting-step')
+  check('a step-gate hint injects restAuto', gatedStep.prompt.includes('## Pending host gate') && gatedStep.prompt.includes('"restAuto"'))
+  check('no gate hint keeps the prompt gate-free', !base.prompt.includes('Pending host gate') && !base.prompt.includes('modeChoice'))
+
   const withScan = composeBeliefPrompt(movie, fresh, 'x', undefined, ['belief-extraction', 'uncertainty-scan'])
   check('an extra lens injects the "## Also this turn" section', withScan.prompt.includes('## Also this turn'))
   check('an extra lens injects its JSON contract key', withScan.prompt.includes('"uncertainties"') && withScan.contract.keys.includes('uncertainties'))

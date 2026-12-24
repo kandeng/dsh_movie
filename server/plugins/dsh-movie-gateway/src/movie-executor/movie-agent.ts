@@ -69,14 +69,14 @@ import type { BeliefCard, CardStatus } from './clarify/belief.ts'
 import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
 import type { ClarifyLlm, ClarifyVerdict } from './clarify/classify.ts'
 import { buildDraftPrompt, buildOutlineAdaptPrompt, parseAdaptReply, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
-import type { AdvisorySkill } from './clarify/lenses.ts'
+import type { AdvisorySkill, GateHint } from './clarify/lenses.ts'
 import { beliefLenses, composeBeliefPrompt, formatCapabilityRecord, formatResearchRecord, selectAdvisoryCraft } from './clarify/lenses.ts'
 import type { UntrustedBlock } from './prompt-regions.ts'
 import { setPlaybookAudit, type PlaybookEntry } from './playbook.ts'
 import type { FamilyRegistry, FamilySchema, RequiredModality } from './clarify/family-schema.ts'
 import { selectFamily, universalFamily, UNIVERSAL_FAMILY_ID } from './clarify/family-schema.ts'
 import type { ClarifyAction } from './clarify/policy.ts'
-import { missingModalities, nextAction, silenceDecision } from './clarify/policy.ts'
+import { missingModalities, nextAction, pendingReaskAction, silenceDecision } from './clarify/policy.ts'
 import * as render from './clarify/render.ts'
 import { isRetryIntent } from './plan-executor.ts'
 import type { ClarifyStore } from './clarify/store.ts'
@@ -294,7 +294,7 @@ export type AgentDecision =
   | { action: 'silent' }
   | { action: 'answer-question'; body: string }
   | { action: 'retry-plan' }
-  | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step' }
+  | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step'; restAuto?: boolean }
   | { action: 'gate-preempt'; update: BeliefUpdate }
   | { action: 'card-info'; topic: string }
   | { action: 'confirm-brief' }
@@ -378,24 +378,46 @@ function withPendingAsk(
  */
 function advance(card: BeliefCard, schema: FamilySchema, update: BeliefUpdate, stillsAvailable: boolean, now: number): AgentEvaluation {
   const prevScore = card.lastScore
-  let next = applyUpdate(card, schema, update, now)
+  // A custom option offered against the PENDING axis IS the user's answer to
+  // that ask ("can we use Rembrandt oil painting?" over a 1-or-2 preview pick):
+  // promote it to an explicit weight-1 update so the axis LOCKS to the invented
+  // option. customOptions alone only seed a prior (prob 0) and can never settle
+  // an axis, which left the pending ask unsettled and the ladder drifting.
+  let effective = update
+  const pendingCustoms =
+    card.pendingKind === 'axis' && card.pendingAsk !== '' && update.fromUser === true
+      ? update.customOptions[card.pendingAsk] ?? []
+      : []
+  if (pendingCustoms.length > 0 && update.axisUpdates[card.pendingAsk] === undefined) {
+    const picked = pendingCustoms[0] as string
+    effective = { ...update, axisUpdates: { ...update.axisUpdates, [card.pendingAsk]: { [picked]: 1 } } }
+  }
+  let next = applyUpdate(card, schema, effective, now)
   // Steering an already-outlined brief (a restyle / custom option / text /
   // constraint on top of a picked outline, or arriving together with the pick)
   // earns a confirm echo before commit: the host must SEE the selected
   // storyline, not just a manifest bullet. A PURE pick (no other movement)
   // keeps riding the normal ladder (the next axis ask / contrast pair).
   const carriesMovement =
-    Object.keys(update.axisUpdates).length > 0 ||
-    Object.keys(update.customOptions).length > 0 ||
-    Object.keys(update.freeText).length > 0 ||
-    update.constraints.length > 0
+    Object.keys(effective.axisUpdates).length > 0 ||
+    Object.keys(effective.customOptions).length > 0 ||
+    Object.keys(effective.freeText).length > 0 ||
+    effective.constraints.length > 0
   const steering = next.outlineChoice >= 0 && carriesMovement
   if (steering) next = { ...next, confirmBrief: true }
+  // Off-topic guard: a reply that carries NO belief movement and is not an
+  // explicit answer (a greeting, an unrelated remark) must not drop the pending
+  // ask nor drift to another axis / draft-plan packet. Pin the re-ask to the
+  // SAME question the user is looking at. Commit/decline/confirm-brief still
+  // win so the ladder can never loop forever on chatter.
+  const offTopic = card.pendingKind === 'axis' && card.pendingAsk !== '' && update.fromUser === false && !carriesMovement
+  const reask = offTopic ? pendingReaskAction(card, schema, stillsAvailable) : null
   // A resolved ask clears the pending prompt regardless of the next action.
   next = { ...next, pendingAsk: '', pendingKind: 'none', pendingOptions: [] }
   const score = confusionScore(next, schema)
   const moved = score < prevScore - 1e-9
-  const action: ClarifyAction = nextAction({ card: next, schema, score, moved, stillsAvailable })
+  let action: ClarifyAction = nextAction({ card: next, schema, score, moved, stillsAvailable })
+  if (reask !== null && action.type !== 'commit' && action.type !== 'decline' && action.type !== 'confirm-brief') action = reask
   next = { ...next, lastScore: score }
   return mapAction(next, action, now)
 }
@@ -482,7 +504,20 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
         if (token === 'auto' || token === 'step') return { decision: { action: 'gate', approve: true, choice: token }, card }
       }
       const verdict = input.verdict
-      if (verdict?.kind === 'approve') return { decision: { action: 'gate', approve: true }, card }
+      // A natural-language gate answer rides the approve kind: the mode the
+      // user named ("step by step") and a rest-of-plan switch to automatic are
+      // carried onto the gate decision so the executor honours them.
+      if (verdict?.kind === 'approve') {
+        return {
+          decision: {
+            action: 'gate',
+            approve: true,
+            ...(verdict.modeChoice !== undefined ? { choice: verdict.modeChoice } : {}),
+            ...(verdict.restAuto === true ? { restAuto: true } : {}),
+          },
+          card,
+        }
+      }
       if (verdict?.kind === 'reject') {
         const next = card === null ? null : { ...card, status: 'clarifying' as const, pendingAsk: '', lastNudgeAt: now, updatedAt: now }
         return { decision: { action: 'gate', approve: false }, card: next }
@@ -892,7 +927,8 @@ export class MovieAgent {
     // Classify once: the verdict BOTH drives the park/mint decision and folds
     // into the belief card. A deterministic bare-number pick skips the LLM.
     const numericIndex = numericPickIndex(body, liveCard)
-    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, boundFilm, locale)
+    const gateHint: GateHint | undefined = gate === 'awaiting-mode' || gate === 'awaiting-step' ? gate : undefined
+    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, boundFilm, locale, gateHint)
 
     // PARK/MINT: a fresh goal (a NEW family) arriving while the active film is
     // committed/executing does NOT fold into the running card or supersede its
@@ -1065,7 +1101,13 @@ export class MovieAgent {
           roomId,
           filmId,
           senderId,
-          decision.approve ? { action: 'approve', ...(decision.choice !== undefined ? { choice: decision.choice } : {}) } : { action: 'veto' },
+          decision.approve
+            ? {
+              action: 'approve',
+              ...(decision.choice !== undefined ? { choice: decision.choice } : {}),
+              ...(decision.restAuto === true ? { restAuto: true } : {}),
+            }
+            : { action: 'veto' },
         )
         if (card !== null) this.save(roomId, filmId, card)
         return this.transition(roomId, filmId, decision.approve ? 'gate-approve' : 'gate-veto', card)
@@ -1401,11 +1443,11 @@ export class MovieAgent {
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
-  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, filmId: string, locale: string): Promise<ClarifyVerdict | null> {
+  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, filmId: string, locale: string, gate?: GateHint): Promise<ClarifyVerdict | null> {
     if (schema === null) return null
     try {
       const craft = await this.advisoryCraftFor(schema, card)
-      const composed = composeBeliefPrompt(schema, card, utterance, locale, undefined, craft)
+      const composed = composeBeliefPrompt(schema, card, utterance, locale, undefined, craft, gate)
       // Per-turn capability record (Task 6): audits which lenses + craft composed
       // this reasoning call. console.log so it reaches logs/gateway.log.
       console.log('[movie-agent] capability room=%s film=%s %s', roomId, filmId, formatCapabilityRecord(schema.id, composed.contract))

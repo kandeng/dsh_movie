@@ -93,7 +93,7 @@ class FakeExecutor implements ControllerExecutor {
   gate: PlanGateState = null
   readonly starts: { roomId: string; filmId: string; author: MatrixUserId; blueprint: PlanBlueprint; policy: ActPolicy }[] = []
   readonly answers: { roomId: string; filmId: string; senderId: MatrixUserId; body: string }[] = []
-  readonly gateDecisions: { filmId: string; senderId: MatrixUserId; decision: { action: string } }[] = []
+  readonly gateDecisions: { filmId: string; senderId: MatrixUserId; decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' } }[] = []
   readonly supersedes: string[] = []
   readonly pauses: string[] = []
   readonly unpauses: string[] = []
@@ -282,6 +282,7 @@ async function run(): Promise<void> {
     await admitDraftPlan(harness)
     await playbookAudit(harness)
     await numberReplyContrast(harness)
+    await pendingAskGuard(harness)
     await commitPath(harness)
     await researchCommit(harness)
     await universalDecline(harness)
@@ -384,6 +385,41 @@ async function numberReplyContrast(h: Harness): Promise<void> {
   const card = activeCard(h, '!s1')
   check('the outline pick folded in + the pending ask is now the style axis', card?.outlineChoice === 0 && card?.pendingKind === 'axis' && card?.pendingOptions.length === 2)
   check('preview credits + asks were spent', card?.previewCreditsUsed === 16 && card?.asksUsed === 2, JSON.stringify({ pc: card?.previewCreditsUsed, asks: card?.asksUsed }))
+}
+
+async function pendingAskGuard(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow: a pending choice survives an off-answer / off-topic reply —\n')
+  h.reset()
+  const pending = (over: Partial<BeliefCard>): BeliefCard => ({
+    ...instantiateCard(h.movie, 'a film', NOW),
+    status: 'clarifying',
+    pendingAsk: 'style',
+    pendingKind: 'axis',
+    pendingOptions: ['watercolor', 'noir'],
+    asksUsed: 1,
+    lastScore: 0.9,
+    ...over,
+  })
+  // (1) A reply that names a DIFFERENT value for the pending axis is its answer:
+  // the invented option locks the axis instead of leaving the ask unsettled.
+  const custom: ClarifyVerdict = { kind: 'answer', axisUpdates: {}, freeText: {}, constraints: [], customOptions: { style: ['Rembrandt oil painting'] }, fromUser: true }
+  const styled = evaluateAgent({ event: msg('can we use Rembrandt oil painting instead', '!s9'), card: pending({}), schema: h.movie, gate: null, verdict: custom, checkpoints: [], stillsAvailable: true, now: NOW, locale: 'en' })
+  const styleAxis = styled.card?.axes.find((axis): boolean => axis.questionId === 'style')
+  check('a custom option offered against the pending axis locks it', styleAxis?.lockedBy === 'user' && Math.round((styleAxis?.probs['Rembrandt oil painting'] ?? 0) * 100) / 100 === 1, JSON.stringify(styleAxis))
+  check('the answered pending ask is resolved (no longer pending)', styled.card?.pendingAsk !== 'style', String(styled.card?.pendingAsk))
+  // (2) Pure off-topic chatter during a pending ask stays SILENT and keeps the
+  // pending ask pinned (no drift); the silence ladder re-prompts later.
+  const chatter: ClarifyVerdict = { kind: 'chatter', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {}, fromUser: false }
+  const offTopic = evaluateAgent({ event: msg('hello there', '!s9'), card: pending({ freeText: { story: 'a keeper tends a dying light' } }), schema: h.movie, gate: null, verdict: chatter, checkpoints: [], stillsAvailable: true, now: NOW, locale: 'en' })
+  check('off-topic chatter during a pending ask stays silent (no drift)', offTopic.decision.action === 'silent', JSON.stringify(offTopic.decision))
+  check('the pending ask stays pinned through the silent turn', offTopic.card?.pendingAsk === 'style' && offTopic.card?.pendingKind === 'axis' && offTopic.card?.pendingOptions.length === 2, JSON.stringify({ ask: offTopic.card?.pendingAsk, options: offTopic.card?.pendingOptions }))
+  // (3) A no-movement, non-answer verdict (approve/reject) that DOES reach the
+  // ladder must re-ask the SAME pending axis, not drift (here the ladder would
+  // otherwise draft the outline packet because the story is set + unoutlined).
+  const stray: ClarifyVerdict = { kind: 'approve', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {}, fromUser: false }
+  const pinned = evaluateAgent({ event: msg('yes go ahead', '!s9'), card: pending({ freeText: { story: 'a keeper tends a dying light' } }), schema: h.movie, gate: null, verdict: stray, checkpoints: [], stillsAvailable: true, now: NOW, locale: 'en' })
+  check('a no-movement verdict re-asks the SAME pending axis (no drift)', (pinned.decision.action === 'ask-contrast' || pinned.decision.action === 'ask-choice') && 'questionId' in pinned.decision && pinned.decision.questionId === 'style', JSON.stringify(pinned.decision))
+  check('the re-asked card keeps the same pending axis', pinned.card?.pendingAsk === 'style' && pinned.card?.pendingKind === 'axis' && pinned.card?.pendingOptions.length === 2, JSON.stringify({ ask: pinned.card?.pendingAsk, options: pinned.card?.pendingOptions }))
 }
 
 async function commitPath(h: Harness): Promise<void> {
@@ -510,6 +546,37 @@ async function gateApprove(h: Harness): Promise<void> {
   h.llm.belief = JSON.stringify({ kind: 'approve' })
   const turn = await h.agent.submit(msg('yes go', '!s7'))
   check('approve at a host gate calls onGateDecision(approve) as the user', turn.decision.action === 'gate-approve' && h.executor.gateDecisions.length === 1 && h.executor.gateDecisions[0]!.decision.action === 'approve' && h.executor.gateDecisions[0]!.senderId === USER, JSON.stringify(h.executor.gateDecisions))
+
+  // The gate vocabulary rides the classifier, so a NATURAL-LANGUAGE answer in
+  // any language resolves the gate (no bare token required).
+  const parsed = parseBeliefReply(JSON.stringify({ kind: 'approve', modeChoice: 'step', restAuto: true }), h.movie)
+  check('parseBeliefReply carries the gate vocabulary', parsed?.modeChoice === 'step' && parsed?.restAuto === true, JSON.stringify(parsed))
+  const parsedBad = parseBeliefReply(JSON.stringify({ kind: 'approve', modeChoice: 'sideways', restAuto: 'yes' }), h.movie)
+  check('parseBeliefReply drops invalid gate fields', parsedBad?.modeChoice === undefined && parsedBad?.restAuto === undefined, JSON.stringify(parsedBad))
+
+  h.reset()
+  seedFilm(h, '!s7', instantiateCard(h.movie, 'a film', h.clock()))
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'approve', modeChoice: 'step' })
+  const stepped = await h.agent.submit(msg('一步一步做吧', '!s7'))
+  const stepDecision = h.executor.gateDecisions[0]?.decision
+  check('a natural-language mode answer approves WITH the named mode', stepped.decision.action === 'gate-approve' && stepDecision?.action === 'approve' && stepDecision.choice === 'step', JSON.stringify(h.executor.gateDecisions))
+
+  h.reset()
+  seedFilm(h, '!s7', instantiateCard(h.movie, 'a film', h.clock()))
+  h.executor.gate = 'awaiting-mode'
+  h.llm.belief = JSON.stringify({ kind: 'approve', modeChoice: 'nope' })
+  const bare = await h.agent.submit(msg('go ahead', '!s7'))
+  const bareDecision = h.executor.gateDecisions[0]?.decision
+  check('an invalid modeChoice is dropped (bare approve)', bare.decision.action === 'gate-approve' && bareDecision?.action === 'approve' && bareDecision.choice === undefined, JSON.stringify(h.executor.gateDecisions))
+
+  h.reset()
+  seedFilm(h, '!s7', instantiateCard(h.movie, 'a film', h.clock()))
+  h.executor.gate = 'awaiting-step'
+  h.llm.belief = JSON.stringify({ kind: 'approve', restAuto: true })
+  const rest = await h.agent.submit(msg('剩下的自动跑吧', '!s7'))
+  const restDecision = h.executor.gateDecisions[0]?.decision
+  check('a natural-language rest-auto answer carries restAuto', rest.decision.action === 'gate-approve' && restDecision?.action === 'approve' && restDecision.restAuto === true, JSON.stringify(h.executor.gateDecisions))
 }
 
 async function gatePreempt(h: Harness): Promise<void> {
