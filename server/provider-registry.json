@@ -1,0 +1,88 @@
+{
+  "_comment": [
+    "Unified provider config — ONE file for both the provider CONNECTION contract and the",
+    "per-modality MODEL/provider PREFERENCES (this replaced the former separate model-defaults.json).",
+    "Shape mirrors the OpenClaw config (`~/.openclaw/openclaw.json`): a top-level `models.providers`",
+    "map keyed by provider name, each provider carrying a per-modality `models` catalog inline, plus a",
+    "top-level `defaults` block that picks the preferred provider per modality (OpenClaw's `agents.defaults`).",
+    "A single FULL `baseUrl` per binding (the path suffix is merged into the URL — no separate `pathSuffix`).",
+    "",
+    "Deliberate deviations from OpenClaw (to honor this repo's secret/single-source rules):",
+    "  • OpenClaw inlines the real `baseUrl` + `apiKey`. Here SECRETS and deployment hosts stay in",
+    "    `server/.env`; this file names the ENV VARS, not the values. `baseUrl` below is only the",
+    "    non-secret compiled DEFAULT used when no env var is set.",
+    "",
+    "Connection resolution per (provider, modality) — provider-registry.ts `resolveProviderConnection`:",
+    "  baseUrl = env[modality.baseUrlEnv] ?? env[provider.baseUrlEnv] ?? modality.baseUrl,",
+    "            then modality.baseUrl's path suffix (e.g. /api/v1) is appended when missing.",
+    "  apiKey  = env[modality.apiKeyEnv]  ?? env[provider.apiKeyEnv]  (empty ⇒ the leg is not configured).",
+    "  family  = modality.family (the BackendFamily the router dispatches: bailian-video / -image / -tts / comfy).",
+    "The audio leg's default baseUrl intentionally OMITS /api/v1 (the TTS endpoint path is appended at",
+    "request time), which is why the default is per-modality rather than per-provider.",
+    "",
+    "Preference resolution — model-defaults.ts `loadTable`:",
+    "  preferred PROVIDER (modality) = defaults[modality].provider   (fallback: compiled `bailian`).",
+    "  best-first MODEL list (modality) = models.providers[preferredProvider].modalities[modality].models",
+    "                                     (fallback: the compiled PREFERRED_MODELS list).",
+    "  The provider ladder honors the preferred provider only when it is AVAILABLE (configured AND the live",
+    "  Supply inventory serves the pin); else the first available in a deterministic order (bailian, comfy);",
+    "  else the run warns the chatroom via the D15 notice (never a silent placeholder).",
+    "  Model resolution: DSH_*_MODEL env override (comfy.env) > the first catalog id the Supply inventory",
+    "  serves > the head (index 0).",
+    "",
+    "Editing this file needs NO code change and NO rebuild; restart the gateway (./stop.sh && ./start.sh).",
+    "A missing/malformed file (or an invalid field) falls back to the SAME defaults compiled into",
+    "provider-registry.ts (connection) and model-defaults.ts (preferences), so a bad edit can never break boot.",
+    "Ids are DashScope model ids; confirm entitlement with the probes under server/test/ before shipping."
+  ],
+  "meta": {
+    "lastTouchedVersion": "2026.8.9",
+    "lastTouchedAt": "2026-08-09T00:00:00.000Z"
+  },
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "bailian": {
+        "baseUrlEnv": "BAILIAN_BASE_URL",
+        "apiKeyEnv": "BAILIAN_API_KEY",
+        "modalities": {
+          "video": {
+            "family": "bailian-video",
+            "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+            "baseUrlEnv": "DSH_VIDEO_BASE_URL",
+            "apiKeyEnv": "DSH_VIDEO_API_KEY",
+            "models": ["wan3.0-video", "wan2.7-video", "wan2.6-t2v"]
+          },
+          "image": {
+            "family": "bailian-image",
+            "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+            "baseUrlEnv": "DSH_IMAGE_BASE_URL",
+            "apiKeyEnv": "DSH_IMAGE_API_KEY",
+            "models": ["qwen-image-3.0-pro"]
+          },
+          "audio": {
+            "family": "bailian-tts",
+            "baseUrl": "https://dashscope.aliyuncs.com",
+            "baseUrlEnv": "DSH_TTS_BASE_URL",
+            "apiKeyEnv": "DSH_TTS_API_KEY",
+            "models": ["qwen-audio-3.0-tts-plus"]
+          }
+        }
+      },
+      "comfy": {
+        "_note": "ComfyUI connection (base URL + pool) is still read from DSH_COMFY_BASE_URL / DSH_COMFY_POOL in comfy-provider.ts; the registry currently supplies only its routing family. Its models are template weights, not DashScope ids, so it carries no `models` catalog (a comfy-preferred modality falls back to the compiled list).",
+        "modalities": {
+          "video": { "family": "comfy" },
+          "image": { "family": "comfy" },
+          "audio": { "family": "comfy" }
+        }
+      }
+    }
+  },
+  "defaults": {
+    "_comment": "Per-modality PREFERENCE: which provider to try first. Honored only when that provider is AVAILABLE (configured AND serving the pin per the live Supply inventory); else the deterministic fallback order (bailian, comfy); else the D15 chatroom notice. The best-first MODEL list for a modality is the chosen provider's `models` catalog above.",
+    "video": { "provider": "bailian" },
+    "image": { "provider": "bailian" },
+    "audio": { "provider": "bailian" }
+  }
+}

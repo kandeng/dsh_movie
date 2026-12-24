@@ -112,6 +112,24 @@ function resolveFromTokens(tokens: readonly ExecToken[], sourceId: string, slotI
   return artifacts.length === 1 ? (artifacts[0] as string) : artifacts
 }
 
+/**
+ * df13 bundle-as-token: resolve an upstream `(sourceId, slotIndex)` to the
+ * TYPED pieces of this firing's matching token (same match rule as
+ * {@link resolveFromTokens}), so the unified REF adapter can route a MIXED
+ * bundle (the storyboard fan-out's [shot text, frame image] emission) per
+ * piece type instead of guessing from the link-level source output type.
+ * @param tokens - the popped wave.
+ * @param sourceId - the producer node id.
+ * @param slotIndex - the producer's output slot index.
+ * @returns the token's pieces, or `undefined` when the source sent nothing.
+ */
+function resolvePiecesFromTokens(tokens: readonly ExecToken[], sourceId: string, slotIndex: number): readonly TokenPiece[] | undefined {
+  const match =
+    tokens.find((token): boolean => token.srcNode === sourceId && (token.srcSlot === slotIndex || token.srcSlot === undefined)) ??
+    tokens.find((token): boolean => token.srcNode === sourceId)
+  return match?.pieces
+}
+
 /** Narrow an input value to a ComfyUI link tuple (same rule as validate.ts). */
 function isLink(value: unknown): value is [string | number, number] {
   return (
@@ -468,6 +486,7 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         const ctx: NodeHandlerContext = {
           inputs,
           resolve: (sourceId: string, slotIndex: number): unknown => resolveFromTokens(input.tokens, sourceId, slotIndex),
+          resolvePieces: (sourceId: string, slotIndex: number): readonly TokenPiece[] | undefined => resolvePiecesFromTokens(input.tokens, sourceId, slotIndex),
           linkSourceType: (sourceId: string, slotIndex: number): string | undefined => {
             const sourceType = deps.graph[sourceId]?.class_type
             return sourceType === undefined ? undefined : outputSlotSchema(sourceType, slotIndex)?.type
@@ -603,7 +622,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             }
             fanArtifacts.push(piece)
             fanTexts.push(item.text ?? '')
-            fanEmissions.push({ slot: 0, pieces: [{ artifact: piece, type: item.pieceType ?? 'IMAGE' }], priority: -index })
+            // df13 bundle-as-token: an image fan-out item WITH its shot/view
+            // text rides downstream as ONE stamped bundle — the text becomes
+            // the PROMPT piece and the frame the FIRST piece — so a downstream
+            // VideoGenerator receives the shot-plan line alongside the frame
+            // it must animate (without this, the per-clip prompt resolves
+            // empty and the provider falls back to a generic clip). Text
+            // fan-out (df18 Text Split) and text-less items stay single-piece.
+            const pieceType = item.pieceType ?? 'IMAGE'
+            const shotText = pieceType === 'IMAGE' ? (item.text ?? '').trim() : ''
+            let pieces: TokenPiece[] = [{ artifact: piece, type: pieceType }]
+            if (shotText !== '') pieces = stampBundleRoles([{ artifact: shotText, type: 'TEXT' }, { artifact: piece, type: pieceType }], index)
+            fanEmissions.push({ slot: 0, pieces, priority: -index })
           }
           if (fanEmissions.length === 0) {
             throw new Error(`${classType}: every generated frame came back empty — nothing to emit`)

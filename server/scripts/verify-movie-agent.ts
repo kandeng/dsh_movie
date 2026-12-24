@@ -59,7 +59,7 @@ import {
   type GraphEvent,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/conversation-controller.ts'
 import { isRetryIntent, type PlanBlueprint } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
-import { MODEL_DEFAULTS_CONFIG_PATH, PREFERRED_MODELS, loadPreferredModels, preferredModelFor } from '../plugins/dsh-movie-gateway/src/movie-executor/model-defaults.ts'
+import { MODEL_DEFAULTS_CONFIG_PATH, PREFERRED_MODELS, PREFERRED_PROVIDERS, loadPreferredModels, loadPreferredProviders, preferredModelFor, preferredProviderFor } from '../plugins/dsh-movie-gateway/src/movie-executor/model-defaults.ts'
 import type { ActPolicy, PlanGateState, WorkspaceMemory } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import { createWorkspaceMemory } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import type { MediaGeneration, MediaProvider } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
@@ -734,16 +734,29 @@ async function retryFromFailed(h: Harness): Promise<void> {
   check('preferredModelFor video head is the proven wan id', preferredModelFor('video') === 'wan3.0-video', preferredModelFor('video'))
   check('preferredModelFor refines down to a served fallback', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v') === 'wan2.6-t2v', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v'))
 
-  // The curated table is human-editable JSON in server/; prove the loader actually
-  // reads it (not just the compiled-in fallback) and that the fallback stays in sync.
-  const defaultsJson = JSON.parse(
-    readFileSync(fileURLToPath(new URL('../model-defaults.json', import.meta.url)), 'utf8'),
+  // The curated table is human-editable JSON in server/ (the unified
+  // provider-registry.json); prove the loader actually reads it (not just the
+  // compiled-in fallback) and that the fallback stays in sync.
+  const registryJson = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../provider-registry.json', import.meta.url)), 'utf8'),
   ) as Record<string, unknown>
   const loaded = loadPreferredModels()
-  check('the loader targets server/model-defaults.json (exists on disk)', MODEL_DEFAULTS_CONFIG_PATH.endsWith('/server/model-defaults.json') && existsSync(MODEL_DEFAULTS_CONFIG_PATH), MODEL_DEFAULTS_CONFIG_PATH)
-  check('loadPreferredModels reflects the human-editable model-defaults.json', JSON.stringify(loaded.video) === JSON.stringify(defaultsJson['video']), JSON.stringify({ loaded: loaded.video, file: defaultsJson['video'] }))
-  check('the JSON ships a non-empty best-first list per modality', (['video', 'image', 'audio'] as const).every((m): boolean => Array.isArray(defaultsJson[m]) && (defaultsJson[m] as string[]).length > 0), JSON.stringify(Object.keys(defaultsJson)))
-  check('the compiled-in fallback head matches the shipped JSON head (kept in sync)', PREFERRED_MODELS.video[0] === (defaultsJson['video'] as string[])[0], `${PREFERRED_MODELS.video[0]} vs ${(defaultsJson['video'] as string[])[0]}`)
+  const loadedProviders = loadPreferredProviders()
+  const providersBlock = ((registryJson['models'] as Record<string, unknown> | undefined)?.['providers'] ?? {}) as Record<string, unknown>
+  const bailianModalities = (((providersBlock['bailian'] ?? {}) as Record<string, unknown>)['modalities'] ?? {}) as Record<string, { models?: string[] }>
+  const defaultsBlock = (registryJson['defaults'] ?? {}) as Record<string, { provider?: string }>
+  const videoEntry = { provider: defaultsBlock['video']?.provider, models: bailianModalities['video']?.models }
+  check('the loader targets server/provider-registry.json (exists on disk)', MODEL_DEFAULTS_CONFIG_PATH.endsWith('/server/provider-registry.json') && existsSync(MODEL_DEFAULTS_CONFIG_PATH), MODEL_DEFAULTS_CONFIG_PATH)
+  check('loadPreferredModels reflects the provider-registry.json bailian catalog', JSON.stringify(loaded.video) === JSON.stringify(videoEntry.models), JSON.stringify({ loaded: loaded.video, file: videoEntry.models }))
+  check('the JSON ships a non-empty best-first catalog + preferred provider per modality', (['video', 'image', 'audio'] as const).every((m): boolean => {
+    const models = bailianModalities[m]?.models
+    const provider = defaultsBlock[m]?.provider
+    return Array.isArray(models) && models.length > 0 && (provider === 'bailian' || provider === 'comfy')
+  }), JSON.stringify({ catalog: Object.keys(bailianModalities), defaults: Object.keys(defaultsBlock) }))
+  check('the compiled-in fallback head matches the shipped JSON head (kept in sync)', PREFERRED_MODELS.video[0] === videoEntry.models?.[0], `${PREFERRED_MODELS.video[0]} vs ${videoEntry.models?.[0]}`)
+  check('loadPreferredProviders reflects the JSON defaults provider', loadedProviders.video === videoEntry.provider, `${loadedProviders.video} vs ${videoEntry.provider}`)
+  check('preferredProviderFor returns the curated provider per modality', preferredProviderFor('video') === 'bailian' && preferredProviderFor('image') === 'bailian', preferredProviderFor('video'))
+  check('the compiled-in provider fallback matches the shipped JSON provider (kept in sync)', PREFERRED_PROVIDERS.video === videoEntry.provider, `${PREFERRED_PROVIDERS.video} vs ${videoEntry.provider}`)
 
   h.reset()
   const fr = seedFilm(h, '!rt', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })

@@ -13,6 +13,15 @@
  * (`local-comfy`/`remote-comfy` -> `comfy`, `bailian` -> `bailian`); a `bailian`
  * tag is narrowed to a concrete family at resolve time by modality.
  *
+ * Provider selection ladder (when the inventory KNOWS the pin): collect every
+ * AVAILABLE provider — one whose backend is configured AND that the inventory
+ * lists as serving the pin — then pick (1) the operator's `preferredProvider`
+ * (from `provider-registry.json`'s `defaults`) when it is among them, else (2) the first in a
+ * deterministic fallback order (bailian, then comfy) — never random, so routing
+ * is reproducible. When NOTHING is available the resolver returns `undefined`,
+ * which the D15 availability gate turns into a `customer_service` room warning
+ * rather than a silent placeholder.
+ *
  * Fallback (no inventory entry for the pin — headless runs, pre-first-publish):
  * a pin that matches a bundled ComfyUI template weight ({@link templateByModelFile})
  * is `comfy`; otherwise, if a Bailian backend is configured for the modality, it
@@ -24,12 +33,16 @@
  */
 
 import { templateByModelFile, type ComfyTemplates } from './comfy-templates.ts'
+import { familyFor } from './provider-registry.ts'
 
 /** The backend families a generator's model pin can resolve to. */
 export type BackendFamily = 'comfy' | 'bailian-video' | 'bailian-tts' | 'bailian-image'
 
 /** Platform tags stored per model id (a `bailian` tag is modality-narrowed later). */
 type PlatformTag = 'comfy' | 'bailian'
+
+/** A provider platform an operator can prefer in `provider-registry.json`'s `defaults`. */
+export type ProviderTag = PlatformTag
 
 /** One connected Supply provider as published by the client. */
 export interface SupplyInventoryEntry {
@@ -94,6 +107,13 @@ export interface ResolveOptions {
   bailianImage?: boolean | undefined
   /** A ComfyUI backend is configured. */
   comfyConfigured?: boolean | undefined
+  /**
+   * The operator's preferred provider for this modality (from
+   * `provider-registry.json`'s `defaults`). Honored only when that provider is AVAILABLE
+   * (configured AND serves the pinned model per the Supply inventory); otherwise
+   * routing falls back in a deterministic order (bailian, then comfy).
+   */
+  preferredProvider?: ProviderTag | undefined
 }
 
 /** Map a routable modality to the template-modality `templateByModelFile` expects. */
@@ -101,12 +121,50 @@ function templateModality(modality: RoutableModality): 'image' | 'video' | 'audi
   return modality
 }
 
-/** The Bailian family a modality maps to, when a Bailian backend serves it. */
+/**
+ * The Bailian family a modality maps to, when a Bailian backend serves it. The
+ * family NAME comes from the provider registry (`bailian`/<modality> binding), so
+ * the modality→family wiring is config, not code; the configured-flag gate is
+ * unchanged.
+ */
 function bailianFamily(modality: RoutableModality, opts: ResolveOptions): BackendFamily | undefined {
-  if (modality === 'image') return opts.bailianImage === true ? 'bailian-image' : undefined
-  if (modality === 'video') return opts.bailianVideo === true ? 'bailian-video' : undefined
-  if (modality === 'audio') return opts.bailianTts === true ? 'bailian-tts' : undefined
+  const family = familyFor('bailian', modality)
+  if (family === undefined) return undefined
+  if (modality === 'image') return opts.bailianImage === true ? family : undefined
+  if (modality === 'video') return opts.bailianVideo === true ? family : undefined
+  if (modality === 'audio') return opts.bailianTts === true ? family : undefined
   return undefined
+}
+
+/** The provider platform a concrete backend family belongs to. */
+function familyTag(family: BackendFamily): ProviderTag {
+  return family === 'comfy' ? 'comfy' : 'bailian'
+}
+
+/**
+ * Deterministic provider fallback order used when the operator's preferred
+ * provider is NOT available. Bailian first (matches the curated defaults), then
+ * ComfyUI. Deterministic — never random — so routing stays reproducible.
+ */
+const PROVIDER_FALLBACK_ORDER: readonly ProviderTag[] = ['bailian', 'comfy']
+
+/**
+ * Pick one backend family from the AVAILABLE candidates: the operator's
+ * `preferred` provider when it is among them, else the first in
+ * {@link PROVIDER_FALLBACK_ORDER}, else the first candidate. Returns `undefined`
+ * only when there are no candidates at all (nothing configured serves the pin).
+ */
+function selectFamily(candidates: readonly BackendFamily[], preferred: ProviderTag | undefined): BackendFamily | undefined {
+  if (candidates.length === 0) return undefined
+  if (preferred !== undefined) {
+    const match = candidates.find((family): boolean => familyTag(family) === preferred)
+    if (match !== undefined) return match
+  }
+  for (const tag of PROVIDER_FALLBACK_ORDER) {
+    const match = candidates.find((family): boolean => familyTag(family) === tag)
+    if (match !== undefined) return match
+  }
+  return candidates[0]
 }
 
 /**
@@ -125,35 +183,43 @@ export function backendForModel(
 
   // No pin: keep the historical default (ComfyUI first when configured).
   if (trimmed === '') {
-    if (opts.comfyConfigured === true) return 'comfy'
+    if (opts.comfyConfigured === true) return familyFor('comfy', modality)
     return bailianFamily(modality, opts)
   }
 
-  // Primary: the published Supply inventory.
+  // Primary: the published Supply inventory KNOWS this pin. Collect every
+  // AVAILABLE provider — configured AND listed by the inventory as serving the
+  // pin — then let the operator's preferred provider (provider-registry.json) win,
+  // else fall back in a deterministic order (bailian, then comfy).
   const tags = inventory.get(trimmed.toLowerCase())
   if (tags !== undefined) {
-    if (tags.has('comfy')) return 'comfy'
+    const candidates: BackendFamily[] = []
     if (tags.has('bailian')) {
       const family = bailianFamily(modality, opts)
-      if (family !== undefined) return family
-      // A Bailian-served modality with NO Bailian backend configured: ComfyUI
-      // is then the only configured backend that can serve the node, so fall
-      // back to it. Reporting `undefined` here instead wedged the modality:
-      // the pre-run health gate skips graphs with no comfy-resolved generator,
-      // so a stale fail-closed readiness snapshot was never refreshed and the
-      // D15 gate rejected every run of that modality.
-      return opts.comfyConfigured === true ? 'comfy' : undefined
+      if (family !== undefined) candidates.push(family)
     }
+    const comfyFamily = familyFor('comfy', modality)
+    if (tags.has('comfy') && opts.comfyConfigured === true && comfyFamily !== undefined) candidates.push(comfyFamily)
+    // ANTI-WEDGE (preserved): the inventory knows the pin but NO configured
+    // backend serves it there. Fall back to any configured backend for the
+    // modality so it never wedges — reporting `undefined` here once stranded the
+    // modality: the pre-run health gate skips graphs with no comfy-resolved
+    // generator, so a stale fail-closed readiness snapshot was never refreshed
+    // and the D15 gate rejected every run of that modality.
+    if (candidates.length === 0 && opts.comfyConfigured === true && comfyFamily !== undefined) candidates.push(comfyFamily)
+    // `undefined` => nothing is configured to serve this pin; the D15
+    // availability gate turns that into a `customer_service` room warning.
+    return selectFamily(candidates, opts.preferredProvider)
   }
 
   // Fallback (no inventory entry): a bundled ComfyUI weight wins ...
   if (opts.templates !== undefined
     && templateByModelFile(opts.templates, trimmed, templateModality(modality)) !== undefined) {
-    return 'comfy'
+    return familyFor('comfy', modality)
   }
   // ... else a configured Bailian backend for this modality ...
   const family = bailianFamily(modality, opts)
   if (family !== undefined) return family
   // ... else ComfyUI when configured.
-  return opts.comfyConfigured === true ? 'comfy' : undefined
+  return opts.comfyConfigured === true ? familyFor('comfy', modality) : undefined
 }

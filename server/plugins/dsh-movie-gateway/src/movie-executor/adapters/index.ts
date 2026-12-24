@@ -337,9 +337,27 @@ function generatorHandler(schema: MovieNodeSchema): NodeHandler {
           const refs: unknown[] = []
           for (const link of list) {
             const sourceType = ctx.linkSourceType?.(link[0], link[1])
-            const resolved = ctx.resolve(link[0], link[1])
             const rawAxis = ctx.linkSourceWidget?.(link[0], 'axis')
             const sourceAxis = rawAxis !== undefined && isStyleAxis(rawAxis) ? rawAxis : undefined
+            // df13 bundle-as-token: when this firing's token carries TYPED
+            // pieces with mixed modality (the storyboard fan-out's [shot text,
+            // frame image] bundle), the link-level source output type cannot
+            // tell the two apart — route each piece by its OWN declared type
+            // (IMAGE → references, TEXT → prompt material) so the shot-plan
+            // line reaches `prompt` and the frame reaches `image`.
+            const pieces = ctx.resolvePieces?.(link[0], link[1])
+            if (pieces !== undefined && pieces.some((piece): boolean => piece.type !== undefined) && new Set(pieces.map((piece): string => (piece.type ?? '').toUpperCase())).size > 1) {
+              for (const piece of pieces) {
+                const type = (piece.type ?? '').toUpperCase()
+                if (type === 'IMAGE') refs.push(piece.artifact)
+                else if (type === 'TEXT') {
+                  const shown = display(piece.artifact)
+                  if (shown !== '') texts.push(shown)
+                }
+              }
+              continue
+            }
+            const resolved = ctx.resolve(link[0], link[1])
             // A variadic-output source (Cache) delivers an ordered ARRAY through
             // one link; route each element exactly like the whole value would be.
             const elements = Array.isArray(resolved) ? resolved : [resolved]

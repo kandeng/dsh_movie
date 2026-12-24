@@ -29,7 +29,7 @@ import {
 } from '@dsh-movie/protocol'
 import { CANNED_OBJECT_INFO } from '../fixtures.ts'
 import type { CacheArrival } from '../workspace-store.ts'
-import type { CacheCard } from '@dsh-movie/protocol'
+import type { CacheCard, TokenPiece } from '@dsh-movie/protocol'
 import type { MediaProvider } from './media-provider.ts'
 import type { ModelAvailability } from './model-catalog.ts'
 
@@ -162,6 +162,16 @@ export interface NodeHandlerContext {
   inputs: Record<string, unknown>
   /** Resolves link tuples to upstream artifacts (topo order guarantees presence). */
   resolve: UpstreamResolver
+  /**
+   * df13 bundle-as-token: resolves a link to the TYPED pieces of the token
+   * this firing's wave carries from that source (artifact + piece type +
+   * bundle role), or `undefined` when the source sent nothing. The unified
+   * `REF` slot adapter routes a MIXED bundle (e.g. the storyboard fan-out's
+   * [shot text, frame image] emission) per piece type through this seam,
+   * which {@link resolve} cannot do — it flattens pieces to bare artifacts
+   * and the link-level source output type cannot tell the two apart.
+   */
+  resolvePieces?: ((sourceId: string, slotIndex: number) => readonly TokenPiece[] | undefined) | undefined
   /**
    * Declared output-slot type of a link's source (e.g. `TEXT`, `STORYBOARD`),
    * or `undefined` when the source class or slot is not protocol-declared.

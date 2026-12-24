@@ -37,6 +37,7 @@
  */
 
 import type { MediaGeneration, MediaProvider } from './media-provider.ts'
+import { resolveProviderConnection } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface VideoProviderLogger {
@@ -62,9 +63,6 @@ export interface VideoModelConfig {
   timeoutMs: number
 }
 
-/** The default DashScope video-synthesis host (the `/api/v1` prefix is appended below). */
-const DEFAULT_VIDEO_BASE_URL = 'https://dashscope.aliyuncs.com'
-
 /**
  * Resolve the video-model config from the environment (D15 settings gate).
  * Video is `available` when a Bailian key is present; the model id is optional
@@ -75,13 +73,13 @@ const DEFAULT_VIDEO_BASE_URL = 'https://dashscope.aliyuncs.com'
  */
 export function videoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VideoModelConfig | undefined {
   const model = (env['DSH_VIDEO_MODEL'] ?? '').trim()
-  const apiKey = (env['DSH_VIDEO_API_KEY'] ?? env['BAILIAN_API_KEY'] ?? '').trim()
+  // Base URL + key come from the provider registry (`bailian`/`video` binding):
+  // DSH_VIDEO_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default, with the
+  // /api/v1 suffix appended when missing (a deployment-wide token-plan host whose
+  // keys are invalid on the public dashscope host still wins over the default) —
+  // exactly the previous inline logic, now config-driven.
+  const { baseUrl, apiKey } = resolveProviderConnection('bailian', 'video', env)
   if (apiKey === '') return undefined
-  // Mirror the TTS leg + `server/test/bailian_video_check.py`: a deployment-wide
-  // BAILIAN_BASE_URL (e.g. a token-plan endpoint whose keys are invalid on the
-  // public dashscope host) wins over the default; DSH_VIDEO_BASE_URL overrides.
-  const rawBase = (env['DSH_VIDEO_BASE_URL'] ?? env['BAILIAN_BASE_URL'] ?? DEFAULT_VIDEO_BASE_URL).trim().replace(/\/+$/, '')
-  const baseUrl = rawBase.endsWith('/api/v1') ? rawBase : `${rawBase}/api/v1`
   const audio = (env['DSH_VIDEO_AUDIO'] ?? 'true').trim().toLowerCase() !== 'false'
   const pollIntervalMs = Number(env['DSH_VIDEO_POLL_MS'] ?? '3000')
   const timeoutMs = Number(env['DSH_VIDEO_TIMEOUT_MS'] ?? '300000')

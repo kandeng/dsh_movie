@@ -38,7 +38,7 @@ import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsC
 import { createBailianImageProvider, imageConfigFromEnv } from './movie-executor/bailian-image-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import { backendForModel, inventoryServesModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
-import { preferredModelFor } from './movie-executor/model-defaults.ts'
+import { preferredModelFor, preferredProviderFor } from './movie-executor/model-defaults.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
 import type { MatrixUserId, PromptGraph } from '@dsh-movie/protocol'
@@ -399,7 +399,7 @@ export function apply(ctx: Context, config: Config): void {
       audio: ttsConfig?.defaultModel.trim() || undefined,
     }
     const resolveModel = (pin: string | undefined, modality: RoutableModality): BackendFamily | undefined =>
-      backendForModel(pin?.trim() || DEFAULT_PIN_OF_MODALITY[modality], modality, resolveOpts)
+      backendForModel(pin?.trim() || DEFAULT_PIN_OF_MODALITY[modality], modality, { ...resolveOpts, preferredProvider: preferredProviderFor(modality) })
     // Route functional generators (D15 + P8 D2) by class AND by the node's
     // configured model pin: `image`/`video`/`audio` are the ComfyUI legs,
     // `bailianVideo`/`bailianTts` the Bailian legs a pin can select. `resolve`

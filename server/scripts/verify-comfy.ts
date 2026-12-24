@@ -36,6 +36,10 @@ import {
 } from '../plugins/dsh-movie-gateway/src/movie-executor/comfy-templates.ts'
 import { cannedMediaProvider, createRoutingMediaProvider, type MediaGeneration } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
 import { backendForModel, setSupplyInventory } from '../plugins/dsh-movie-gateway/src/movie-executor/model-routing.ts'
+import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, resolveProviderConnection } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
+import { videoConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/video-provider.ts'
+import { imageConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/bailian-image-provider.ts'
+import { ttsConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/tts-provider.ts'
 import { fetchRefBytes, isResolvableRef, refToDataUri } from '../plugins/dsh-movie-gateway/src/movie-executor/media-refs.ts'
 import { startPromptJob, type RunPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/runner.ts'
 import { PERMISSIVE_AVAILABILITY } from '../plugins/dsh-movie-gateway/src/movie-executor/model-catalog.ts'
@@ -283,6 +287,32 @@ async function main(): Promise<void> {
   check('routing: VideoGenerator → video route', (await routing.generate('VideoGenerator', {})).media === 'vid')
   check('routing: legacy step → canned fallback', (await routing.generate('MovieTextToImage', {})).media === 'canned')
 
+  /* --- M2: i2v capability policy — the Bailian cloud seam can only fetch a
+   * PUBLIC img_url, so a video pin resolving to bailian-video with room-local
+   * (mxc:// / path) frame references must ride the ComfyUI leg (which uploads
+   * the frame server-side) instead of silently losing the conditioning. --- */
+  const i2vRouting = createRoutingMediaProvider({
+    video: tag('vid'),
+    bailianVideo: tag('bailian-vid'),
+    fallback: cannedMediaProvider,
+    resolve: () => 'bailian-video',
+  })
+  check('routing: a bailian-video pin with an mxc:// frame reference rides the ComfyUI i2v leg',
+    (await i2vRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'vid')
+  check('routing: a bailian-video pin with a server-local frame path rides the ComfyUI i2v leg',
+    (await i2vRouting.generate('VideoGenerator', { image: '/home/robot/.dsh/workspaces/room-x/artifacts/4-1.png' })).media === 'vid')
+  check('routing: a bailian-video pin with a public https frame reference keeps the Bailian leg',
+    (await i2vRouting.generate('VideoGenerator', { image: ['https://x/frame.png'] })).media === 'bailian-vid')
+  check('routing: a bailian-video pin with no image reference (t2v) keeps the Bailian leg',
+    (await i2vRouting.generate('VideoGenerator', { prompt: 'a scene' })).media === 'bailian-vid')
+  const bailianOnlyRouting = createRoutingMediaProvider({
+    bailianVideo: tag('bailian-vid'),
+    fallback: cannedMediaProvider,
+    resolve: () => 'bailian-video',
+  })
+  check('routing: without a ComfyUI leg an mxc:// i2v run stays on Bailian (prompt-only degradation, no fail)',
+    (await bailianOnlyRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'bailian-vid')
+
   /* --- M2: Supply-driven pin routing (bailian-image leg + fix B fallback) --- */
   setSupplyInventory([{ providerType: 'bailian', modelIds: ['qwen-image-3.0-pro'] }])
   check('pin routing: a bailian-tagged image pin resolves to bailian-image when the leg is configured',
@@ -291,6 +321,69 @@ async function main(): Promise<void> {
     backendForModel('qwen-image-3.0-pro', 'image', { comfyConfigured: true }) === 'comfy')
   check('pin routing: a bailian-tagged image pin with NO backend at all resolves to undefined',
     backendForModel('qwen-image-3.0-pro', 'image', {}) === undefined)
+  // Bailian precedence: when BOTH platforms publish the SAME id, the Bailian
+  // family wins; ComfyUI is the fallback only when no Bailian leg is configured.
+  setSupplyInventory([
+    { providerType: 'bailian', modelIds: ['qwen-image-3.0-pro'] },
+    { providerType: 'local-comfy', modelIds: ['qwen-image-3.0-pro'] },
+  ])
+  check('pin routing: a same-name id served by BOTH platforms prefers Bailian over ComfyUI',
+    backendForModel('qwen-image-3.0-pro', 'image', { bailianImage: true, comfyConfigured: true }) === 'bailian-image')
+  check('pin routing: a same-name id falls back to ComfyUI when no Bailian leg is configured',
+    backendForModel('qwen-image-3.0-pro', 'image', { comfyConfigured: true }) === 'comfy')
+  // Operator provider default (provider-registry.json `defaults`): the preferred provider wins
+  // when it is AVAILABLE (configured AND serves the pin); otherwise routing falls
+  // back in a deterministic order (bailian, then comfy) — never random.
+  check('pin routing: preferred=comfy picks ComfyUI when both platforms serve the id',
+    backendForModel('qwen-image-3.0-pro', 'image', { bailianImage: true, comfyConfigured: true, preferredProvider: 'comfy' }) === 'comfy')
+  check('pin routing: preferred=bailian picks Bailian when both platforms serve the id',
+    backendForModel('qwen-image-3.0-pro', 'image', { bailianImage: true, comfyConfigured: true, preferredProvider: 'bailian' }) === 'bailian-image')
+  check('pin routing: preferred=comfy falls back to Bailian when ComfyUI is not configured',
+    backendForModel('qwen-image-3.0-pro', 'image', { bailianImage: true, preferredProvider: 'comfy' }) === 'bailian-image')
+  check('pin routing: preferred=bailian falls back to ComfyUI when no Bailian leg is configured',
+    backendForModel('qwen-image-3.0-pro', 'image', { comfyConfigured: true, preferredProvider: 'bailian' }) === 'comfy')
+  check('pin routing: no configured provider for a served id resolves to undefined (D15 warns the room)',
+    backendForModel('qwen-image-3.0-pro', 'image', { preferredProvider: 'bailian' }) === undefined)
+  // Provider registry (server/provider-registry.json): the name↔connection wiring
+  // is config, not code. These lock the resolved base URL / key byte-identical to
+  // the previous hardcoded *ConfigFromEnv logic, including the per-leg /api/v1
+  // asymmetry (video/image append it; audio/TTS does NOT).
+  check('registry: path targets server/provider-registry.json',
+    PROVIDER_REGISTRY_PATH.endsWith('/server/provider-registry.json'), PROVIDER_REGISTRY_PATH)
+  check('registry: familyFor maps bailian modalities to their backend families',
+    familyFor('bailian', 'video') === 'bailian-video' && familyFor('bailian', 'image') === 'bailian-image' && familyFor('bailian', 'audio') === 'bailian-tts')
+  check('registry: familyFor maps every comfy modality to the comfy family',
+    familyFor('comfy', 'video') === 'comfy' && familyFor('comfy', 'image') === 'comfy' && familyFor('comfy', 'audio') === 'comfy')
+  check('registry: video default baseUrl carries the /api/v1 suffix (no env)',
+    resolveProviderConnection('bailian', 'video', {}).baseUrl === 'https://dashscope.aliyuncs.com/api/v1',
+    resolveProviderConnection('bailian', 'video', {}).baseUrl)
+  check('registry: audio default baseUrl OMITS /api/v1 (the TTS path is added at request time)',
+    resolveProviderConnection('bailian', 'audio', {}).baseUrl === 'https://dashscope.aliyuncs.com',
+    resolveProviderConnection('bailian', 'audio', {}).baseUrl)
+  check('registry: BAILIAN_BASE_URL overrides the default and gets /api/v1 appended (video)',
+    resolveProviderConnection('bailian', 'video', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl === 'https://token-plan.example.com/api/v1',
+    resolveProviderConnection('bailian', 'video', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl)
+  check('registry: BAILIAN_BASE_URL overrides the default WITHOUT a suffix (audio)',
+    resolveProviderConnection('bailian', 'audio', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl === 'https://token-plan.example.com',
+    resolveProviderConnection('bailian', 'audio', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl)
+  check('registry: a per-modality DSH_*_BASE_URL wins over BAILIAN_BASE_URL and is not double-suffixed',
+    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', DSH_IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl === 'https://image.example.com/api/v1',
+    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', DSH_IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl)
+  check('registry: apiKey resolves modality-then-provider env (first DEFINED wins; an empty value short-circuits)',
+    resolveProviderConnection('bailian', 'video', { BAILIAN_API_KEY: 'k' }).apiKey === 'k'
+      && resolveProviderConnection('bailian', 'video', { DSH_VIDEO_API_KEY: 'v', BAILIAN_API_KEY: 'k' }).apiKey === 'v'
+      && resolveProviderConnection('bailian', 'video', { DSH_VIDEO_API_KEY: '', BAILIAN_API_KEY: 'k' }).apiKey === '')
+  check('registry: no key ⇒ empty apiKey (the leg stays unconfigured)',
+    resolveProviderConnection('bailian', 'video', {}).apiKey === '')
+  check('videoConfigFromEnv delegates to the registry (baseUrl + /api/v1 suffix; keyless ⇒ undefined)',
+    videoConfigFromEnv({ BAILIAN_API_KEY: 'k' })?.baseUrl === 'https://dashscope.aliyuncs.com/api/v1' && videoConfigFromEnv({}) === undefined)
+  check('imageConfigFromEnv delegates to the registry (baseUrl + /api/v1 suffix; keyless ⇒ undefined)',
+    imageConfigFromEnv({ BAILIAN_API_KEY: 'k' })?.baseUrl === 'https://dashscope.aliyuncs.com/api/v1' && imageConfigFromEnv({}) === undefined)
+  check('ttsConfigFromEnv delegates to the registry (baseUrl WITHOUT /api/v1; keyless ⇒ undefined)',
+    ttsConfigFromEnv({ BAILIAN_API_KEY: 'k' })?.baseUrl === 'https://dashscope.aliyuncs.com' && ttsConfigFromEnv({}) === undefined)
+  check('registry: the compiled-in fallback still carries the shipped families + audio default (kept in sync)',
+    DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.video.family === 'bailian-video'
+      && DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.audio.baseUrl === 'https://dashscope.aliyuncs.com')
   setSupplyInventory([])
   const bailianImageRouting = createRoutingMediaProvider({
     image: tag('img'),

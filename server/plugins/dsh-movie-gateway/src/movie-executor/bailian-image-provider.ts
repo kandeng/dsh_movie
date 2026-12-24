@@ -39,6 +39,7 @@
 import { imageDimsFromFormat, imageRefs } from './comfy-provider.ts'
 import { refToDataUri, type MxcDownloader } from './media-refs.ts'
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
+import { resolveProviderConnection } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface ImageProviderLogger {
@@ -60,9 +61,6 @@ export interface ImageModelConfig {
   timeoutMs: number
 }
 
-/** The default DashScope multimodal-generation host (`/api/v1` appended below). */
-const DEFAULT_IMAGE_BASE_URL = 'https://dashscope.aliyuncs.com'
-
 /**
  * Resolve the image-model config from the environment (D15 settings gate).
  * Mirrors {@link ./video-provider.ts}: the key gates the leg, the node pin
@@ -71,12 +69,13 @@ const DEFAULT_IMAGE_BASE_URL = 'https://dashscope.aliyuncs.com'
  * @returns the config, or `undefined` when no Bailian key is configured.
  */
 export function imageConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ImageModelConfig | undefined {
-  const apiKey = (env['DSH_IMAGE_API_KEY'] ?? env['BAILIAN_API_KEY'] ?? '').trim()
+  // Base URL + key come from the provider registry (`bailian`/`image` binding):
+  // DSH_IMAGE_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default, with the
+  // /api/v1 suffix appended when missing — same precedence as the video/TTS legs
+  // (a deployment-wide token-plan host wins over the public default), now
+  // config-driven.
+  const { baseUrl, apiKey } = resolveProviderConnection('bailian', 'image', env)
   if (apiKey === '') return undefined
-  // Same precedence as the video/TTS legs: a deployment-wide token-plan host
-  // wins over the public default; DSH_IMAGE_BASE_URL overrides both.
-  const rawBase = (env['DSH_IMAGE_BASE_URL'] ?? env['BAILIAN_BASE_URL'] ?? DEFAULT_IMAGE_BASE_URL).trim().replace(/\/+$/, '')
-  const baseUrl = rawBase.endsWith('/api/v1') ? rawBase : `${rawBase}/api/v1`
   const timeoutMs = Number(env['DSH_IMAGE_TIMEOUT_MS'] ?? '300000')
   return {
     baseUrl,

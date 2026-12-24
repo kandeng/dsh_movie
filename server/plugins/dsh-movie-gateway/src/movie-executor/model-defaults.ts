@@ -22,42 +22,51 @@
  * deployment whose account lacks the head model still lands on a variant it
  * does serve once the client publishes its Supply inventory.
  *
+ * Each modality ALSO carries a preferred PROVIDER (`bailian` | `comfy`). The
+ * routing layer (`model-routing.backendForModel`) honors it only when that
+ * provider is AVAILABLE (configured AND serving the pin per the live Supply
+ * inventory); otherwise it falls back deterministically (bailian, then comfy) and
+ * the D15 gate warns the room when nothing is available.
+ *
  * The preference lists are NOT hardcoded here: they live in the human-editable
- * `server/model-defaults.json` (next to `.env` / `comfy.env`, so an operator can
- * find and edit it without touching plugin source — no code change, just a
- * gateway restart). {@link loadPreferredModels} reads and validates that file
- * once and caches it; a missing or malformed file (or one invalid modality)
- * degrades to the SAME defaults compiled in as {@link PREFERRED_MODELS} below,
- * so a bad edit can never break boot.
+ * `server/provider-registry.json` (the unified provider config, next to `.env` /
+ * `comfy.env`, so an operator can find and edit it without touching plugin source
+ * — no code change, just a gateway restart). The preferred PROVIDER per modality
+ * is its `defaults.<modality>.provider`; the best-first MODEL list is the chosen
+ * provider's `models.providers.<provider>.modalities.<modality>.models` catalog.
+ * {@link loadPreferredModels} reads and validates that file once and caches it; a
+ * missing or malformed file (or one invalid field) degrades to the SAME defaults
+ * compiled in as {@link PREFERRED_MODELS} / {@link PREFERRED_PROVIDERS} below, so
+ * a bad edit can never break boot.
  *
  * @module dsh-movie-gateway/movie-executor/model-defaults
  */
 
 import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import type { RoutableModality } from './model-routing.ts'
+import type { ProviderTag, RoutableModality } from './model-routing.ts'
+import { PROVIDER_REGISTRY_PATH } from './provider-registry.ts'
 
 /**
- * Absolute path of the human-editable config: `server/model-defaults.json`.
- * Derived the same way `index.ts` computes `serverRoot` — this module sits at
- * `server/plugins/dsh-movie-gateway/src/movie-executor/`, so four levels up is
- * `server/`. Resolving from `import.meta.url` keeps it correct whether the
- * gateway runs from source or a compiled `lib/` at the same depth.
+ * Absolute path of the human-editable config: the unified
+ * `server/provider-registry.json` (shared with the connection loader in
+ * `provider-registry.ts`, so there is exactly ONE provider config file and ONE
+ * source of its path). This module reads only its `defaults` block (preferred
+ * provider per modality) and each provider's `models` catalog.
  */
-const CONFIG_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', 'model-defaults.json')
+const CONFIG_PATH = PROVIDER_REGISTRY_PATH
 
 /**
  * The resolved absolute path of the human-editable config the loader reads.
  * Exported for verification/observability (proves the loader targets
- * `server/model-defaults.json`, not a stale path).
+ * `server/provider-registry.json`, not a stale path).
  */
 export const MODEL_DEFAULTS_CONFIG_PATH = CONFIG_PATH
 
 /**
  * Compiled-in best-first fallback preferred model ids per generator modality.
- * Used ONLY when `model-defaults.json` is absent or malformed; keep these in
- * sync with the JSON's shipped values. Index 0 is the proven/entitled default;
+ * Used ONLY when `provider-registry.json` is absent/malformed or a modality's
+ * `models` catalog is missing; keep these in sync with the JSON's shipped values.
+ * Index 0 is the proven/entitled default;
  * later entries are fallbacks chosen only when the connected Supply inventory
  * serves them but not the head.
  */
@@ -72,44 +81,107 @@ export const PREFERRED_MODELS: Readonly<Record<RoutableModality, readonly string
   audio: ['qwen-audio-3.0-tts-plus'],
 }
 
+/**
+ * Compiled-in fallback preferred PROVIDER per generator modality. Used ONLY when
+ * `provider-registry.json` is absent/malformed or omits a modality's `defaults`
+ * `provider`.
+ * Bailian is the default (matches the curated model heads, which are DashScope
+ * ids); the routing layer honors it only when Bailian is actually available.
+ */
+export const PREFERRED_PROVIDERS: Readonly<Record<RoutableModality, ProviderTag>> = {
+  video: 'bailian',
+  image: 'bailian',
+  audio: 'bailian',
+}
+
 /** The generator modalities this table covers (mirrors {@link RoutableModality}). */
 const MODALITIES: readonly RoutableModality[] = ['video', 'image', 'audio']
 
-let cached: Readonly<Record<RoutableModality, readonly string[]>> | undefined
+/** The cached, fully-populated defaults table (models + providers). */
+interface DefaultsTable {
+  models: Readonly<Record<RoutableModality, readonly string[]>>
+  providers: Readonly<Record<RoutableModality, ProviderTag>>
+}
+
+let cachedTable: DefaultsTable | undefined
 
 /** True when `v` is a non-empty array of non-empty strings. */
 function isStringList(v: unknown): v is string[] {
   return Array.isArray(v) && v.length > 0 && v.every((x): x is string => typeof x === 'string' && x.trim() !== '')
 }
 
+/** Coerce a JSON value to a valid provider tag, or `undefined` when invalid. */
+function asProviderTag(v: unknown): ProviderTag | undefined {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : ''
+  return s === 'bailian' || s === 'comfy' ? s : undefined
+}
+
+/** Coerce a JSON value to a plain object, or `undefined` when it is not one. */
+function asObject(v: unknown): Record<string, unknown> | undefined {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
+}
+
 /**
- * Load (and cache) the effective preferred-model table from the human-editable
- * `server/model-defaults.json`, layering each VALID modality list over the
- * compiled-in {@link PREFERRED_MODELS} fallback. A missing/unreadable/malformed
- * file keeps the whole fallback; a single invalid modality keeps just that
- * modality's fallback. This never throws, so a bad edit cannot break gateway
- * boot.
- * @returns the resolved best-first table (always fully populated).
+ * Load (and cache) the effective defaults table from the human-editable
+ * `server/provider-registry.json`, layering each VALID field over the compiled-in
+ * {@link PREFERRED_MODELS} / {@link PREFERRED_PROVIDERS} fallbacks. Per modality:
+ * the preferred provider comes from `defaults.<modality>.provider`; the best-first
+ * model list comes from the preferred provider's
+ * `models.providers.<provider>.modalities.<modality>.models` catalog. A
+ * missing/unreadable/malformed file keeps the whole fallback; a single invalid
+ * field keeps just that field's fallback. Never throws, so a bad edit cannot
+ * break gateway boot.
+ * @returns the resolved table (models + providers, always fully populated).
  */
-export function loadPreferredModels(): Readonly<Record<RoutableModality, readonly string[]>> {
-  if (cached !== undefined) return cached
-  const table: Record<RoutableModality, readonly string[]> = {
+function loadTable(): DefaultsTable {
+  if (cachedTable !== undefined) return cachedTable
+  const models: Record<RoutableModality, readonly string[]> = {
     video: PREFERRED_MODELS.video,
     image: PREFERRED_MODELS.image,
     audio: PREFERRED_MODELS.audio,
   }
+  const providers: Record<RoutableModality, ProviderTag> = {
+    video: PREFERRED_PROVIDERS.video,
+    image: PREFERRED_PROVIDERS.image,
+    audio: PREFERRED_PROVIDERS.audio,
+  }
   try {
-    const raw = readFileSync(CONFIG_PATH, 'utf8')
-    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) as Record<string, unknown>
+    const defaults = asObject(parsed['defaults'])
+    const providersBlock = asObject(asObject(parsed['models'])?.['providers'])
     for (const modality of MODALITIES) {
-      const list = parsed[modality]
-      if (isStringList(list)) table[modality] = list.map((id) => id.trim())
+      // (1) preferred provider from the `defaults` block (fallback: compiled).
+      const pref = asProviderTag(asObject(defaults?.[modality])?.['provider'])
+      if (pref !== undefined) providers[modality] = pref
+      // (2) best-first model catalog from the preferred provider's modality binding.
+      const providerDef = asObject(providersBlock?.[providers[modality]])
+      const binding = asObject(asObject(providerDef?.['modalities'])?.[modality])
+      const catalog = binding?.['models']
+      if (isStringList(catalog)) models[modality] = catalog.map((id): string => id.trim())
     }
   } catch {
-    // missing / unreadable / malformed JSON -> keep the compiled-in fallback table
+    // missing / unreadable / malformed JSON -> keep the compiled-in fallbacks
   }
-  cached = table
-  return cached
+  cachedTable = { models, providers }
+  return cachedTable
+}
+
+/**
+ * The effective best-first model-id table (always fully populated).
+ * @returns the resolved per-modality model preference lists.
+ */
+export function loadPreferredModels(): Readonly<Record<RoutableModality, readonly string[]>> {
+  return loadTable().models
+}
+
+/**
+ * The effective preferred-provider table (always fully populated). Each value is
+ * the operator's preferred backend platform for that modality; the routing layer
+ * uses it only when that provider is actually available.
+ * @returns the resolved per-modality provider preferences.
+ */
+export function loadPreferredProviders(): Readonly<Record<RoutableModality, ProviderTag>> {
+  return loadTable().providers
 }
 
 /**
@@ -130,4 +202,15 @@ export function preferredModelFor(
     if (served(id)) return id
   }
   return head
+}
+
+/**
+ * The operator's preferred PROVIDER for one modality (from
+ * `server/provider-registry.json`'s `defaults` block). The routing layer honors it only when that
+ * provider is available; otherwise it falls back in a deterministic order.
+ * @param modality - the generator modality (`image` | `video` | `audio`).
+ * @returns the preferred provider tag (never empty for a known modality).
+ */
+export function preferredProviderFor(modality: RoutableModality): ProviderTag {
+  return loadPreferredProviders()[modality]
 }

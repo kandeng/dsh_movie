@@ -152,18 +152,25 @@ export function stampBundleRoles(pieces: readonly TokenPiece[], bundle: number):
 export interface I2vBundle {
   /** The `FIRST`-role image artifact (the i2v first frame). */
   first: string
-  /** The `LAST`-role image artifact (the i2v last frame). */
-  last: string
+  /**
+   * The `LAST`-role image artifact (the i2v last frame), when the bundle
+   * carries one. A single-frame storyboard emission (one shot line + one
+   * frame) legitimately has no LAST frame — the i2v template animates from
+   * the FIRST frame alone.
+   */
+  last?: string | undefined
   /** The `PROMPT`-role text artifacts, in piece order (may be empty). */
   prompts: string[]
 }
 
 /**
  * Shape validation for the i2v bundle-as-token invariant (§7.3): a bundle
- * fed to an image-to-video core must carry exactly one `FIRST` and one
- * `LAST` image and at least one prompt text. Consumers call this BEFORE
- * invoking the model so a malformed bundle fails loudly with a diagnostic
- * instead of silently rendering the wrong frames.
+ * fed to an image-to-video core must carry exactly one `FIRST` image, AT
+ * MOST one `LAST` image (a first-frame-only bundle is valid — the fan-out
+ * storyboard emission pairs one shot line with one frame), and at least one
+ * prompt text. Consumers call this BEFORE invoking the model so a malformed
+ * bundle fails loudly with a diagnostic instead of silently rendering the
+ * wrong frames.
  * @param pieces - one token's pieces.
  * @returns the ordered frame pair + prompts, or the list of violations
  * (every problem is reported, not just the first).
@@ -182,11 +189,18 @@ export function validateI2vBundle(
   )
   const problems: string[] = []
   if (first.length !== 1) problems.push(`expected exactly 1 FIRST image, got ${first.length}`)
-  if (last.length !== 1) problems.push(`expected exactly 1 LAST image, got ${last.length}`)
+  if (last.length > 1) problems.push(`expected at most 1 LAST image, got ${last.length}`)
   if (extraImages.length > 0) problems.push(`${extraImages.length} untagged image(s) — a storyboard bundle carries exactly the FIRST/LAST frame pair`)
   if (prompts.length === 0) problems.push('expected at least 1 PROMPT text')
   if (problems.length > 0) return { ok: false, problems }
-  return { ok: true, bundle: { first: (first[0] as TokenPiece).artifact, last: (last[0] as TokenPiece).artifact, prompts } }
+  return {
+    ok: true,
+    bundle: {
+      first: (first[0] as TokenPiece).artifact,
+      ...(last.length === 1 ? { last: (last[0] as TokenPiece).artifact } : {}),
+      prompts,
+    },
+  }
 }
 
 /**

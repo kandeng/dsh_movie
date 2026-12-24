@@ -748,9 +748,15 @@ async function main(): Promise<void> {
     )
     const noLast = validateI2vBundle(stamped.slice(0, 2))
     check(
-      'T18 a bundle missing its LAST frame names that violation',
-      !noLast.ok && noLast.problems.length === 1 && noLast.problems[0]?.includes('LAST') === true,
+      'T18 a FIRST+PROMPT bundle with no LAST frame validates (single-frame storyboard emission)',
+      noLast.ok === true && noLast.bundle.first === 'frame-a' && noLast.bundle.last === undefined && JSON.stringify(noLast.bundle.prompts) === JSON.stringify(['move gently']),
       JSON.stringify(noLast),
+    )
+    const twoLast = validateI2vBundle(stampBundleRoles([{ artifact: 'p', type: 'TEXT' }, { artifact: 'f1', type: 'IMAGE' }, { artifact: 'f2', type: 'IMAGE' }, { artifact: 'f3', type: 'IMAGE' }], 0))
+    check(
+      'T18 more than one LAST frame is still rejected loudly',
+      !twoLast.ok && twoLast.problems.some((problem): boolean => problem.includes('untagged image')),
+      JSON.stringify(twoLast),
     )
     const good = validateI2vBundle(stamped.slice(0, 3))
     check(
@@ -814,24 +820,29 @@ async function main(): Promise<void> {
       JSON.stringify(roles),
     )
     check(
-      'T19 the media seam saw the frame pair in role order (i2v)',
-      // Batch-parity note: the shared REF adapter routes replay elements by
-      // the Cache's WILDCARD output type, so the prompt text rides along in
-      // the refs — identical on both runtimes. The frame pair keeps FIRST/LAST
-      // order at the head of the refs, which is what the i2v templates pin.
-      JSON.stringify(seamInputs[0]?.['image']) === JSON.stringify(['https://img/first.png', 'https://img/last.png', 'move gently']),
+      'T19 the media seam saw the frame pair in role order and the prompt text as the prompt (i2v)',
+      // df13 per-piece REF routing: a MIXED-type bundle token is routed by
+      // each piece's OWN declared type — the two images keep FIRST/LAST order
+      // in the `image` refs (which is what the i2v templates pin) and the
+      // prompt text rides the `prompt` key instead of leaking into the refs.
+      JSON.stringify(seamInputs[0]?.['image']) === JSON.stringify(['https://img/first.png', 'https://img/last.png']) &&
+        String(seamInputs[0]?.['prompt']) === 'move gently',
       JSON.stringify(seamInputs[0]),
     )
   }
 
-  // T20 — df13 loud failure: a malformed bundle (a single FIRST image with no
-  // LAST frame) rejects BEFORE any model call and names the violation.
+  // T20 — df13 loud failure: a malformed bundle (a THIRD image beyond the
+  // FIRST/LAST frame pair stays untagged) rejects BEFORE any model call and
+  // names the violation. (A FIRST frame with no LAST is VALID since the
+  // single-frame storyboard emission relaxation — covered by T18.)
   {
     let seamCalls = 0
     const graph = graphOf({
-      F: { classType: 'ImageInput', inputs: { image: 'https://img/only.png' } },
+      F: { classType: 'ImageInput', inputs: { image: 'https://img/first.png' } },
+      L: { classType: 'ImageInput', inputs: { image: 'https://img/last.png' } },
+      X: { classType: 'ImageInput', inputs: { image: 'https://img/extra.png' } },
       P: { classType: 'TextInput', inputs: { text: 'move gently' } },
-      C: { classType: 'Cache', inputs: { in: [['F', 0], ['P', 0]] } },
+      C: { classType: 'Cache', inputs: { in: [['F', 0], ['L', 0], ['X', 0], ['P', 0]] } },
       V: { classType: 'VideoGenerator', inputs: { in: ['C', 0] } },
     })
     const recorder = makeRecorder()
@@ -857,7 +868,7 @@ async function main(): Promise<void> {
     const message = outcome.status === 'failed' ? outcome.message : ''
     check(
       'T20 failure names the shape violation',
-      message.includes('shape validation') && message.includes('LAST'),
+      message.includes('shape validation') && message.includes('untagged image'),
       message,
     )
     check('T20 the model was never called', seamCalls === 0 && recorder.failed.length === 1, `seamCalls=${String(seamCalls)}`)
@@ -1839,9 +1850,10 @@ async function main(): Promise<void> {
   }
 
   // T44 — Model-B fan-out (Storyboard): a shot plan of N lines makes ONE media
-  // call per shot and emits N single-piece tokens, so a single-slot SaveOutput
-  // downstream fires once per frame (per-shot review / clipping, no new
-  // downstream semantics). The Character Sheet variant emits exactly `maxItems`
+  // call per shot and emits N tokens — each an [PROMPT shot text, FIRST frame]
+  // bundle when the item carries text — so a single-slot SaveOutput downstream
+  // fires once per frame (per-shot review / clipping, no new downstream
+  // semantics). The Character Sheet variant emits exactly `maxItems`
   // standard views of one description.
   {
     const shotPrompts: string[] = []
@@ -2097,6 +2109,7 @@ async function main(): Promise<void> {
     let textCalls = 0
     let imageCalls = 0
     let videoCalls = 0
+    const videoInputs: Array<Record<string, unknown>> = []
     const recorder = makeRecorder()
     const outcome = await runDataflow({
       graph: prompt,
@@ -2109,9 +2122,10 @@ async function main(): Promise<void> {
           return '1. hero enters\n2. close-up\n3. wide shot'
         },
         media: {
-          generate: async (step: string): Promise<{ artifact: string; media: string }> => {
+          generate: async (step: string, inputs: Record<string, unknown>): Promise<{ artifact: string; media: string }> => {
             if (step === 'VideoGenerator') {
               videoCalls++
+              videoInputs.push(inputs)
               return { artifact: `https://v/clip${String(videoCalls)}.mp4`, media: 'video' }
             }
             imageCalls++
@@ -2129,6 +2143,20 @@ async function main(): Promise<void> {
     check('T48 Storyboard fanned the 3-line shot plan into 3 frames', imageCalls === 3, `imageCalls=${String(imageCalls)}`)
     check('T48 VideoGenerator rendered one clip per frame (3)', videoCalls === 3, `videoCalls=${String(videoCalls)}`)
     check('T48 the single-slot SaveOutput fired once per clip (3)', recorder.executed.filter((node): boolean => node === '7').length === 3, JSON.stringify(recorder.executed))
+    // The clip-irrelevance regression lock: EVERY VideoGenerator firing must
+    // see its shot-plan line as the prompt and its storyboard frame as the
+    // image reference (the fan-out bundle's per-piece REF routing). An empty
+    // prompt here means the provider falls back to a generic clip.
+    check(
+      'T48 every clip firing carried its shot line as the prompt',
+      JSON.stringify(videoInputs.map((entry): unknown => entry['prompt'])) === JSON.stringify(['hero enters', 'close-up', 'wide shot']),
+      JSON.stringify(videoInputs.map((entry): unknown => entry['prompt'])),
+    )
+    check(
+      'T48 every clip firing carried its storyboard frame as the image reference',
+      JSON.stringify(videoInputs.map((entry): unknown => entry['image'])) === JSON.stringify([['https://img/frame1.png'], ['https://img/frame2.png'], ['https://img/frame3.png']]),
+      JSON.stringify(videoInputs.map((entry): unknown => entry['image'])),
+    )
   }
 
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)
