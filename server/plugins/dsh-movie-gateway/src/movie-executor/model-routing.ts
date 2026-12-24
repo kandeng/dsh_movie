@@ -71,6 +71,17 @@ export function setSupplyInventory(entries: SupplyInventoryEntry[]): void {
 /** The modalities the resolver dispatches (the generator node modalities). */
 export type RoutableModality = 'image' | 'video' | 'audio'
 
+/**
+ * Whether the connected Supply inventory serves a model id (any platform).
+ * Used by the curated-default resolver to refine a modality's default down to a
+ * variant the connected account actually offers.
+ * @param id - the model card id to test.
+ * @returns true when some connected provider published this id.
+ */
+export function inventoryServesModel(id: string): boolean {
+  return inventory.has(id.trim().toLowerCase())
+}
+
 /** Inputs the fallback rule needs when the inventory has no entry for a pin. */
 export interface ResolveOptions {
   /** Bundled ComfyUI templates, for the weight-filename match. */

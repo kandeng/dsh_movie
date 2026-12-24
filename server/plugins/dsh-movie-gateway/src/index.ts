@@ -37,7 +37,8 @@ import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-
 import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
 import { createBailianImageProvider, imageConfigFromEnv } from './movie-executor/bailian-image-provider.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
-import { backendForModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
+import { backendForModel, inventoryServesModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
+import { preferredModelFor } from './movie-executor/model-defaults.ts'
 import type { ModelAvailability } from './movie-executor/model-catalog.ts'
 import type { MovieGateway, MovieGatewayInfo } from './types.ts'
 import type { MatrixUserId, PromptGraph } from '@dsh-movie/protocol'
@@ -330,7 +331,13 @@ export function apply(ctx: Context, config: Config): void {
     if (aiVoiceSwitch && llmText !== undefined) {
       ctx.logger.warn('[movie-gateway] the AI voice OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice')
     }
-    const videoConfig = videoConfigFromEnv(bailianEnv)
+    const videoConfigRaw = videoConfigFromEnv(bailianEnv)
+    // Auto-default: a pin-less VideoGenerator must never hard-fail with "no
+    // video model". When DSH_VIDEO_MODEL is unset, fall back to the curated
+    // best-first Bailian default (refined by the connected Supply inventory).
+    const videoConfig = videoConfigRaw === undefined || videoConfigRaw.model !== ''
+      ? videoConfigRaw
+      : { ...videoConfigRaw, model: preferredModelFor('video', inventoryServesModel) }
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
     // Server-side `mxc://` media resolver (the reference-image seam). The Studio
     // client submits a canvas upload / chat pick as a Matrix `mxc://` content URI
@@ -360,7 +367,12 @@ export function apply(ctx: Context, config: Config): void {
     // the Happyhorse video leg — the Studio editor's pinned model (e.g.
     // `qwen-image-3.0-pro`) is authoritative, so a `bailian-image` pin rides
     // THIS leg while checkpoint-filename pins keep the ComfyUI image leg.
-    const bailianImageConfig = imageConfigFromEnv(bailianEnv)
+    const bailianImageConfigRaw = imageConfigFromEnv(bailianEnv)
+    // Auto-default (mirror of the video leg): DSH_IMAGE_MODEL unset -> curated
+    // best-first Bailian image default so pin-less nodes still render.
+    const bailianImageConfig = bailianImageConfigRaw === undefined || bailianImageConfigRaw.model !== ''
+      ? bailianImageConfigRaw
+      : { ...bailianImageConfigRaw, model: preferredModelFor('image', inventoryServesModel) }
     const bailianImageProvider = bailianImageConfig === undefined ? undefined : createBailianImageProvider(bailianImageConfig, ctx.logger, mxcDownloader)
     // Supply-driven model-pin → backend-family resolver. The primary source of
     // truth is the client-published Supply inventory (the connected providers'

@@ -78,6 +78,7 @@ import { selectFamily, universalFamily, UNIVERSAL_FAMILY_ID } from './clarify/fa
 import type { ClarifyAction } from './clarify/policy.ts'
 import { missingModalities, nextAction, silenceDecision } from './clarify/policy.ts'
 import * as render from './clarify/render.ts'
+import { isRetryIntent } from './plan-executor.ts'
 import type { ClarifyStore } from './clarify/store.ts'
 import type { BlackboardStore, LifecycleKind } from './blackboard.ts'
 import { appendLifecycle, assembleBlackboard } from './blackboard.ts'
@@ -292,6 +293,7 @@ function bump(map: Record<string, number>, key: string): void {
 export type AgentDecision =
   | { action: 'silent' }
   | { action: 'answer-question'; body: string }
+  | { action: 'retry-plan' }
   | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step' }
   | { action: 'gate-preempt'; update: BeliefUpdate }
   | { action: 'card-info'; topic: string }
@@ -845,12 +847,23 @@ export class MovieAgent {
       return this.dispatch(roomId, filmId, senderId, { action: 'answer-question', body }, card, null, [], locale, now)
     }
 
+    // A FAILED plan absorbs an explicit retry/continue intent: re-drive the
+    // pipeline from exactly the step that failed (no re-clarify, no new plan).
+    if (filmId !== null && this.deps.executor.hasFailedPlan(roomId, filmId) && isRetryIntent(body)) {
+      return this.dispatch(roomId, filmId, senderId, { action: 'retry-plan' }, card, null, [], locale, now)
+    }
+
     // IDLE -> THINKING: no active film (or a film with no card) admits a fresh
     // goal, minting a NEW film + newborn card.
     if (filmId === null || card === null) {
       const admitted = await this.admit(roomId, senderId, utterance, locale, now)
       if (admitted.declined !== null) return admitted.declined
-      if (admitted.filmId === null || admitted.card === null) return this.transition(roomId, admitted.filmId, 'silent', null)
+      if (admitted.filmId === null || admitted.card === null) {
+        // Nothing to admit AND nothing resumable: a retry intent must not die
+        // in silence (see {@link retryMiss}).
+        if (isRetryIntent(body)) await this.retryMiss(roomId, locale)
+        return this.transition(roomId, admitted.filmId, 'silent', null)
+      }
       filmId = admitted.filmId
       card = admitted.card
     }
@@ -871,7 +884,10 @@ export class MovieAgent {
     }
 
     const schema = this.schemaOf(liveCard)
-    if (schema === null) return this.transition(roomId, boundFilm, 'silent', liveCard)
+    if (schema === null) {
+      if (isRetryIntent(body)) await this.retryMiss(roomId, locale)
+      return this.transition(roomId, boundFilm, 'silent', liveCard)
+    }
 
     // Classify once: the verdict BOTH drives the park/mint decision and folds
     // into the belief card. A deterministic bare-number pick skips the LLM.
@@ -916,6 +932,16 @@ export class MovieAgent {
           ? t(locale, 'You picked "{0}"; folding it into the story.', liveCard.pendingOptions[numericIndex] ?? String(numericIndex + 1))
           : '')
       if (compact !== '') await this.think(roomId, compact, verdict?.reasoning ?? '')
+    }
+    // A retry/continue intent the evaluation would drop in SILENCE (no failed
+    // plan to revive, no gate, card stuck mid-flight) must still earn an
+    // honest answer — otherwise the host talks to air with no clue that the
+    // resumable record is gone (e.g. destroyed by an older build's failure
+    // cleanup before the keep-on-failure fix went live).
+    if (evaluation.decision.action === 'silent' && isRetryIntent(body)) {
+      if (evaluation.card !== null) this.save(roomId, boundFilm, evaluation.card)
+      await this.retryMiss(roomId, locale)
+      return this.transition(roomId, boundFilm, 'silent', evaluation.card)
     }
     return this.dispatch(roomId, boundFilm, senderId, evaluation.decision, evaluation.card, schema, this.checkpointsOf(schema, evaluation.card?.goal ?? ''), locale, now)
   }
@@ -1031,6 +1057,9 @@ export class MovieAgent {
       case 'answer-question':
         await this.deps.executor.answerQuestion(roomId, filmId, senderId, decision.body)
         return this.transition(roomId, filmId, 'answer-question', card)
+      case 'retry-plan':
+        await this.deps.executor.retryFailed(roomId, filmId)
+        return this.transition(roomId, filmId, 'retry-plan', card)
       case 'gate':
         await this.deps.executor.onGateDecision(
           roomId,
@@ -1499,6 +1528,16 @@ export class MovieAgent {
   private async say(roomId: string, text: string): Promise<void> {
     await this.deps.notifier.postText(roomId, text)
     this.deps.memory.append(roomId, { kind: 'outbound', text, by: 'bot' })
+  }
+
+  /**
+   * Honest answer for a retry/continue intent that found NOTHING resumable:
+   * such a turn would otherwise end in silence and the host talks to air,
+   * with no clue that the failed-plan record is absent (e.g. an older build
+   * cleared it at failure time before the keep-on-failure fix went live).
+   */
+  private async retryMiss(roomId: string, locale: string): Promise<void> {
+    await this.say(roomId, t(locale, 'There is no failed or paused plan to resume right now. Reply "approve" and I will rebuild the plan from the settled brief, or tell me a new goal.'))
   }
 
   /**

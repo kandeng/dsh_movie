@@ -55,6 +55,18 @@ export const RUN_STEP_TIMEOUT_MS = 45 * 60 * 1000
 /** An `edit` step re-attempts (regenerates against fresh HEAD) at most twice. */
 const MAX_EDIT_ATTEMPTS = 2
 
+/**
+ * Deterministic retry/continue intent signature (multi-locale). Only consulted
+ * when the film's plan is in `failed`, so a free-text "you can retry now"
+ * re-drives the pipeline from the failed step instead of being read as
+ * clarification chatter. Model-free, mirroring the `diagnose.ts` taxonomy.
+ * @param body - the raw inbound message body.
+ * @returns true when the body is an explicit retry/continue instruction.
+ */
+export function isRetryIntent(body: string): boolean {
+  return /retry|try again|re-?run|run (?:it|that|the step) again|continue|proceed|resume|go ahead|重试|再试|再来|继续|恢复|重新|重跑|再開|再試行|계속|재시도|reintenta|continuar|reanudar|réessayer|reprendre|continuer|erneut|fortsetzen|wiederholen|повтори|продолж|возобнови/i.test(body)
+}
+
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface PlanExecutorLogger {
   /** Log an informational line. */
@@ -224,10 +236,15 @@ export class PlanExecutor {
    */
   unpause(roomId: string, filmId: string): void {
     const record = this.deps.memory.readPlan(roomId, filmId)
-    if (record === null || record.state !== 'suspended') return
+    if (record === null || (record.state !== 'suspended' && record.state !== 'failed')) return
     void this.enqueue(roomId, filmId, async (): Promise<void> => {
       const fresh = this.deps.memory.readPlan(roomId, filmId)
-      if (fresh === null || fresh.state !== 'suspended') return
+      if (fresh === null || (fresh.state !== 'suspended' && fresh.state !== 'failed')) return
+      // A FAILED plan resumes from exactly the step that failed.
+      if (fresh.state === 'failed') {
+        await this.revive(roomId, filmId)
+        return
+      }
       fresh.updatedAt = Date.now()
       if (fresh.mode === null) {
         // Never approved before the pause: re-open the mode gate.
@@ -238,6 +255,50 @@ export class PlanExecutor {
       this.deps.memory.writePlan(roomId, filmId, fresh)
       await this.advance(roomId, filmId)
     })
+  }
+
+  /**
+   * Whether a film's plan is parked in `failed` (a step errored and the record
+   * was kept so it can be retried). The gateway/agent use this to recognise a
+   * retry intent against a resumable plan.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is inspected.
+   */
+  hasFailedPlan(roomId: string, filmId: string): boolean {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    return record !== null && record.state === 'failed'
+  }
+
+  /**
+   * Retry a film's `failed` plan: continue from exactly the step that failed.
+   * Serialized on the film's own queue. A no-op when the plan is not `failed`.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose failed plan is retried.
+   */
+  retryFailed(roomId: string, filmId: string): Promise<void> {
+    return this.enqueue(roomId, filmId, (): Promise<void> => this.revive(roomId, filmId))
+  }
+
+  /**
+   * Revive a `failed` plan: reset the failed step to `pending`, restore `active`,
+   * and re-enter the execution loop at the same `stepIndex`.
+   */
+  private async revive(roomId: string, filmId: string): Promise<void> {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null || record.state !== 'failed') return
+    const step = record.steps[record.stepIndex]
+    if (step !== undefined) {
+      step.status = 'pending'
+      step.note = ''
+    }
+    record.state = 'active'
+    record.gateState = null
+    record.gateExpiresAt = 0
+    record.updatedAt = Date.now()
+    this.deps.memory.writePlan(roomId, filmId, record)
+    this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" resumed from failed step ${record.stepIndex + 1} (rev ${record.rev}).`)
+    await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Resuming the plan "{0}" from step {1}.', record.goal, record.stepIndex + 1))
+    await this.advance(roomId, filmId)
   }
 
   /**
@@ -603,9 +664,12 @@ export class PlanExecutor {
       const diag = diagnoseFailure(note)
       await this.deps.notifier.postText(
         roomId,
-        `${t(locale, 'Step {0} ({1}) failed: {2}. Stopping the plan "{3}".', index + 1, step.kind, note, fresh.goal)}\n${t(locale, diag.cause)}\n${t(locale, diag.fix)}`,
+        `${t(locale, 'Step {0} ({1}) failed: {2}. The plan "{3}" is paused at this step.', index + 1, step.kind, note, fresh.goal)}\n${t(locale, diag.cause)}\n${t(locale, diag.fix)}\n${t(locale, 'Once the problem is fixed, reply "retry" (or /resume) and I will continue from this step.')}`,
       )
-      this.deps.memory.clearPlan(roomId, filmId)
+      // KEEP the record (state='failed', stepIndex still on the failed step) so
+      // a later retry (/resume or a free-text retry intent) continues from
+      // exactly this step. The old behavior cleared the plan here, destroying
+      // the only pointer to the failed step and making resume impossible.
     }
     return ok
   }

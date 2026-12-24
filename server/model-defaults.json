@@ -1,0 +1,18 @@
+{
+  "_comment": [
+    "Human-editable default model ids per generator modality (Bailian/DashScope).",
+    "Lives in server/ next to .env and comfy.env so it is easy to find and edit.",
+    "Each value is a BEST-FIRST preference list: index 0 is the proven/entitled default;",
+    "later entries are fallbacks used only when the connected Supply inventory serves them",
+    "but does not serve the head.",
+    "Runtime resolution: DSH_*_MODEL env override (comfy.env) > the first id listed here that",
+    "the live Supply inventory actually serves > the head (index 0).",
+    "Editing this file needs NO code change; restart the gateway (./stop.sh && ./start.sh) to apply.",
+    "If this file is missing or malformed, the gateway falls back to the SAME defaults compiled",
+    "into plugins/dsh-movie-gateway/src/movie-executor/model-defaults.ts, so a bad edit can never break boot.",
+    "Ids are DashScope model ids; confirm entitlement with the probes under server/test/ before shipping."
+  ],
+  "video": ["wan3.0-video", "wan2.7-video", "wan2.6-t2v"],
+  "image": ["qwen-image-3.0-pro"],
+  "audio": ["qwen-audio-3.0-tts-plus"]
+}

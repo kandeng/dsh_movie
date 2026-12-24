@@ -26,9 +26,10 @@
  *   node scripts/verify-movie-agent.ts
  */
 
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { MatrixUserId, NodeModality, WorkflowGraph } from '@dsh-movie/protocol'
 
 import {
@@ -57,7 +58,8 @@ import {
   type ControllerLogger,
   type GraphEvent,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/conversation-controller.ts'
-import type { PlanBlueprint } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import { isRetryIntent, type PlanBlueprint } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import { MODEL_DEFAULTS_CONFIG_PATH, PREFERRED_MODELS, loadPreferredModels, preferredModelFor } from '../plugins/dsh-movie-gateway/src/movie-executor/model-defaults.ts'
 import type { ActPolicy, PlanGateState, WorkspaceMemory } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import { createWorkspaceMemory } from '../plugins/dsh-movie-gateway/src/movie-executor/workspace-memory.ts'
 import type { MediaGeneration, MediaProvider } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
@@ -119,6 +121,14 @@ class FakeExecutor implements ControllerExecutor {
   }
   unpause(_roomId: string, filmId: string): void {
     this.unpauses.push(filmId)
+  }
+  readonly retries: string[] = []
+  failed = false
+  hasFailedPlan(_roomId: string, _filmId: string): boolean {
+    return this.failed
+  }
+  async retryFailed(_roomId: string, filmId: string): Promise<void> {
+    this.retries.push(filmId)
   }
 }
 
@@ -284,6 +294,7 @@ async function run(): Promise<void> {
     await reviewFinish(harness)
     await graphLifecycle(harness)
     await failureDiagnosis(harness)
+    await retryFromFailed(harness)
     await checkpointReview(harness)
     await replanBounded(harness)
     await silenceLadder(harness)
@@ -646,6 +657,43 @@ async function failureDiagnosis(h: Harness): Promise<void> {
   h.llm.belief = JSON.stringify({ kind: 'question', topic: 'failure' })
   const ask = await h.agent.submit(msg('What is the root cause of the failure?', '!fd'))
   check('a failure question earns a card-info diagnosis', ask.decision.action === 'card-info' && h.notifier.posts.some((p): boolean => p.includes('content guard') && p.includes('IP infringement')), JSON.stringify({ d: ask.decision, posts: h.notifier.posts }))
+}
+
+async function retryFromFailed(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): a retry intent re-drives a FAILED plan from its failed step —\n')
+  check('isRetryIntent matches an explicit English retry', isRetryIntent('we have configured the video generation model. You can retry the video generation now.'), 'no match')
+  check('isRetryIntent matches a zh continue', isRetryIntent('模型配置好了，继续吧'), 'no match')
+  check('isRetryIntent ignores unrelated chatter', isRetryIntent('what is the story about?') === false, 'matched')
+  check('preferredModelFor video head is the proven wan id', preferredModelFor('video') === 'wan3.0-video', preferredModelFor('video'))
+  check('preferredModelFor refines down to a served fallback', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v') === 'wan2.6-t2v', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v'))
+
+  // The curated table is human-editable JSON in server/; prove the loader actually
+  // reads it (not just the compiled-in fallback) and that the fallback stays in sync.
+  const defaultsJson = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../model-defaults.json', import.meta.url)), 'utf8'),
+  ) as Record<string, unknown>
+  const loaded = loadPreferredModels()
+  check('the loader targets server/model-defaults.json (exists on disk)', MODEL_DEFAULTS_CONFIG_PATH.endsWith('/server/model-defaults.json') && existsSync(MODEL_DEFAULTS_CONFIG_PATH), MODEL_DEFAULTS_CONFIG_PATH)
+  check('loadPreferredModels reflects the human-editable model-defaults.json', JSON.stringify(loaded.video) === JSON.stringify(defaultsJson['video']), JSON.stringify({ loaded: loaded.video, file: defaultsJson['video'] }))
+  check('the JSON ships a non-empty best-first list per modality', (['video', 'image', 'audio'] as const).every((m): boolean => Array.isArray(defaultsJson[m]) && (defaultsJson[m] as string[]).length > 0), JSON.stringify(Object.keys(defaultsJson)))
+  check('the compiled-in fallback head matches the shipped JSON head (kept in sync)', PREFERRED_MODELS.video[0] === (defaultsJson['video'] as string[])[0], `${PREFERRED_MODELS.video[0]} vs ${(defaultsJson['video'] as string[])[0]}`)
+
+  h.reset()
+  const fr = seedFilm(h, '!rt', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  h.executor.failed = true
+  const turn = await h.agent.submit(msg('we have configured the video generation model. You can retry now.', '!rt'))
+  check('a retry intent against a failed plan dispatches retry-plan', turn.decision.action === 'retry-plan', JSON.stringify(turn.decision))
+  check('the executor retry was invoked for the film', h.executor.retries.includes(fr), JSON.stringify(h.executor.retries))
+  h.executor.failed = false
+  const chatter = await h.agent.submit(msg('what is the story about?', '!rt'))
+  check('without a failed plan the same text is NOT a retry', chatter.decision.action !== 'retry-plan', JSON.stringify(chatter.decision))
+  // A retry intent with NO resumable record must answer honestly, never sit in
+  // silence (the host otherwise talks to air when the record was destroyed).
+  h.notifier.posts.length = 0
+  h.llm.belief = JSON.stringify({ kind: 'chatter' })
+  const miss = await h.agent.submit(msg('please resume the workflow from the step that failed just now.', '!rt'))
+  check('a retry intent with NO failed plan answers honestly instead of silence', miss.decision.action === 'silent' && h.notifier.posts.some((p): boolean => p.includes('There is no failed or paused plan to resume')), JSON.stringify({ d: miss.decision, posts: h.notifier.posts }))
+  check('the honest retry-miss reply never dispatches a retry', h.executor.retries.length === 1, JSON.stringify(h.executor.retries))
 }
 
 async function checkpointReview(h: Harness): Promise<void> {

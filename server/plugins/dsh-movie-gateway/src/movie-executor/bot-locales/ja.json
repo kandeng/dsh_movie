@@ -122,5 +122,9 @@
   "Suggested fix: retry the step; if it repeats, adjust the brief or switch the model used by that node.": "対処：ステップを再試行。繰り返す場合はbriefを調整するか、そのノードのモデルを切り替えてください。",
   "I have no failure recorded — every step so far succeeded.": "失敗は記録されていません——これまでのステップはすべて成功しています。",
   "The last run failed:": "直近の実行は失敗しました：",
-  "The last failure was in \"{0}\":": "直近の失敗は「{0}」で発生："
+  "The last failure was in \"{0}\":": "直近の失敗は「{0}」で発生：",
+  "Step {0} ({1}) failed: {2}. The plan \"{3}\" is paused at this step.": "ステップ {0} ({1}) が失敗: {2}。プラン「{3}」はこのステップで一時停止中です。",
+  "Once the problem is fixed, reply \"retry\" (or /resume) and I will continue from this step.": "問題が解決したら「retry」(または /resume) と返信してください。このステップから再開します。",
+  "Resuming the plan \"{0}\" from step {1}.": "プラン「{0}」をステップ {1} から再開します。",
+  "There is no failed or paused plan to resume right now. Reply \"approve\" and I will rebuild the plan from the settled brief, or tell me a new goal.": "今すぐ再開できる失敗または一時停止中のプランはありません。「approve」で確定済みのbriefからプランを再構築します。新しいゴールを伝えていただいても構いません。"
 }

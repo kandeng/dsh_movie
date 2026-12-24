@@ -173,6 +173,10 @@ export interface ControllerExecutor {
   pause(roomId: string, filmId: string): void
   /** Resume a film's `/stop`-suspended plan (re-open its gate or continue). */
   unpause(roomId: string, filmId: string): void
+  /** Whether a film's plan is parked in `failed` (resumable from its failed step). */
+  hasFailedPlan(roomId: string, filmId: string): boolean
+  /** Retry a film's `failed` plan from exactly the step that failed. */
+  retryFailed(roomId: string, filmId: string): Promise<void>
 }
 
 /** The graph-commit seam (the gateway wraps `putGraph` + `broadcastWatch`). */

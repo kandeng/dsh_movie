@@ -37,5 +37,9 @@
   "Suggested fix: retry the step; if it repeats, adjust the brief or switch the model used by that node.": "সমাধান: ধাপটি আবার চেষ্টা করুন; পুনরাবৃত্তি হলে brief ঠিক করুন বা সেই নোডের মডেল বদলান।",
   "I have no failure recorded — every step so far succeeded.": "কোনো ব্যর্থতা নথিভুক্ত নয় — এখন পর্যন্ত সব ধাপ সফল।",
   "The last run failed:": "সর্বশেষ রান ব্যর্থ হয়েছে:",
-  "The last failure was in \"{0}\":": "সর্বশেষ ব্যর্থতা \"{0}\"-এ ঘটেছে:"
+  "The last failure was in \"{0}\":": "সর্বশেষ ব্যর্থতা \"{0}\"-এ ঘটেছে:",
+  "Step {0} ({1}) failed: {2}. The plan \"{3}\" is paused at this step.": "ধাপ {0} ({1}) ব্যর্থ: {2}। পরিকল্পনা \"{3}\" এই ধাপে বিরতিতে আছে।",
+  "Once the problem is fixed, reply \"retry\" (or /resume) and I will continue from this step.": "সমস্যা সমাধান হলে \"retry\" (বা /resume) উত্তর দিন, আমি এই ধাপ থেকে চালিয়ে যাব।",
+  "Resuming the plan \"{0}\" from step {1}.": "ধাপ {1} থেকে পরিকল্পনা \"{0}\" পুনরায় চালু হচ্ছে।",
+  "There is no failed or paused plan to resume right now. Reply \"approve\" and I will rebuild the plan from the settled brief, or tell me a new goal.": "এখন পুনরায় শুরু করার মতো কোনো ব্যর্থ বা স্থগিত পরিকল্পনা নেই। \"approve\" লিখুন, আমি নির্ধারিত ব্রিফ থেকে পরিকল্পনা আবার গড়ব, অথবা নতুন লক্ষ্য বলুন।"
 }

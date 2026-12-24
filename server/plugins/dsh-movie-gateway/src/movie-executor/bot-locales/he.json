@@ -83,5 +83,9 @@
   "+ Short Drama: {story}": "+ דרמה קצרה: {story}",
   "Produce a Photo Slideshow": "יצירת מצגת תמונות",
   "Produce a Birthday Card": "יצירת כרטיס ברכה ליום הולדת",
-  "Produce a Short Drama": "יצירת דרמה קצרה"
+  "Produce a Short Drama": "יצירת דרמה קצרה",
+  "There is no failed or paused plan to resume right now. Reply \"approve\" and I will rebuild the plan from the settled brief, or tell me a new goal.": "כרגע אין תוכנית שנכשלה או הושהתה שניתן לחדש. השיבו \"approve\" ואבנה מחדש את התוכנית מהתקציר שסוכם, או אמרו לי יעד חדש.",
+  "Step {0} ({1}) failed: {2}. The plan \"{3}\" is paused at this step.": "שלב {0} ({1}) נכשל: {2}. התוכנית \"{3}\" מושהית בשלב זה.",
+  "Once the problem is fixed, reply \"retry\" (or /resume) and I will continue from this step.": "ברגע שהבעיה תתוקן, השיבו \"retry\" (או /resume) ואמשיך מהשלב הזה.",
+  "Resuming the plan \"{0}\" from step {1}.": "מחדש את התוכנית \"{0}\" משלב {1}."
 }
