@@ -43,15 +43,7 @@ export const BOT_LANGUAGE_NAME: Record<string, string> = {
   hi: 'Hindi',
   id: 'Indonesian',
   ms: 'Malay',
-  fil: 'Filipino',
-  bn: 'Bengali',
-  ur: 'Urdu',
-  ta: 'Tamil',
-  te: 'Telugu',
-  mr: 'Marathi',
-  pa: 'Punjabi',
   ar: 'Arabic',
-  fa: 'Persian',
   tr: 'Turkish',
   es: 'Spanish',
   pt: 'Brazilian Portuguese',
@@ -77,7 +69,6 @@ export type BotCatalog = Record<string, string>
 const CATALOG_LOCALES = [
   'zh-CN', 'zh-TW', 'ja', 'ko', 'id', 'ms', 'vi', 'th', 'hi',
   'ar', 'ru', 'tr', 'de', 'it', 'fr', 'es', 'pt', 'he',
-  'fil', 'fa', 'ur', 'bn', 'ta', 'te', 'mr', 'pa',
 ] as const
 
 const catalogs = new Map<string, BotCatalog>()

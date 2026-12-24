@@ -12,15 +12,7 @@ import ko from "./locales/ko.json";
 import hi from "./locales/hi.json";
 import id from "./locales/id.json";
 import ms from "./locales/ms.json";
-import fil from "./locales/fil.json";
-import bn from "./locales/bn.json";
-import ur from "./locales/ur.json";
-import ta from "./locales/ta.json";
-import te from "./locales/te.json";
-import mr from "./locales/mr.json";
-import pa from "./locales/pa.json";
 import ar from "./locales/ar.json";
-import fa from "./locales/fa.json";
 import tr from "./locales/tr.json";
 import es from "./locales/es.json";
 import pt from "./locales/pt.json";
@@ -30,12 +22,11 @@ import it from "./locales/it.json";
 import he from "./locales/he.json";
 
 export type Locale = "zh-CN" | "zh-TW" | "en" | "ja" | "ru" | "vi" | "th" | "ko" | "hi"
-  | "id" | "ms" | "fil" | "bn" | "ur" | "ta" | "te" | "mr" | "pa" | "ar" | "fa" | "tr"
-  | "es" | "pt" | "fr" | "de" | "it" | "he";
+  | "id" | "ms" | "ar" | "tr" | "es" | "pt" | "fr" | "de" | "it" | "he";
 export interface MessageDescriptor { id: string; values?: Record<string, unknown> }
 export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "en", name: "English" }, { code: "zh-CN", name: "简体中文" }, { code: "zh-TW", name: "繁體中文" },
-  // Tier 1 slots 4-19 sorted by capital solar time, east to west. Solar time
+  // Slots 4-19 sorted by capital solar time, east to west. Solar time
   // is the capital longitude, so longitude is the single primary key and
   // political time zones never override geography (Jerusalem 35.2°E precedes
   // Ankara 32.9°E even though Turkey sits in the UTC+3 band).
@@ -47,19 +38,8 @@ export const supportedLocales: { code: Locale; name: string }[] = [
   { code: "ar", name: "العربية" }, { code: "ru", name: "Русский" }, { code: "he", name: "עברית" }, { code: "tr", name: "Türkçe" },
   { code: "de", name: "Deutsch" }, { code: "it", name: "Italiano" }, { code: "fr", name: "Français" }, { code: "es", name: "Español" },
   { code: "pt", name: "Português" },
-  // Tier 2, then Tier 3 (frozen). Supported but hidden from the picker.
-  { code: "fil", name: "Filipino" }, { code: "fa", name: "فارسی" }, { code: "ur", name: "اردو" },
-  { code: "bn", name: "বাংলা" }, { code: "ta", name: "தமிழ்" }, { code: "te", name: "తెలుగు" }, { code: "mr", name: "मराठी" }, { code: "pa", name: "ਪੰਜਾਬੀ" },
 ];
-/**
- * The Tier-1 languages shown in the top-bar picker (19, in display order).
- * Tier 2/3 locales stay fully supported (catalogs, detection, saved settings)
- * but are not offered to new selections; see the i18n readme tier policy.
- */
-export const tier1Locales: readonly Locale[] = [
-  "en", "zh-CN", "zh-TW", "ja", "ko", "id", "vi", "ms", "th", "hi", "ar", "ru", "he", "tr", "de", "it", "fr", "es", "pt",
-];
-const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, fil, bn, ur, ta, te, mr, pa, ar, fa, tr, es, pt, fr, de, it, he };
+const catalogs: Record<string, Record<string, string>> = { "zh-CN": zhCn, "zh-TW": zhTw, en, ja, ru, vi, th, ko, hi, id, ms, ar, tr, es, pt, fr, de, it, he };
 /** The en catalog widened to an index signature: the JSON import infers a closed
  *  object-literal type, which cannot be probed with a runtime string key. */
 const enCatalog: Record<string, string> = en;
@@ -83,9 +63,9 @@ export function normalizeLocale(value: unknown): Locale | undefined {
     if (script === "Hant") return "zh-TW";
     return;
   }
-  const base = language.language === "tl" ? "fil" : language.language === "in" ? "id" : language.language;
+  const base = language.language === "in" ? "id" : language.language;
   const locale = supportedLocales.find(item => item.code === base)?.code;
-  // ACT: 每种新增语言只提供一种文字体系；pa-Arab/pa-PK 等不能误用 Gurmukhi 译文。
+  // ACT: 每种语言只提供一种文字体系；不匹配的文字体系回退英语。
   return locale && script === new Intl.Locale(locale).maximize().script ? locale : undefined;
 }
 
@@ -97,7 +77,7 @@ export function detectLocale(languages: readonly string[]): Locale {
   return "en";
 }
 
-export function isRtlLocale(locale: Locale): boolean { return ["ar", "fa", "ur", "he"].includes(locale); }
+export function isRtlLocale(locale: Locale): boolean { return ["ar", "he"].includes(locale); }
 
 export function getLocale(): Locale { return activeLocale; }
 export function setLocale(locale: Locale) {

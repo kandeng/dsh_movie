@@ -194,5 +194,8 @@
   "Step {0} ({1}) failed: {2}. The plan \"{3}\" is paused at this step.": "步骤 {0}（{1}）失败：{2}。计划“{3}”暂停在此步骤。",
   "Once the problem is fixed, reply \"retry\" (or /resume) and I will continue from this step.": "问题修复后，回复“retry”（或 /resume），我将从此步骤继续。",
   "Resuming the plan \"{0}\" from step {1}.": "正在从步骤 {1} 恢复计划“{0}”。",
-  "There is no failed or paused plan to resume right now. Reply \"approve\" and I will rebuild the plan from the settled brief, or tell me a new goal.": "当前没有可恢复的失败或暂停计划。回复“approve”我将按已确定的简报重建计划，或告诉我一个新目标。"
+  "There is no failed or paused plan to resume right now. Reply \"approve\" and I will rebuild the plan from the settled brief, or tell me a new goal.": "当前没有可恢复的失败或暂停计划。回复“approve”我将按已确定的简报重建计划，或告诉我一个新目标。",
+  "Status reporting is unavailable in this deployment.": "此部署无法提供状态报告。",
+  "(active)": "（当前）",
+  "Available commands:": "可用命令："
 }

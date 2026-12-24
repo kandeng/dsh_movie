@@ -54,7 +54,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import { IconCheck, IconChevronDown, IconLanguage, IconX } from "@tabler/icons-vue";
-import { isRtlLocale, supportedLocales, tier1Locales, type Locale } from "@dsh-movie/i18n";
+import { isRtlLocale, supportedLocales, type Locale } from "@dsh-movie/i18n";
 import { locale, translate } from "@dsh-movie/i18n/vue";
 import { uiSettings, updateUiSettings } from "@/stores/settings";
 import languageFlags from "@/assets/languageFlags.svg?url";
@@ -67,12 +67,11 @@ const triggerButton = ref<HTMLButtonElement>();
 const popoverPanel = ref<{ focusSelected: () => void }>();
 const flagIds: Record<Locale, string> = {
   "zh-CN": "cn", "zh-TW": "cn", en: "us", ja: "jp", ru: "ru", vi: "vn", th: "th", ko: "kr", hi: "in",
-  id: "id", ms: "my", fil: "ph", bn: "bd", ur: "pk", ta: "in", te: "in", mr: "in", pa: "in", ar: "sa", fa: "ir", tr: "tr",
+  id: "id", ms: "my", ar: "sa", tr: "tr",
   es: "es", pt: "br", fr: "fr", de: "de", it: "it", he: "il",
 };
-// ACT: 顶栏只展示 Tier 1 的 19 种语言；Tier 2/3 仍受支持（已保存设置继续生效），
-// 但不再提供新选择，避免冻结字典继续扩散。
-const pickerLocales = computed(() => supportedLocales.filter(language => (tier1Locales as readonly string[]).includes(language.code)));
+// ACT: 顶栏展示全部 19 种受支持语言；已下架语言不再保留隐藏档位。
+const pickerLocales = computed(() => supportedLocales);
 const selectedName = computed(() => supportedLocales.find(language => language.code === locale.value)?.name);
 const rtl = computed(() => isRtlLocale(locale.value));
 
