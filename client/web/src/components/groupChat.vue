@@ -987,6 +987,15 @@ void props;
   // ACT: 显式钉住基准字号 14px，与设置页/群聊页保持一致（不继承 body 的 16px）。
   font-size: 14px;
   color: var(--el-text-color-primary);
+
+  // FIX(right-chrome clip): the docked panel is a grid with ONE implicit `auto`
+  // column. An `auto` track may not shrink below its widest item's min-content,
+  // so a single wide child (the composer textarea holding a long draft) stretched
+  // EVERY row at once and pushed the right-hand chrome — send button, tool row,
+  // header actions, own-message avatar, the column's right edge/border — off
+  // screen while typing, recovering once the draft cleared on send. Pinning each
+  // item's automatic minimum size to 0 keeps the track at the docked width.
+  > * { min-width: 0; }
 }
 
 .roomAction {
@@ -1066,6 +1075,7 @@ void props;
 }
 
 .chatBody {
+  min-width: 0;
   min-height: 0;
 
   .messageList {
@@ -1086,6 +1096,7 @@ void props;
     display: flex;
     align-items: flex-end;
     gap: 8px;
+    min-width: 0;
 
     &.mine {
       justify-content: flex-end;
@@ -1518,6 +1529,7 @@ void props;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   padding: 12px 16px;
   border-top: 1px solid var(--el-border-color-lighter);
 
@@ -1736,9 +1748,11 @@ void props;
     display: flex;
     align-items: flex-end;
     gap: 12px;
+    min-width: 0;
 
     :deep(.el-textarea) {
       flex: 1;
+      min-width: 0;
     }
 
     // ACT: 输入框高度底线（1 行 = 1.5em 行高 + 上下 5px 内边距）：autosize 在个别页面挂载
@@ -1746,6 +1760,7 @@ void props;
     // CSS，故用 !important 钉住与 Chat 页一致的单行高度；多行输入时内联 height 增大不受影响。
     :deep(.el-textarea__inner) {
       min-height: calc(1.5em + 10px) !important;
+      min-width: 0;
     }
   }
 
