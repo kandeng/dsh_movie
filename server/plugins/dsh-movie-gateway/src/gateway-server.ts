@@ -2332,6 +2332,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           return
         }
         memory.putState(roomId, { locale })
+        console.log('[gateway] room locale published room=%s locale=%s', roomId, locale)
         const payload: LegCResponse<'room/locale.put'> = { locale }
         sendApi(res, ok(payload))
         return

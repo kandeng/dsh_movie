@@ -58,6 +58,7 @@ export const BOT_LANGUAGE_NAME: Record<string, string> = {
   fr: 'French',
   de: 'German',
   it: 'Italian',
+  he: 'Hebrew',
 }
 
 /**
@@ -75,7 +76,7 @@ export type BotCatalog = Record<string, string>
 /** The locales with a bundled catalog file (`en` is the implicit identity). */
 const CATALOG_LOCALES = [
   'zh-CN', 'zh-TW', 'ja', 'ko', 'id', 'ms', 'vi', 'th', 'hi',
-  'ar', 'ru', 'tr', 'de', 'it', 'fr', 'es', 'pt',
+  'ar', 'ru', 'tr', 'de', 'it', 'fr', 'es', 'pt', 'he',
   'fil', 'fa', 'ur', 'bn', 'ta', 'te', 'mr', 'pa',
 ] as const
 

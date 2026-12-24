@@ -317,9 +317,11 @@ const LANGUAGE_NAME_BY_ID: Record<string, string> = {
  * download verifier can assert that identity deterministically (key-free).
  * @param classType - the node class (named in the header).
  * @param inputs - the node's resolved inputs (`prompt`, `resolved`, `skills`).
+ * @param roomLocale - the room's bot locale; the `auto` language fallback so
+ *   generated text follows a mid-conversation language switch.
  * @returns the composed prompt.
  */
-export function buildTextPrompt(classType: string, inputs: Record<string, unknown>): string {
+export function buildTextPrompt(classType: string, inputs: Record<string, unknown>, roomLocale?: string): string {
   const instruction = display(inputs['prompt'])
   const sections = resolvedSections(inputs)
   // The composed, framed `## Craft skills` section (already bounded and wrapped
@@ -339,6 +341,7 @@ export function buildTextPrompt(classType: string, inputs: Record<string, unknow
   const task = KIND_TASK_BY_ID[kind]
   if (task !== undefined) lines.push(...task, '')
   const languageName = LANGUAGE_NAME_BY_ID[language]
+    ?? (language === 'auto' && roomLocale !== undefined ? botLanguageName(roomLocale) : undefined)
   if (languageName !== undefined) lines.push(`OUTPUT LANGUAGE: write the produced text in ${languageName}.`, '')
   if (instruction !== '') lines.push(`INSTRUCTION: ${instruction}`, '')
   if (sections.length > 0) lines.push('CONTEXT (linked upstream sections, in order):', ...sections, '')
@@ -772,9 +775,10 @@ export class LlmTextAgent {
    * @param classType - the node class (e.g. `TextGenerator`).
    * @param inputs - the node's resolved inputs (`prompt` widget + `resolved` sections).
    * @param roomId - the room this node runs in (its dedicated session scope; '' = global).
+   * @param roomLocale - the room's bot locale (the `auto` language fallback).
    * @returns the generated text.
    */
-  text(classType: string, inputs: Record<string, unknown>, roomId = ''): Promise<string> {
+  text(classType: string, inputs: Record<string, unknown>, roomId = '', roomLocale?: string): Promise<string> {
     // Phase-1 model selector: a node's `model` widget (forwarded through the
     // adapter's resolved inputs) pins the LLM route for THIS turn. Empty = the
     // executor's default-model agent (unchanged behavior).
@@ -784,7 +788,7 @@ export class LlmTextAgent {
     // pinned via the Phase-1 selector) then reads them.
     const urls = imageURLs(inputs['image'])
     return this.enqueue(async (): Promise<string> => {
-      let prompt = buildTextPrompt(classType, inputs)
+      let prompt = buildTextPrompt(classType, inputs, roomLocale)
       let images: ImageBlock[] = []
       if (urls.length > 0) {
         const attachments = this.deps.attachments

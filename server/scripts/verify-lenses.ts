@@ -20,6 +20,7 @@
  */
 
 import { applyUpdate, instantiateCard, type BeliefCard } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/belief.ts'
+import { t as botT } from '../plugins/dsh-movie-gateway/src/movie-executor/bot-i18n.ts'
 import { buildBeliefPrompt } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/classify.ts'
 import { loadFamilySchemas, parseFamilyMarkdown, type FamilySchema } from '../plugins/dsh-movie-gateway/src/movie-executor/clarify/family-schema.ts'
 import {
@@ -139,6 +140,9 @@ function compositionChecks(): void {
   const zh = composeBeliefPrompt(movie, fresh, 'x', 'zh-CN')
   check('a room locale pins the OUTPUT LANGUAGE directive', zh.prompt.includes('OUTPUT LANGUAGE') && zh.prompt.includes('Simplified Chinese'))
   check('no locale emits no OUTPUT LANGUAGE directive', !base.prompt.includes('OUTPUT LANGUAGE'))
+  const he = composeBeliefPrompt(movie, fresh, 'x', 'he')
+  check('the Hebrew room locale pins the OUTPUT LANGUAGE directive', he.prompt.includes('OUTPUT LANGUAGE') && he.prompt.includes('Hebrew'))
+  check('the Hebrew catalog is wired into t() so template posts localize', botT('he', 'AI status — {0}.', 'warm').includes('סטטוס'), botT('he', 'AI status — {0}.', 'warm'))
 }
 
 /* --- trust-graded regions (Task 2) --------------------------------------- */

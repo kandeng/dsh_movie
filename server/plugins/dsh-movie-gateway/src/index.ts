@@ -603,7 +603,7 @@ export function apply(ctx: Context, config: Config): void {
         workspaceRoot,
         mediaProvider: routingMediaProvider,
         availability,
-        ...(llmText === undefined ? {} : { stepText: (classType: string, inputs: Record<string, unknown>, roomId: string): Promise<string> => llmText.text(classType, inputs, roomId) }),
+        ...(llmText === undefined ? {} : { stepText: (classType: string, inputs: Record<string, unknown>, roomId: string): Promise<string> => llmText.text(classType, inputs, roomId, roomId === '' ? undefined : memory.getState(roomId).locale) }),
         matrixChat,
         ...(movieMarket === undefined ? {} : { movieMarket }),
         // P8-M5/P8-M7: pre-run health gate. Uses the cheap cached probe (a
