@@ -197,5 +197,11 @@
   "review": "revisione",
   "done": "completato",
   "declined": "rifiutato",
-  "stopped": "fermato"
+  "stopped": "fermato",
+  "image: warming up": "image: in fase di avvio",
+  "image: unreachable": "image: non raggiungibile",
+  "video: warming up": "video: in fase di avvio",
+  "video: unreachable": "video: non raggiungibile",
+  "speech: warming up": "speech: in fase di avvio",
+  "speech: unreachable": "speech: non raggiungibile"
 }

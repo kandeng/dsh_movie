@@ -39,6 +39,7 @@ import { backendForModel, setSupplyInventory } from '../plugins/dsh-movie-gatewa
 import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, preferredTextProvider, resolveProviderConnection, resolveTextRoute } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
 import { videoConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/video-provider.ts'
 import { imageConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/bailian-image-provider.ts'
+import { classifyLivenessStatus } from '../plugins/dsh-movie-gateway/src/movie-executor/media-liveness.ts'
 import { ttsConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/tts-provider.ts'
 import { fetchRefBytes, isResolvableRef, refToDataUri } from '../plugins/dsh-movie-gateway/src/movie-executor/media-refs.ts'
 import { startPromptJob, type RunPromptDeps } from '../plugins/dsh-movie-gateway/src/movie-executor/runner.ts'
@@ -413,6 +414,17 @@ async function main(): Promise<void> {
   check('text seam: LLM_MODEL pins the default agent model over the catalog head',
     resolveTextRoute(undefined, { LLM_MODEL: 'glm-5.3' }).defaultModel === 'glm-5.3',
     resolveTextRoute(undefined, { LLM_MODEL: 'glm-5.3' }).defaultModel)
+  // ── Media-leg liveness classification (offline; the probes themselves hit the network) ──
+  check('media liveness: 429 quota / 401-403 auth / 5xx map to down',
+    classifyLivenessStatus(429) === 'down'
+      && classifyLivenessStatus(401) === 'down'
+      && classifyLivenessStatus(403) === 'down'
+      && classifyLivenessStatus(500) === 'down'
+      && classifyLivenessStatus(503) === 'down')
+  check('media liveness: 2xx and 4xx validation rejections map to ready (reachable + quota ok)',
+    classifyLivenessStatus(200) === 'ready'
+      && classifyLivenessStatus(400) === 'ready'
+      && classifyLivenessStatus(404) === 'ready')
   setSupplyInventory([])
   const bailianImageRouting = createRoutingMediaProvider({
     image: tag('img'),

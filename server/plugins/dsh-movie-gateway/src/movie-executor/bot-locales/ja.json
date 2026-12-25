@@ -197,5 +197,11 @@
   "review": "レビュー",
   "done": "完了",
   "declined": "辞退",
-  "stopped": "停止中"
+  "stopped": "停止中",
+  "image: warming up": "image: ウォームアップ中",
+  "image: unreachable": "image: 接続できません",
+  "video: warming up": "video: ウォームアップ中",
+  "video: unreachable": "video: 接続できません",
+  "speech: warming up": "speech: ウォームアップ中",
+  "speech: unreachable": "speech: 接続できません"
 }

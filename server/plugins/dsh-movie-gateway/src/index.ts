@@ -36,6 +36,7 @@ import { createVideoProvider, videoConfigFromEnv } from './movie-executor/video-
 import { comfyConfigFromEnv, createComfyProvider } from './movie-executor/comfy-provider.ts'
 import { createAudioRoutingProvider, createTtsProvider, synthesizeAudition, ttsConfigFromEnv } from './movie-executor/tts-provider.ts'
 import { createBailianImageProvider, imageConfigFromEnv } from './movie-executor/bailian-image-provider.ts'
+import { probeImageLiveness, probeTtsLiveness, probeVideoLiveness, type MediaLivenessVerdict } from './movie-executor/media-liveness.ts'
 import { loadComfyTemplates } from './movie-executor/comfy-templates.ts'
 import { backendForModel, inventoryServesModel, type BackendFamily, type ResolveOptions, type RoutableModality } from './movie-executor/model-routing.ts'
 import { preferredModelFor, preferredProviderFor } from './movie-executor/model-defaults.ts'
@@ -489,12 +490,29 @@ export function apply(ctx: Context, config: Config): void {
      * not reach Bailian). Each room hears the status once per state CHANGE
      * (`lastStatus`), so a burst of messages during one warm-up/outage yields a
      * single line, not spam. Backend legs (image/video/speech) are reported by
-     * config presence and ComfyUI by its cached readiness probe.
+     * their REAL boot liveness probe (config presence alone no longer claims
+     * "available"), and ComfyUI by its cached readiness probe.
      */
     type RouterState = 'warming' | 'ready' | 'down'
     const statusRooms = new Set<string>()
     const lastStatus = new Map<string, string>()
     let routerState: RouterState = 'warming'
+    /** Per-media-leg liveness from the real boot probe, mirroring `routerState`. */
+    type MediaLiveness = 'checking' | MediaLivenessVerdict
+    const mediaLiveness: { image: MediaLiveness; video: MediaLiveness; speech: MediaLiveness } = { image: 'checking', video: 'checking', speech: 'checking' }
+    /**
+     * The catalog key for one media leg's status line: `off` when the leg is not
+     * configured, else its live liveness (checking → warming up, down →
+     * unreachable, ready → available). Replaces the old config-presence-only
+     * reporting so an upstream quota/auth outage shows the leg as unreachable.
+     */
+    function mediaStatusKey(kind: 'image' | 'video' | 'speech', configured: boolean): string {
+      if (!configured) return `${kind}: off`
+      const state = mediaLiveness[kind]
+      if (state === 'checking') return `${kind}: warming up`
+      if (state === 'down') return `${kind}: unreachable`
+      return `${kind}: available`
+    }
     /**
      * One terse line reporting the router state + every generation backend,
      * localized into the room's bot locale (Phase-10 step 3 static catalogs).
@@ -504,9 +522,9 @@ export function apply(ctx: Context, config: Config): void {
         : state === 'warming' ? 'text/router: warming up'
           : 'text/router: unreachable')
       const parts: string[] = [router]
-      parts.push(t(locale, bailianImageProvider !== undefined ? 'image: available' : 'image: off'))
-      parts.push(t(locale, videoProvider !== undefined ? 'video: available' : 'video: off'))
-      parts.push(t(locale, ttsProvider !== undefined ? 'speech: available' : 'speech: off'))
+      parts.push(t(locale, mediaStatusKey('image', bailianImageProvider !== undefined)))
+      parts.push(t(locale, mediaStatusKey('video', videoProvider !== undefined)))
+      parts.push(t(locale, mediaStatusKey('speech', ttsProvider !== undefined)))
       if (comfyProvider === undefined) {
         parts.push(t(locale, 'ComfyUI: off'))
       } else {
@@ -576,6 +594,29 @@ export function apply(ctx: Context, config: Config): void {
       console.log('[movie-gateway] director router warm-up %s', ok ? 'complete' : 'FAILED (provider unreachable)')
       if (!ok) return
       for (const roomId of statusRooms) postAiStatus(roomId, 'ready')
+    }
+    /**
+     * Give every CONFIGURED Bailian media leg a real authenticated liveness probe
+     * at boot (image / video / speech), mirroring the text/router warm-up, so
+     * `/status` and the boot notice report a leg as unreachable during an upstream
+     * outage (e.g. exhausted token-plan quota) instead of claiming "available"
+     * from config presence alone. The probes are zero-generation-cost (valid
+     * model + invalid parameter). Best-effort and non-blocking.
+     */
+    async function warmUpMediaLiveness(): Promise<void> {
+      const jobs: Array<Promise<void>> = []
+      if (bailianImageProvider !== undefined && bailianImageConfig !== undefined && bailianImageConfig.model !== '') {
+        jobs.push(probeImageLiveness(bailianImageConfig).then((v): void => { mediaLiveness.image = v }))
+      }
+      if (videoProvider !== undefined && videoConfig !== undefined && videoConfig.model !== '') {
+        jobs.push(probeVideoLiveness(videoConfig).then((v): void => { mediaLiveness.video = v }))
+      }
+      if (ttsProvider !== undefined && ttsConfig !== undefined && ttsConfig.defaultModel !== '') {
+        jobs.push(probeTtsLiveness({ baseUrl: ttsConfig.baseUrl, apiKey: ttsConfig.apiKey, model: ttsConfig.defaultModel }).then((v): void => { mediaLiveness.speech = v }))
+      }
+      if (jobs.length === 0) return
+      await Promise.allSettled(jobs)
+      console.log('[movie-gateway] media liveness at boot: image=%s video=%s speech=%s', mediaLiveness.image, mediaLiveness.video, mediaLiveness.speech)
     }
     ctx.effect(() => {
       // P8-M5: probe the ComfyUI backend once at activation so the availability
@@ -683,6 +724,11 @@ export function apply(ctx: Context, config: Config): void {
           console.warn('[movie-gateway] director router warm-up failed: %s', String(error))
         })
       }
+      // Media-leg liveness probes run regardless of the voice switch so `/status`
+      // always reflects real backend reachability, not config presence.
+      void warmUpMediaLiveness().catch((error: unknown): void => {
+        console.warn('[movie-gateway] media liveness probe failed: %s', String(error))
+      })
       return async () => {
         const current = handle
         handle = null

@@ -197,5 +197,11 @@
   "review": "ตรวจสอบ",
   "done": "เสร็จสิ้น",
   "declined": "ปฏิเสธ",
-  "stopped": "หยุดแล้ว"
+  "stopped": "หยุดแล้ว",
+  "image: warming up": "image: กำลังเตรียมพร้อม",
+  "image: unreachable": "image: ไม่สามารถเข้าถึงได้",
+  "video: warming up": "video: กำลังเตรียมพร้อม",
+  "video: unreachable": "video: ไม่สามารถเข้าถึงได้",
+  "speech: warming up": "speech: กำลังเตรียมพร้อม",
+  "speech: unreachable": "speech: ไม่สามารถเข้าถึงได้"
 }

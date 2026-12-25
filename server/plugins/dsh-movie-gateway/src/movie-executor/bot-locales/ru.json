@@ -197,5 +197,11 @@
   "review": "на проверке",
   "done": "готово",
   "declined": "отклонено",
-  "stopped": "остановлено"
+  "stopped": "остановлено",
+  "image: warming up": "image: прогрев",
+  "image: unreachable": "image: недоступно",
+  "video: warming up": "video: прогрев",
+  "video: unreachable": "video: недоступно",
+  "speech: warming up": "speech: прогрев",
+  "speech: unreachable": "speech: недоступно"
 }

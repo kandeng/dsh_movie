@@ -197,5 +197,11 @@
   "review": "Prüfung",
   "done": "fertig",
   "declined": "abgelehnt",
-  "stopped": "gestoppt"
+  "stopped": "gestoppt",
+  "image: warming up": "image: wird vorbereitet",
+  "image: unreachable": "image: nicht erreichbar",
+  "video: warming up": "video: wird vorbereitet",
+  "video: unreachable": "video: nicht erreichbar",
+  "speech: warming up": "speech: wird vorbereitet",
+  "speech: unreachable": "speech: nicht erreichbar"
 }

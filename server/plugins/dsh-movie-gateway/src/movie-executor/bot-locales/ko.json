@@ -197,5 +197,11 @@
   "review": "검토",
   "done": "완료",
   "declined": "거절됨",
-  "stopped": "중지됨"
+  "stopped": "중지됨",
+  "image: warming up": "image: 준비 중",
+  "image: unreachable": "image: 연결 불가",
+  "video: warming up": "video: 준비 중",
+  "video: unreachable": "video: 연결 불가",
+  "speech: warming up": "speech: 준비 중",
+  "speech: unreachable": "speech: 연결 불가"
 }

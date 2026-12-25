@@ -197,5 +197,11 @@
   "review": "審閱中",
   "done": "已完成",
   "declined": "已拒絕",
-  "stopped": "已停止"
+  "stopped": "已停止",
+  "image: warming up": "image：暖機中",
+  "image: unreachable": "image：無法連線",
+  "video: warming up": "video：暖機中",
+  "video: unreachable": "video：無法連線",
+  "speech: warming up": "speech：暖機中",
+  "speech: unreachable": "speech：無法連線"
 }

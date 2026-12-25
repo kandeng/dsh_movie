@@ -83,5 +83,11 @@
   "+ Short Drama: {story}": "+ Short Drama: {story}",
   "Produce a Photo Slideshow": "Produce a Photo Slideshow",
   "Produce a Birthday Card": "Produce a Birthday Card",
-  "Produce a Short Drama": "Produce a Short Drama"
+  "Produce a Short Drama": "Produce a Short Drama",
+  "image: warming up": "image: warming up",
+  "image: unreachable": "image: unreachable",
+  "video: warming up": "video: warming up",
+  "video: unreachable": "video: unreachable",
+  "speech: warming up": "speech: warming up",
+  "speech: unreachable": "speech: unreachable"
 }

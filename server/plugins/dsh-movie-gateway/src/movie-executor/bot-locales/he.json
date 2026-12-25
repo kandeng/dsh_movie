@@ -197,5 +197,11 @@
   "review": "בדיקה",
   "done": "הושלם",
   "declined": "נדחה",
-  "stopped": "נעצר"
+  "stopped": "נעצר",
+  "image: warming up": "image: מתחמם",
+  "image: unreachable": "image: לא זמין",
+  "video: warming up": "video: מתחמם",
+  "video: unreachable": "video: לא זמין",
+  "speech: warming up": "speech: מתחמם",
+  "speech: unreachable": "speech: לא זמין"
 }

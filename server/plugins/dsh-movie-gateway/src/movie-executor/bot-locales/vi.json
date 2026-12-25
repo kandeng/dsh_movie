@@ -197,5 +197,11 @@
   "review": "đang duyệt",
   "done": "hoàn tất",
   "declined": "đã từ chối",
-  "stopped": "đã dừng"
+  "stopped": "đã dừng",
+  "image: warming up": "image: đang khởi động",
+  "image: unreachable": "image: không thể kết nối",
+  "video: warming up": "video: đang khởi động",
+  "video: unreachable": "video: không thể kết nối",
+  "speech: warming up": "speech: đang khởi động",
+  "speech: unreachable": "speech: không thể kết nối"
 }

@@ -197,5 +197,11 @@
   "review": "revisión",
   "done": "listo",
   "declined": "rechazado",
-  "stopped": "detenido"
+  "stopped": "detenido",
+  "image: warming up": "image: iniciando",
+  "image: unreachable": "image: inaccesible",
+  "video: warming up": "video: iniciando",
+  "video: unreachable": "video: inaccesible",
+  "speech: warming up": "speech: iniciando",
+  "speech: unreachable": "speech: inaccesible"
 }

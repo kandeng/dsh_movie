@@ -197,5 +197,11 @@
   "review": "समीक्षा",
   "done": "पूर्ण",
   "declined": "अस्वीकृत",
-  "stopped": "रुका हुआ"
+  "stopped": "रुका हुआ",
+  "image: warming up": "image: वार्म अप हो रहा है",
+  "image: unreachable": "image: पहुँच से बाहर",
+  "video: warming up": "video: वार्म अप हो रहा है",
+  "video: unreachable": "video: पहुँच से बाहर",
+  "speech: warming up": "speech: वार्म अप हो रहा है",
+  "speech: unreachable": "speech: पहुँच से बाहर"
 }

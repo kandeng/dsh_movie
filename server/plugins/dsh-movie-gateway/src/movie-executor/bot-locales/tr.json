@@ -197,5 +197,11 @@
   "review": "inceleme",
   "done": "tamamlandı",
   "declined": "reddedildi",
-  "stopped": "durduruldu"
+  "stopped": "durduruldu",
+  "image: warming up": "image: ısınıyor",
+  "image: unreachable": "image: ulaşılamıyor",
+  "video: warming up": "video: ısınıyor",
+  "video: unreachable": "video: ulaşılamıyor",
+  "speech: warming up": "speech: ısınıyor",
+  "speech: unreachable": "speech: ulaşılamıyor"
 }

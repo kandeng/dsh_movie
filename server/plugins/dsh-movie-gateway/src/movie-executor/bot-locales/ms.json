@@ -197,5 +197,11 @@
   "review": "semakan",
   "done": "selesai",
   "declined": "ditolak",
-  "stopped": "dihentikan"
+  "stopped": "dihentikan",
+  "image: warming up": "image: sedang bersiap",
+  "image: unreachable": "image: tidak dapat dicapai",
+  "video: warming up": "video: sedang bersiap",
+  "video: unreachable": "video: tidak dapat dicapai",
+  "speech: warming up": "speech: sedang bersiap",
+  "speech: unreachable": "speech: tidak dapat dicapai"
 }

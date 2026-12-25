@@ -197,5 +197,11 @@
   "review": "مراجعة",
   "done": "مكتمل",
   "declined": "مرفوض",
-  "stopped": "متوقف"
+  "stopped": "متوقف",
+  "image: warming up": "image: قيد التهيئة",
+  "image: unreachable": "image: لا يمكن الوصول إليه",
+  "video: warming up": "video: قيد التهيئة",
+  "video: unreachable": "video: لا يمكن الوصول إليه",
+  "speech: warming up": "speech: قيد التهيئة",
+  "speech: unreachable": "speech: لا يمكن الوصول إليه"
 }
