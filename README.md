@@ -41,7 +41,8 @@ application functions as plugins on top of the DSH + Synapse + Canvas foundation
   effect.
 - **External services & models — delegated off-host.** All inference is reached
   over **HTTPS** through `ctx.llm` / `ctx.credentials` using OpenAI-compatible
-  (or provider-native) APIs — a cloud provider (Bailian), or servers **inside the
+  (or provider-native) APIs — a cloud provider (Bailian by default, or any
+  provider selected in `server/provider-registry.json`), or servers **inside the
   enterprise firewall** (any OpenAI-compatible runtime such as vLLM, Ollama, or
   SGLang).
 
@@ -71,9 +72,13 @@ the phase plans under [`doc/design/`](doc/design/).
 - **PostgreSQL 14** — Synapse's database (set up in §3.3)
 - **Matrix Synapse** homeserver on `127.0.0.1:8008`, `server_name: localhost`,
   backed by PostgreSQL (set up in §3.4)
-- *(Optional)* An **Alibaba Bailian / DashScope** API key to enable text (and,
-  when a video model id is set, video) generation. Without it the app still runs;
-  generator nodes report `model-unavailable`.
+- *(Optional)* An **AI provider** API key to enable text (and, when a video /
+  image / TTS model id is set, media) generation. **Alibaba Bailian / DashScope**
+  is the default, but the provider is fully swappable — any pi-ai-supported
+  backend (Anthropic, OpenAI, Google, Bedrock, Mistral, …) or a self-hosted
+  OpenAI-compatible runtime works by editing `server/provider-registry.json` +
+  `server/.env` alone (see §3.1.1). Without a key the app still runs; generator
+  nodes report `model-unavailable`.
 - *(Optional)* **ZeroTier** + a remote **ComfyUI GPU host** (e.g. the H20 server
   `yw01` behind the enterprise firewall) for local image/video/audio generation —
   set up in §3.5.
@@ -105,6 +110,50 @@ cd ..
 `SYNAPSE_ADMIN_TOKEN`, `SYNAPSE_BOT_USER_ID`, `SYNAPSE_ROOM_ID`,
 `BAILIAN_API_KEY`. `.env` is gitignored — never commit it; the committed
 `server/.env.example` holds names and placeholders only.
+
+#### 3.1.1 The AI provider seam (registry-authoritative, brand-neutral)
+
+All AI provider and model defaults — the conversational **LLM** and the
+**video / image / TTS** legs — come from exactly **two files**, and are never
+hardcoded anywhere else (not in code, not in `cordis` YAML):
+
+- **`server/provider-registry.json`** — the provider catalog: each provider's
+  per-modality bindings (`api` wire protocol, `baseUrl`, model `catalog`) and the
+  top-level `defaults` preferred-provider block. This is the single source of
+  *which* provider and *which* models.
+- **`server/.env`** — the *credentials* the registry references **by name**
+  (`apiKeyEnv`), never by value. A rotated key takes effect on the next call.
+
+At boot the `dsh-llm-registry` plugin reads the registry's `text` binding and
+mounts the pi-ai route + default agent model from it; the media legs resolve the
+same way. The env-var names are **brand-neutral** and each falls back to the
+matching `BAILIAN_*` var, then to the compiled registry default — so a fresh
+checkout works with only `BAILIAN_API_KEY` set:
+
+| Modality | Select provider | Credential | Base URL | Pin model |
+| -------- | --------------- | ---------- | -------- | --------- |
+| Text (LLM) | `LLM_PROVIDER` | `LLM_API_KEY` | `LLM_BASE_URL` | `LLM_MODEL` |
+| Video | `defaults.video.provider` | `VIDEO_API_KEY` | `VIDEO_BASE_URL` | `VIDEO_MODEL` |
+| Image | `defaults.image.provider` | `IMAGE_API_KEY` | `IMAGE_BASE_URL` | `IMAGE_MODEL` |
+| Audio (TTS) | `defaults.audio.provider` | `TTS_API_KEY` | `TTS_BASE_URL` | `TTS_MODEL` |
+
+Precedence for every slot: **neutral name → `BAILIAN_*` fallback → compiled
+default**. These are all **non-`DSH_`** names on purpose: `dsh-app-boot` rejects
+`DSH_*` from `.env` (it treats them as launch-control), so a neutral name lets the
+credential live in `.env` and resolve for both the gateway and headless runs.
+
+**Switching the LLM brand needs zero code change** (pi-ai is provider-agnostic —
+its `api` field is pure data: `openai-completions`, `anthropic-messages`,
+`google-generative-ai`, `bedrock-converse-stream`, …):
+
+1. Add a provider block to `server/provider-registry.json` (copy the documented
+   TEMPLATE in that file's `_comment`; the model `catalog` ids must come from a
+   live platform probe, never guessed).
+2. Point `defaults.text.provider` — or set `LLM_PROVIDER` in `.env` — at it.
+3. Set that provider's `LLM_API_KEY` / `LLM_BASE_URL` in `.env`, then
+   `./stop.sh && ./start.sh`.
+
+The committed `server/.env.example` documents every variable above.
 
 ### 3.2 Canvas and other client-side packages
 
@@ -295,7 +344,9 @@ curl -s http://10.188.8.105:8188/model_catalog/categories           # raw catalo
 **3. Point the DSH gateway at the H20** — the Phase-8 media provider treats a
 remote GPU host as an env-only switch. Note `DSH_*` are *launch-control* vars
 that `dsh-app-boot` rejects inside `server/.env`; they live in the gitignored
-`server/comfy.env`, which `start.sh` exports:
+`server/comfy.env`, which `start.sh` exports. (The AI provider/model vars —
+`LLM_*` / `VIDEO_*` / `IMAGE_*` / `TTS_*` — are deliberately **not** `DSH_*`, so
+they live in `server/.env`, not here; see §3.1.1.)
 
 ```bash
 # server/comfy.env — static managed IP (works today)

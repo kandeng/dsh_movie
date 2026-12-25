@@ -52,6 +52,7 @@ This is a deliberate **inversion of the common pattern** in which a web-app acco
 | Nickname / Avatar | Synapse | `m.profile` (displayname, `mxc://` avatar); no duplicate profile store |
 | Email | Synapse | `threepids`; enforced by homeserver policy |
 | Secrets (admin token, brokered tokens) | DSH | `ctx.credentials` = `credentials-local` private YAML readable only by the same OS user; config holds **names, never values** |
+| AI provider credentials (LLM / video / image / TTS keys) | `.env` + `provider-registry.json` | Resolved **by name** (`apiKeyEnv`) through the credentials seam / launch env — never by value; brand-neutral name (`LLM_API_KEY`, …) with a `BAILIAN_*` fallback. See §6.5 |
 | Product extras (quota/ownership/billing) | dsh_movie | Deferred; not part of the identity story |
 
 **Explicitly — where the data physically lives:** all user-facing identity data (login name, password, and profile) is stored by the **Matrix/Synapse homeserver, not by DSH**. It lives in **Synapse's own database** — SQLite in development, a self-provisioned **PostgreSQL** in production (the dev→prod switch is a one-way `synapse_port_db` migration, not a config flip). That PostgreSQL belongs to Synapse. **DSH runs no relational database of its own for identity** and never stores a login name, password, or profile field; passwords are hashed inside Synapse and never leave it. 
@@ -224,13 +225,26 @@ dsh_movie follows the **same engine choice** for its custom legs, but does **not
 
 ### 6.3 CPU-only host, inference delegated off-host
 
-A central decision: the **DSH host runs zero Python and zero model code.** All inference — text, image, video — is **delegated off-host over HTTPS** to OpenAI-compatible (or provider-native) endpoints (a cloud provider such as Bailian, or a self-hosted service on the company GPU server inside the firewall), reached through DSH `ctx.llm` / `ctx.credentials`. A `MediaProvider` seam abstracts this; today only a **canned** media provider ships because the wired LLM (Bailian) is chat-only. The host is pure orchestration: queue = `ctx.jobs`, progress = the Leg B emitter.
+A central decision: the **DSH host runs zero Python and zero model code.** All inference — text, image, video — is **delegated off-host over HTTPS** to OpenAI-compatible (or provider-native) endpoints (a cloud provider such as Bailian, or a self-hosted service on the company GPU server inside the firewall), reached through DSH `ctx.llm` / `ctx.credentials`. A `MediaProvider` seam abstracts the media legs and a pi-ai adapter the text leg; **which** provider, model, and credential each uses is resolved entirely from config (§6.5), never hardcoded. The host is pure orchestration: queue = `ctx.jobs`, progress = the Leg B emitter.
 
 ### 6.4 Orchestration primitives
 
 The director runs on **`ctx.subagents` + `ctx.jobs`** (§8). The shared task-DAG board `ctx.agentTeams` is **deliberately not used** — in the pinned DSH version it lives in an experimental bundle that also disables standard subagent tools and injects experimental UI globally. To keep the host composition stable, the step DAG is held in **gateway-owned pipeline state** instead. `ctx.jobs` requires an attached controller, so the gateway attaches one for its lifetime and detaches on teardown.
 
 **Durable server state** = append-only session logs + credentials YAML + revision-gated per-room file stores. Phase 1 deliberately runs **no relational DB**; a separate Postgres schema (asset lineage/billing/ownership) is a later concern, and Synapse's schema is never shared or touched.
+
+### 6.5 The AI provider seam (registry-authoritative, brand-neutral)
+
+Every AI provider and model default — the conversational **text** (LLM) route and the **video / image / TTS** legs — is resolved from exactly two config files, with **no provider, model, base URL, or credential hardcoded in source or in `cordis` YAML**:
+
+- **`server/provider-registry.json`** — the provider catalog: per-provider, per-modality bindings (`api` wire protocol, `baseUrl`, the env-var *names* for the key/URL, and the model `catalog`), plus the top-level `defaults` preferred-provider block. A compiled-in fallback in `movie-executor/provider-registry.ts` mirrors it, so a missing/malformed file can never break boot.
+- **`server/.env`** — the credentials, referenced **by name** (`apiKeyEnv`) and resolved through the `ctx.credentials` seam / launch environment; the secret *value* is never read by the resolver.
+
+`provider-registry.ts` is the single reader for both the media and text legs. It ingests **arbitrary JSON-only providers** (merged over the compiled defaults), so adding a provider needs no code. `resolveProviderConnection` applies one precedence ladder per leg — **neutral env name (`VIDEO_API_KEY`, `LLM_BASE_URL`, …) → provider-wide `BAILIAN_*` fallback → compiled default** — and merges the default URL's path suffix (`/api/v1` for video/image, `/compatible-mode/v1` for text, none for audio).
+
+The **text (LLM) route is decoupled from the media routing tag.** `ProviderTag` (`'comfy' | 'bailian'`) is a closed union used only for media backend dispatch, so the LLM provider is chosen by an open-string `preferredTextProvider(env)`: `LLM_PROVIDER` → `defaults.text.provider` → compiled `'bailian'`, validated against the registry. The `dsh-llm-registry` home plugin calls `resolveTextRoute(undefined, process.env)` at boot, mounts the generic pi-ai adapter for that one route, and provides `agentDefaultModel` from the registry's preferred head (`LLM_MODEL` overrides). It hardcodes **no** provider name, and `cordis.patch.yml` now carries **zero** LLM data — it only disables the dormant bundle `llm-pi-ai` / `agent-default-model` entries and inserts this plugin.
+
+Because pi-ai's `api` field is pure data (`openai-completions`, `anthropic-messages`, `google-generative-ai`, `bedrock-converse-stream`, `mistral-conversations`, …), **swapping the LLM brand is a registry + `.env` edit with no code change**. The env names are deliberately **non-`DSH_`**: `dsh-app-boot` rejects `DSH_*` from `.env` (it treats them as launch-control), so neutral names let the credential live in `.env` and resolve for both the gateway and headless runs — genuine launch-control (`DSH_COMFY_*` / `DSH_ZEROTIER_*`) stays in `server/comfy.env`. See README §3.1.1 and `server/.env.example`.
 
 ## 7. Client side: deterministic executor, supervision split, client cache
 
@@ -274,14 +288,14 @@ The product domain is a **six-step movie production pipeline**. Historically the
 ### 8.1 The director
 
 A **per-room serialized `MovieDirector`** creates a director agent and runs the six steps **in order**:
-- The **two text steps** (script, shot plan) run as **real spawned subagents** (`ctx.subagents`), each artifact fed into the next step's prompt.
-- The **four media steps** run through the **canned provider** (Bailian is chat-only; the real GPU/provider seam exists but only the canned impl ships).
+- The **two text steps** (script, shot plan) run as **real spawned subagents** (`ctx.subagents`) on the registry-selected LLM route (§6.5 — no provider hardcoded), each artifact fed into the next step's prompt.
+- The **four media steps** in this legacy director pipeline still run through the **canned provider** — the director has deliberately *not* been cut over to the real media legs. Those legs **do ship now** and are wired into the Leg B graph executor (§8.2): a routing `MediaProvider` dispatches image/video/audio to the ComfyUI GPU backend and the Bailian video/image/TTS legs when they are configured, gated by the D15 availability check (a modality with no ready leg fails closed with `model-unavailable`). So real media generation is config-gated and live on canvas graph runs; only the six-step director path remains canned.
 
 It emits **incremental pipeline-status stages**; an upstream failure **short-circuits dependents to `skipped`**. Gateway surface: `POST /api/movie/run` (role-gated) returns `{runId, accepted}`; the `movie/run` mux channel re-authenticates, **replays progress-so-far**, then fans `{stage:'step'}` → `{stage:'done'}` → `end`; `POST /api/movie/status` reads the last pipeline.
 
 ### 8.2 The Leg B executor
 
-When a graph is run, the executor performs: **registry** lookup (merge the six movie nodes into `/object_info`) → **validation** (ComfyUI-shaped `node_errors`: unknown class type, unknown node keys, link to a missing node, out-of-range source slot) → **topological sort** (Kahn + cycle detection) → a **runner** that registers one job and walks nodes in topo order, emitting the Leg B lifecycle (`executing → progress → executed → execution_success`; `execution_error`/`execution_interrupted` on failure/abort) over the shared broadcast.
+When a graph is run, the executor performs: **registry** lookup (merge the six movie nodes into `/object_info`) → **validation** (ComfyUI-shaped `node_errors`: unknown class type, unknown node keys, link to a missing node, out-of-range source slot) → **topological sort** (Kahn + cycle detection) → a **runner** that registers one job and walks nodes in topo order, emitting the Leg B lifecycle (`executing → progress → executed → execution_success`; `execution_error`/`execution_interrupted` on failure/abort) over the shared broadcast. Media steps dispatch through a routing `MediaProvider` (§6.5): the node's configured model pin selects a real leg — the ComfyUI GPU backend or a Bailian video/image/TTS leg — when that leg is configured and the D15 availability gate passes; an unbacked modality fails closed with `model-unavailable` (and `customer_service` posts the notice), while the canned provider stays the offline fallback.
 
 ### 8.3 Chat-driven canvas scripting
 
