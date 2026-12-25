@@ -34,6 +34,7 @@ import {
   type WorkflowGraph,
 } from '@dsh-movie/protocol'
 import { validateOps } from './op-script-validator.ts'
+import { preferredModelFor } from './movie-executor/model-defaults.ts'
 import type { PlanStepKind } from './movie-executor/workspace-memory.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
@@ -541,7 +542,10 @@ export class CanvasScriptAgent {
     const existing = this.agentsByRoom.get(roomId)
     if (existing !== undefined) return existing
     const selection = this.deps.agentDefaultModel.currentSelection()
-    const agentOptions: AgentOptions = { ...selection }
+    // Config-driven default LLM (provider-registry.json `text` catalog), consistent
+    // with the media legs; the host selection still supplies the provider route.
+    const llm = preferredModelFor('text')
+    const agentOptions: AgentOptions = llm === '' ? { ...selection } : { ...selection, model: llm }
     const sessionId = sessionForRoom(roomId)
     const setup = (agentCtx: Context): void => {
       installModelSelection(agentCtx)

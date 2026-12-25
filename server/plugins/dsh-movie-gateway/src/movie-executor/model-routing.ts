@@ -85,6 +85,15 @@ export function setSupplyInventory(entries: SupplyInventoryEntry[]): void {
 export type RoutableModality = 'image' | 'video' | 'audio'
 
 /**
+ * The modalities the unified provider config (`provider-registry.json`) covers:
+ * the three routable generator modalities PLUS `text` (the conversational LLM).
+ * `text` carries a best-first model catalog + preferred provider in the registry
+ * but has NO backend family (it rides the host agent runtime, not a media leg),
+ * so it is deliberately excluded from {@link RoutableModality} / `backendForModel`.
+ */
+export type ConfigModality = RoutableModality | 'text'
+
+/**
  * Whether the connected Supply inventory serves a model id (any platform).
  * Used by the curated-default resolver to refine a modality's default down to a
  * variant the connected account actually offers.

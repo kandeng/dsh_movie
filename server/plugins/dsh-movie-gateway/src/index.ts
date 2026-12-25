@@ -333,7 +333,7 @@ export function apply(ctx: Context, config: Config): void {
     }
     const videoConfigRaw = videoConfigFromEnv(bailianEnv)
     // Auto-default: a pin-less VideoGenerator must never hard-fail with "no
-    // video model". When DSH_VIDEO_MODEL is unset, fall back to the curated
+    // video model". When VIDEO_MODEL is unset, fall back to the curated
     // best-first Bailian default (refined by the connected Supply inventory).
     const videoConfig = videoConfigRaw === undefined || videoConfigRaw.model !== ''
       ? videoConfigRaw
@@ -368,7 +368,7 @@ export function apply(ctx: Context, config: Config): void {
     // `qwen-image-3.0-pro`) is authoritative, so a `bailian-image` pin rides
     // THIS leg while checkpoint-filename pins keep the ComfyUI image leg.
     const bailianImageConfigRaw = imageConfigFromEnv(bailianEnv)
-    // Auto-default (mirror of the video leg): DSH_IMAGE_MODEL unset -> curated
+    // Auto-default (mirror of the video leg): IMAGE_MODEL unset -> curated
     // best-first Bailian image default so pin-less nodes still render.
     const bailianImageConfig = bailianImageConfigRaw === undefined || bailianImageConfigRaw.model !== ''
       ? bailianImageConfigRaw
@@ -386,8 +386,8 @@ export function apply(ctx: Context, config: Config): void {
       bailianImage: bailianImageProvider !== undefined,
       comfyConfigured: comfyProvider !== undefined,
     }
-    // Deployment-wide default model per modality (DSH_IMAGE_MODEL /
-    // DSH_VIDEO_MODEL / DSH_TTS_MODEL, exported by start.sh from comfy.env).
+    // Deployment-wide default model per modality (IMAGE_MODEL /
+    // VIDEO_MODEL / TTS_MODEL, exported by start.sh from .env).
     // backendForModel treats an EMPTY pin as "ComfyUI first", which would send
     // pin-less generator nodes to the GPU engine even when a Bailian default is
     // configured; substituting the default pin here makes the configured default

@@ -1,76 +1,29 @@
 # Home-level patch for every profile under this DSH_HOME (movie, headless, ...).
 # Layer order: bundle layers -> profile cordis.patch.yml -> this file -> --patch overlays.
 
-# Route model traffic through Alibaba Bailian (Token-Plan dedicated endpoint,
-# OpenAI-compatible). The API key itself lives in server/.env as BAILIAN_API_KEY
-# and is resolved through the credentials seam (apiKeyEnv is a reference, never a value).
+# ── Conversational LLM: ZERO settings live in this file (or any cordis YAML). ──
+# The pi-ai provider route (base URL / protocol / model catalog) and the default
+# agent model are derived AT BOOT from server/provider-registry.json (settings) +
+# server/.env (credentials) — the ONLY source of AI provider/model defaults — by the
+# home plugin `dsh-llm-registry` inserted below. The API key stays a credential
+# reference (BAILIAN_API_KEY) resolved by pi-ai through the credentials seam.
+#
+# The dsh-base bundle mounts `llm-pi-ai` dormant (zero routes, until a settings
+# section supplies provider profiles) and `agent-default-model` with a compiled-in
+# default. Both are DISABLED here so the registry-derived plugin is the SOLE owner of
+# the LLM route + default: a second pi-ai configurable-provider registration would
+# collide, and a hardcoded agent-default-model config would defeat the single source.
 - id: llm-pi-ai
-  config:
-    providers:
-      bailian:
-        displayName: Alibaba Bailian (Token Plan)
-        apiKeyEnv: BAILIAN_API_KEY
-        api: openai-completions
-        baseURL: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-        models:
-          - id: qwen3.8-max
-            name: Qwen3.8 Max
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: qwen3.7-plus
-            name: Qwen3.7 Plus
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: qwen3.7-max
-            name: Qwen3.7 Max
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: qwen3.6-flash
-            name: Qwen3.6 Flash
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: qwen3.8-flash
-            name: Qwen3.8 Flash
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: qwen4-max
-            name: Qwen4 Max
-            contextWindow: 262144
-            maxTokens: 32768
-          - id: glm-5.2
-            name: GLM 5.2
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: glm-5.3
-            name: GLM 5.3
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: deepseek-v4-pro
-            name: DeepSeek V4 Pro
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: deepseek-v4-pro-0813
-            name: DeepSeek V4 Pro 0813
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: deepseek-v4-flash-0731
-            name: DeepSeek V4 Flash 0731
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: deepseek-v4.1-flash
-            name: DeepSeek V4.1 Flash
-            contextWindow: 131072
-            maxTokens: 16384
-          - id: deepseek-v4.1-flash-1017
-            name: DeepSeek V4.1 Flash 1017
-            contextWindow: 131072
-            maxTokens: 16384
-
-# Default agent model: vidsay parity (qwen3.8-max, multimodal).
+  disabled: true
 - id: agent-default-model
-  config:
-    provider: bailian
-    model: qwen3.8-max
+  disabled: true
+
+# Registry-driven LLM route + default model (see server/plugins/dsh-llm-registry).
+# Inserted by source path (relative to this file), run through the CLI's tsx loader.
+- insert:
+    - id: llm-registry
+      name: '../plugins/dsh-llm-registry/src/index.ts'
+      inject: [ llm ]
 
 # Never upload session logs to DeepSeek from this deployment.
 - id: session-log-deepseek

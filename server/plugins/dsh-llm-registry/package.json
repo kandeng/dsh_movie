@@ -1,0 +1,27 @@
+{
+  "name": "dsh-llm-registry",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH home plugin: mounts the conversational-LLM (pi-ai) route and owns the default agent model, both derived at boot from server/provider-registry.json (settings) + server/.env (credentials) — the ONLY source of AI provider/model defaults. Inserted by the home cordis.patch.yml for EVERY profile (movie + headless); it replaces the bundle's dormant llm-pi-ai + agent-default-model entries (both disabled there), so NO LLM setting is hardcoded in any cordis YAML.",
+  "type": "module",
+  "license": "MIT",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.2.2-rc.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-agent": "0.2.2-rc.1",
+    "@deepseek-ai/dsh-agent-default-model": "0.2.2-rc.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.3"
+  }
+}

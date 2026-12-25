@@ -39,6 +39,7 @@ import type {} from '@deepseek-ai/dsh-subagent'
 // type-only back-reference creates no runtime import cycle.
 import { templateById } from './template.ts'
 import { botLanguageName } from './bot-i18n.ts'
+import { preferredModelFor } from './model-defaults.ts'
 import type { ClassifyContext, TurnClassification } from './conversation-controller.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
@@ -954,9 +955,11 @@ export class LlmTextAgent {
     if (cached !== undefined) return cached
     const sessionId = this.sessionIdFor(scope, model)
     const selection = this.deps.agentDefaultModel.currentSelection()
-    // A pinned model overrides just the route's model id; the provider + any
-    // reasoning effort come from the default selection (same Bailian provider).
-    const agentOptions: AgentOptions = model === '' ? { ...selection } : { ...selection, model }
+    // The default LLM id is config-driven (provider-registry.json `text` catalog),
+    // exactly like the media legs; a node's pinned model still wins over it. The
+    // provider route + reasoning effort come from the host selection.
+    const effective = model !== '' ? model : preferredModelFor('text')
+    const agentOptions: AgentOptions = effective === '' ? { ...selection } : { ...selection, model: effective }
     const setup = (agentCtx: Context): void => {
       installModelSelection(agentCtx)
     }

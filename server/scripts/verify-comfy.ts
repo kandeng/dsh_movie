@@ -36,7 +36,7 @@ import {
 } from '../plugins/dsh-movie-gateway/src/movie-executor/comfy-templates.ts'
 import { cannedMediaProvider, createRoutingMediaProvider, type MediaGeneration } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
 import { backendForModel, setSupplyInventory } from '../plugins/dsh-movie-gateway/src/movie-executor/model-routing.ts'
-import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, resolveProviderConnection } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
+import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, preferredTextProvider, resolveProviderConnection, resolveTextRoute } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
 import { videoConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/video-provider.ts'
 import { imageConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/bailian-image-provider.ts'
 import { ttsConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/tts-provider.ts'
@@ -366,13 +366,13 @@ async function main(): Promise<void> {
   check('registry: BAILIAN_BASE_URL overrides the default WITHOUT a suffix (audio)',
     resolveProviderConnection('bailian', 'audio', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl === 'https://token-plan.example.com',
     resolveProviderConnection('bailian', 'audio', { BAILIAN_BASE_URL: 'https://token-plan.example.com' }).baseUrl)
-  check('registry: a per-modality DSH_*_BASE_URL wins over BAILIAN_BASE_URL and is not double-suffixed',
-    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', DSH_IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl === 'https://image.example.com/api/v1',
-    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', DSH_IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl)
+  check('registry: a per-modality IMAGE_BASE_URL wins over BAILIAN_BASE_URL and is not double-suffixed',
+    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl === 'https://image.example.com/api/v1',
+    resolveProviderConnection('bailian', 'image', { BAILIAN_BASE_URL: 'https://token-plan.example.com', IMAGE_BASE_URL: 'https://image.example.com/api/v1' }).baseUrl)
   check('registry: apiKey resolves modality-then-provider env (first DEFINED wins; an empty value short-circuits)',
     resolveProviderConnection('bailian', 'video', { BAILIAN_API_KEY: 'k' }).apiKey === 'k'
-      && resolveProviderConnection('bailian', 'video', { DSH_VIDEO_API_KEY: 'v', BAILIAN_API_KEY: 'k' }).apiKey === 'v'
-      && resolveProviderConnection('bailian', 'video', { DSH_VIDEO_API_KEY: '', BAILIAN_API_KEY: 'k' }).apiKey === '')
+      && resolveProviderConnection('bailian', 'video', { VIDEO_API_KEY: 'v', BAILIAN_API_KEY: 'k' }).apiKey === 'v'
+      && resolveProviderConnection('bailian', 'video', { VIDEO_API_KEY: '', BAILIAN_API_KEY: 'k' }).apiKey === '')
   check('registry: no key ⇒ empty apiKey (the leg stays unconfigured)',
     resolveProviderConnection('bailian', 'video', {}).apiKey === '')
   check('videoConfigFromEnv delegates to the registry (baseUrl + /api/v1 suffix; keyless ⇒ undefined)',
@@ -382,8 +382,37 @@ async function main(): Promise<void> {
   check('ttsConfigFromEnv delegates to the registry (baseUrl WITHOUT /api/v1; keyless ⇒ undefined)',
     ttsConfigFromEnv({ BAILIAN_API_KEY: 'k' })?.baseUrl === 'https://dashscope.aliyuncs.com' && ttsConfigFromEnv({}) === undefined)
   check('registry: the compiled-in fallback still carries the shipped families + audio default (kept in sync)',
-    DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.video.family === 'bailian-video'
-      && DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.audio.baseUrl === 'https://dashscope.aliyuncs.com')
+    DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.video?.family === 'bailian-video'
+      && DEFAULT_PROVIDER_REGISTRY.bailian?.modalities.audio?.baseUrl === 'https://dashscope.aliyuncs.com')
+  // ── Brand-neutral TEXT (LLM) seam ──────────────────────────────────────────
+  // The conversational-LLM route is registry-authoritative and provider-swappable
+  // with NO code change: preferredTextProvider picks the text provider
+  // (LLM_PROVIDER -> defaults.text.provider -> compiled 'bailian'), and
+  // resolveTextRoute resolves the pi-ai route + a credential REF that exists.
+  check('text seam: preferredTextProvider falls back to bailian and rejects an unknown LLM_PROVIDER',
+    preferredTextProvider({}) === 'bailian'
+      && preferredTextProvider({ LLM_PROVIDER: 'bailian' }) === 'bailian'
+      && preferredTextProvider({ LLM_PROVIDER: 'no-such-provider' }) === 'bailian')
+  check('text seam: resolveTextRoute mounts the registry route (api + catalog + default model = head)',
+    resolveTextRoute(undefined, {}).route === 'bailian'
+      && resolveTextRoute(undefined, {}).api === 'openai-completions'
+      && resolveTextRoute(undefined, {}).catalog.length > 0
+      && resolveTextRoute(undefined, {}).models.length > 0
+      && resolveTextRoute(undefined, {}).defaultModel === resolveTextRoute(undefined, {}).models[0],
+    JSON.stringify({ route: resolveTextRoute(undefined, {}).route, defaultModel: resolveTextRoute(undefined, {}).defaultModel }))
+  check('text seam: default baseURL carries the /compatible-mode/v1 suffix',
+    resolveTextRoute(undefined, {}).baseURL.endsWith('/compatible-mode/v1'),
+    resolveTextRoute(undefined, {}).baseURL)
+  check('text seam: LLM_BASE_URL overrides the default and gets /compatible-mode/v1 appended',
+    resolveTextRoute(undefined, { LLM_BASE_URL: 'https://token-plan.example.com' }).baseURL === 'https://token-plan.example.com/compatible-mode/v1',
+    resolveTextRoute(undefined, { LLM_BASE_URL: 'https://token-plan.example.com' }).baseURL)
+  check('text seam: the neutral LLM_API_KEY ref wins over BAILIAN_API_KEY, which is the fallback',
+    resolveTextRoute(undefined, { LLM_API_KEY: 'l', BAILIAN_API_KEY: 'k' }).apiKeyEnv === 'LLM_API_KEY'
+      && resolveTextRoute(undefined, { BAILIAN_API_KEY: 'k' }).apiKeyEnv === 'BAILIAN_API_KEY'
+      && resolveTextRoute(undefined, {}).apiKeyEnv === 'LLM_API_KEY')
+  check('text seam: LLM_MODEL pins the default agent model over the catalog head',
+    resolveTextRoute(undefined, { LLM_MODEL: 'glm-5.3' }).defaultModel === 'glm-5.3',
+    resolveTextRoute(undefined, { LLM_MODEL: 'glm-5.3' }).defaultModel)
   setSupplyInventory([])
   const bailianImageRouting = createRoutingMediaProvider({
     image: tag('img'),

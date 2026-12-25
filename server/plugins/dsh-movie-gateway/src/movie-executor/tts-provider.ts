@@ -90,19 +90,19 @@ const MIME_BY_FORMAT: Record<string, string> = {
  */
 export function ttsConfigFromEnv(env: NodeJS.ProcessEnv = process.env): TtsModelConfig | undefined {
   // Base URL + key come from the provider registry (`bailian`/`audio` binding):
-  // DSH_TTS_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default. The audio
+  // TTS_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default. The audio
   // default intentionally OMITS /api/v1 (TTS_PATH below carries the full endpoint
   // path), so no suffix is appended — byte-identical to the previous inline logic.
   const { baseUrl, apiKey } = resolveProviderConnection('bailian', 'audio', env)
   if (apiKey === '') return undefined
-  const format = (env['DSH_TTS_FORMAT'] ?? 'mp3').trim().toLowerCase()
-  const sampleRate = Number(env['DSH_TTS_SAMPLE_RATE'] ?? '24000')
-  const timeoutMs = Number(env['DSH_TTS_TIMEOUT_MS'] ?? '120000')
+  const format = (env['TTS_FORMAT'] ?? 'mp3').trim().toLowerCase()
+  const sampleRate = Number(env['TTS_SAMPLE_RATE'] ?? '24000')
+  const timeoutMs = Number(env['TTS_TIMEOUT_MS'] ?? '120000')
   return {
     baseUrl,
     apiKey,
-    defaultModel: (env['DSH_TTS_MODEL'] ?? DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL,
-    voice: (env['DSH_TTS_VOICE'] ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE,
+    defaultModel: (env['TTS_MODEL'] ?? DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL,
+    voice: (env['TTS_VOICE'] ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE,
     format: (['mp3', 'wav', 'pcm', 'opus'] as const).includes(format as TtsModelConfig['format'])
       ? (format as TtsModelConfig['format'])
       : 'mp3',

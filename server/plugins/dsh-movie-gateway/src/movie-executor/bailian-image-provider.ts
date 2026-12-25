@@ -29,7 +29,7 @@
  * The provider is **key-gated**: {@link imageConfigFromEnv} returns `undefined`
  * unless a Bailian key is present; the model id is NOT required because the
  * Studio node's `model` pin (e.g. `qwen-image-3.0-pro`) is authoritative for
- * WHICH DashScope image model renders — `DSH_IMAGE_MODEL` only defaults
+ * WHICH DashScope image model renders — `IMAGE_MODEL` only defaults
  * pin-less nodes. Without the key the leg is absent and routing falls back to
  * the ComfyUI image backend (model-routing fix B).
  *
@@ -70,17 +70,17 @@ export interface ImageModelConfig {
  */
 export function imageConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ImageModelConfig | undefined {
   // Base URL + key come from the provider registry (`bailian`/`image` binding):
-  // DSH_IMAGE_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default, with the
+  // IMAGE_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default, with the
   // /api/v1 suffix appended when missing — same precedence as the video/TTS legs
   // (a deployment-wide token-plan host wins over the public default), now
   // config-driven.
   const { baseUrl, apiKey } = resolveProviderConnection('bailian', 'image', env)
   if (apiKey === '') return undefined
-  const timeoutMs = Number(env['DSH_IMAGE_TIMEOUT_MS'] ?? '300000')
+  const timeoutMs = Number(env['IMAGE_TIMEOUT_MS'] ?? '300000')
   return {
     baseUrl,
     apiKey,
-    model: (env['DSH_IMAGE_MODEL'] ?? '').trim(),
+    model: (env['IMAGE_MODEL'] ?? '').trim(),
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000,
   }
 }
@@ -172,11 +172,11 @@ export function createBailianImageProvider(config: ImageModelConfig, logger: Ima
       const prompt = promptOf(inputs)
       // Supply-driven routing: the node editor's configured model pin is
       // authoritative for WHICH DashScope image model renders (e.g.
-      // `qwen-image-3.0-pro`); `DSH_IMAGE_MODEL` only defaults pin-less nodes.
+      // `qwen-image-3.0-pro`); `IMAGE_MODEL` only defaults pin-less nodes.
       const pinned = text(inputs['model'])
       const model = pinned ?? config.model
       if (model === '') {
-        throw new Error('image generation failed: no image model — the node carries no model pin and DSH_IMAGE_MODEL is unset')
+        throw new Error('image generation failed: no image model — the node carries no model pin and IMAGE_MODEL is unset')
       }
       // Reference images FIRST (the edit instruction reads them), then prose —
       // the qwen-image-edit content order.

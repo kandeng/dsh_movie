@@ -39,6 +39,7 @@ import {
   type MovieStepResult,
 } from '@dsh-movie/protocol'
 import type { MediaProvider } from '../movie-executor/media-provider.ts'
+import { preferredModelFor } from '../movie-executor/model-defaults.ts'
 
 /** Minimal logger (matches `ctx.logger`). */
 export interface MovieDirectorLogger {
@@ -165,7 +166,10 @@ export class MovieDirector {
     const existing = this.agentsByRoom.get(roomId)
     if (existing !== undefined) return existing
     const selection = this.deps.agentDefaultModel.currentSelection()
-    const agentOptions: AgentOptions = { ...selection }
+    // Config-driven default LLM (provider-registry.json `text` catalog), consistent
+    // with the media legs; the host selection still supplies the provider route.
+    const llm = preferredModelFor('text')
+    const agentOptions: AgentOptions = llm === '' ? { ...selection } : { ...selection, model: llm }
     const sessionId = sessionForRoom(roomId)
     const setup = (agentCtx: Context): void => {
       installModelSelection(agentCtx)

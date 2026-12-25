@@ -25,6 +25,11 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type { MatrixRoomId } from './types.ts'
+// The chat bot's default LLM is config-driven from the unified provider registry
+// (provider-registry.json `text` catalog), exactly like the media legs, so the
+// bot and the movie agent agree on one default LLM. Cross-plugin relative import
+// (same server/plugins tree; resolved at runtime by Node type-stripping).
+import { preferredModelFor } from '../../dsh-movie-gateway/src/movie-executor/model-defaults.ts'
 
 /** Minimal logger the inbox writes diagnostics to (matches `ctx.logger`). */
 export interface InboxLogger {
@@ -126,7 +131,10 @@ export class AgentInbox {
     const existing = this.agentsByRoom.get(roomId)
     if (existing !== undefined) return existing
     const selection = this.deps.agentDefaultModel.currentSelection()
-    const agentOptions: AgentOptions = { ...selection }
+    // Config-driven default LLM (provider-registry.json `text` catalog), consistent
+    // with the media legs; the host selection still supplies the provider route.
+    const llm = preferredModelFor('text')
+    const agentOptions: AgentOptions = llm === '' ? { ...selection } : { ...selection, model: llm }
     const sessionId = sessionForRoom(roomId)
     const setup = (agentCtx: Context): void => {
       installModelSelection(agentCtx)

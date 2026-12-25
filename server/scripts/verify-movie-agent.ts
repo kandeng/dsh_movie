@@ -748,7 +748,7 @@ async function retryFromFailed(h: Harness): Promise<void> {
   const videoEntry = { provider: defaultsBlock['video']?.provider, models: bailianModalities['video']?.models }
   check('the loader targets server/provider-registry.json (exists on disk)', MODEL_DEFAULTS_CONFIG_PATH.endsWith('/server/provider-registry.json') && existsSync(MODEL_DEFAULTS_CONFIG_PATH), MODEL_DEFAULTS_CONFIG_PATH)
   check('loadPreferredModels reflects the provider-registry.json bailian catalog', JSON.stringify(loaded.video) === JSON.stringify(videoEntry.models), JSON.stringify({ loaded: loaded.video, file: videoEntry.models }))
-  check('the JSON ships a non-empty best-first catalog + preferred provider per modality', (['video', 'image', 'audio'] as const).every((m): boolean => {
+  check('the JSON ships a non-empty best-first catalog + preferred provider per modality', (['video', 'image', 'audio', 'text'] as const).every((m): boolean => {
     const models = bailianModalities[m]?.models
     const provider = defaultsBlock[m]?.provider
     return Array.isArray(models) && models.length > 0 && (provider === 'bailian' || provider === 'comfy')
@@ -757,6 +757,8 @@ async function retryFromFailed(h: Harness): Promise<void> {
   check('loadPreferredProviders reflects the JSON defaults provider', loadedProviders.video === videoEntry.provider, `${loadedProviders.video} vs ${videoEntry.provider}`)
   check('preferredProviderFor returns the curated provider per modality', preferredProviderFor('video') === 'bailian' && preferredProviderFor('image') === 'bailian', preferredProviderFor('video'))
   check('the compiled-in provider fallback matches the shipped JSON provider (kept in sync)', PREFERRED_PROVIDERS.video === videoEntry.provider, `${PREFERRED_PROVIDERS.video} vs ${videoEntry.provider}`)
+  check('the compiled-in text fallback head matches the shipped JSON text catalog head (kept in sync)', PREFERRED_MODELS.text[0] === bailianModalities['text']?.models?.[0], `${PREFERRED_MODELS.text[0]} vs ${bailianModalities['text']?.models?.[0]}`)
+  check('preferredModelFor text returns the config-driven default LLM (catalog head)', preferredModelFor('text') === bailianModalities['text']?.models?.[0], preferredModelFor('text'))
 
   h.reset()
   const fr = seedFilm(h, '!rt', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })

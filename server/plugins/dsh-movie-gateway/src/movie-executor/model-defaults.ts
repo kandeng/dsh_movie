@@ -3,9 +3,9 @@
  *
  * Why this exists: a pin-less generator node (the Studio editor's `model`
  * widget left empty) previously resolved to an EMPTY deployment default unless
- * `DSH_VIDEO_MODEL` / `DSH_IMAGE_MODEL` happened to be exported, and the video
+ * `VIDEO_MODEL` / `IMAGE_MODEL` happened to be exported, and the video
  * / image legs then hard-failed with "no video model — the node carries no
- * model pin and DSH_VIDEO_MODEL is unset". The TTS leg already ships a
+ * model pin and VIDEO_MODEL is unset". The TTS leg already ships a
  * hardcoded default; video and image did not.
  *
  * Bailian/DashScope exposes no public "rank models by quality" API, so "the
@@ -43,8 +43,8 @@
  */
 
 import { readFileSync } from 'node:fs'
-import type { ProviderTag, RoutableModality } from './model-routing.ts'
-import { PROVIDER_REGISTRY_PATH } from './provider-registry.ts'
+import type { ConfigModality, ProviderTag } from './model-routing.ts'
+import { PROVIDER_REGISTRY_PATH, preferredTextProvider } from './provider-registry.ts'
 
 /**
  * Absolute path of the human-editable config: the unified
@@ -70,7 +70,7 @@ export const MODEL_DEFAULTS_CONFIG_PATH = CONFIG_PATH
  * later entries are fallbacks chosen only when the connected Supply inventory
  * serves them but not the head.
  */
-export const PREFERRED_MODELS: Readonly<Record<RoutableModality, readonly string[]>> = {
+export const PREFERRED_MODELS: Readonly<Record<ConfigModality, readonly string[]>> = {
   // `wan3.0-video` is the modern Wan seam (ratio/resolution/duration aware) and
   // the id the reference Bailian video check proves for this platform.
   video: ['wan3.0-video', 'wan2.7-video', 'wan2.6-t2v'],
@@ -79,6 +79,12 @@ export const PREFERRED_MODELS: Readonly<Record<RoutableModality, readonly string
   // The integrated, entitled speech model (matches the TTS leg's own default);
   // the newer audiogen beta is invite-only, so it is never the head.
   audio: ['qwen-audio-3.0-tts-plus'],
+  // The conversational LLM: index 0 is the default the gateway injects into the
+  // agent options (config-driven, exactly like the media legs); later entries are
+  // fallbacks. Keep in sync with provider-registry.json's `text` catalog. The ids
+  // MUST come from the live platform listing probe (compatible-mode /models — the
+  // Supply page), NEVER copied from openclaw.json.
+  text: ['qwen3.8-max', 'qwen3.7-max', 'qwen3.7-plus', 'qwen3.6-flash'],
 }
 
 /**
@@ -88,19 +94,20 @@ export const PREFERRED_MODELS: Readonly<Record<RoutableModality, readonly string
  * Bailian is the default (matches the curated model heads, which are DashScope
  * ids); the routing layer honors it only when Bailian is actually available.
  */
-export const PREFERRED_PROVIDERS: Readonly<Record<RoutableModality, ProviderTag>> = {
+export const PREFERRED_PROVIDERS: Readonly<Record<ConfigModality, ProviderTag>> = {
   video: 'bailian',
   image: 'bailian',
   audio: 'bailian',
+  text: 'bailian',
 }
 
-/** The generator modalities this table covers (mirrors {@link RoutableModality}). */
-const MODALITIES: readonly RoutableModality[] = ['video', 'image', 'audio']
+/** The modalities this table covers (mirrors {@link ConfigModality}, incl. the LLM). */
+const MODALITIES: readonly ConfigModality[] = ['text', 'image', 'audio', 'video']
 
 /** The cached, fully-populated defaults table (models + providers). */
 interface DefaultsTable {
-  models: Readonly<Record<RoutableModality, readonly string[]>>
-  providers: Readonly<Record<RoutableModality, ProviderTag>>
+  models: Readonly<Record<ConfigModality, readonly string[]>>
+  providers: Readonly<Record<ConfigModality, ProviderTag>>
 }
 
 let cachedTable: DefaultsTable | undefined
@@ -135,21 +142,35 @@ function asObject(v: unknown): Record<string, unknown> | undefined {
  */
 function loadTable(): DefaultsTable {
   if (cachedTable !== undefined) return cachedTable
-  const models: Record<RoutableModality, readonly string[]> = {
+  const models: Record<ConfigModality, readonly string[]> = {
     video: PREFERRED_MODELS.video,
     image: PREFERRED_MODELS.image,
     audio: PREFERRED_MODELS.audio,
+    text: PREFERRED_MODELS.text,
   }
-  const providers: Record<RoutableModality, ProviderTag> = {
+  const providers: Record<ConfigModality, ProviderTag> = {
     video: PREFERRED_PROVIDERS.video,
     image: PREFERRED_PROVIDERS.image,
     audio: PREFERRED_PROVIDERS.audio,
+    text: PREFERRED_PROVIDERS.text,
   }
   try {
     const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) as Record<string, unknown>
     const defaults = asObject(parsed['defaults'])
     const providersBlock = asObject(asObject(parsed['models'])?.['providers'])
     for (const modality of MODALITIES) {
+      if (modality === 'text') {
+        // The LLM (`text`) provider is brand-neutral and OPEN — NOT the media
+        // `ProviderTag` union (`bailian`/`comfy`), which cannot name an LLM-only
+        // provider like `anthropic`. Resolve it via `preferredTextProvider`
+        // (LLM_PROVIDER -> defaults.text.provider -> compiled) and read THAT
+        // provider's `text` catalog, so the fallback model tracks the active route.
+        const textProvider = preferredTextProvider(process.env)
+        const textBinding = asObject(asObject(asObject(providersBlock?.[textProvider])?.['modalities'])?.['text'])
+        const textCatalog = textBinding?.['models']
+        if (isStringList(textCatalog)) models['text'] = textCatalog.map((id): string => id.trim())
+        continue
+      }
       // (1) preferred provider from the `defaults` block (fallback: compiled).
       const pref = asProviderTag(asObject(defaults?.[modality])?.['provider'])
       if (pref !== undefined) providers[modality] = pref
@@ -170,7 +191,7 @@ function loadTable(): DefaultsTable {
  * The effective best-first model-id table (always fully populated).
  * @returns the resolved per-modality model preference lists.
  */
-export function loadPreferredModels(): Readonly<Record<RoutableModality, readonly string[]>> {
+export function loadPreferredModels(): Readonly<Record<ConfigModality, readonly string[]>> {
   return loadTable().models
 }
 
@@ -180,7 +201,7 @@ export function loadPreferredModels(): Readonly<Record<RoutableModality, readonl
  * uses it only when that provider is actually available.
  * @returns the resolved per-modality provider preferences.
  */
-export function loadPreferredProviders(): Readonly<Record<RoutableModality, ProviderTag>> {
+export function loadPreferredProviders(): Readonly<Record<ConfigModality, ProviderTag>> {
   return loadTable().providers
 }
 
@@ -192,7 +213,7 @@ export function loadPreferredProviders(): Readonly<Record<RoutableModality, Prov
  * @returns the curated default model id (never empty for a known modality).
  */
 export function preferredModelFor(
-  modality: RoutableModality,
+  modality: ConfigModality,
   served?: (id: string) => boolean,
 ): string {
   const list = loadPreferredModels()[modality]
@@ -211,6 +232,6 @@ export function preferredModelFor(
  * @param modality - the generator modality (`image` | `video` | `audio`).
  * @returns the preferred provider tag (never empty for a known modality).
  */
-export function preferredProviderFor(modality: RoutableModality): ProviderTag {
+export function preferredProviderFor(modality: ConfigModality): ProviderTag {
   return loadPreferredProviders()[modality]
 }
