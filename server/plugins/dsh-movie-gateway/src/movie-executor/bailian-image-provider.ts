@@ -29,9 +29,10 @@
  * The provider is **key-gated**: {@link imageConfigFromEnv} returns `undefined`
  * unless a Bailian key is present; the model id is NOT required because the
  * Studio node's `model` pin (e.g. `qwen-image-3.0-pro`) is authoritative for
- * WHICH DashScope image model renders — `IMAGE_MODEL` only defaults
- * pin-less nodes. Without the key the leg is absent and routing falls back to
- * the ComfyUI image backend (model-routing fix B).
+ * WHICH DashScope image model renders — for pin-less nodes `IMAGE_MODEL` is an
+ * optional override and the registry head (`provider-registry.json` image
+ * `models[0]`) is the default. Without the key the leg is absent and routing
+ * falls back to the ComfyUI image backend (model-routing fix B).
  *
  * @module dsh-movie-gateway/movie-executor/bailian-image-provider
  */
@@ -39,6 +40,7 @@
 import { imageDimsFromFormat, imageRefs } from './comfy-provider.ts'
 import { refToDataUri, type MxcDownloader } from './media-refs.ts'
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
+import { preferredModelFor } from './model-defaults.ts'
 import { resolveProviderConnection } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
@@ -64,7 +66,8 @@ export interface ImageModelConfig {
 /**
  * Resolve the image-model config from the environment (D15 settings gate).
  * Mirrors {@link ./video-provider.ts}: the key gates the leg, the node pin
- * selects the model per run.
+ * selects the model per run, and pin-less nodes default to the `IMAGE_MODEL`
+ * env override when set, else the registry head (`preferredModelFor('image')`).
  * @param env - the process environment (injectable for tests).
  * @returns the config, or `undefined` when no Bailian key is configured.
  */
@@ -80,7 +83,7 @@ export function imageConfigFromEnv(env: NodeJS.ProcessEnv = process.env): ImageM
   return {
     baseUrl,
     apiKey,
-    model: (env['IMAGE_MODEL'] ?? '').trim(),
+    model: (env['IMAGE_MODEL'] ?? '').trim() || preferredModelFor('image'),
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000,
   }
 }
@@ -172,11 +175,12 @@ export function createBailianImageProvider(config: ImageModelConfig, logger: Ima
       const prompt = promptOf(inputs)
       // Supply-driven routing: the node editor's configured model pin is
       // authoritative for WHICH DashScope image model renders (e.g.
-      // `qwen-image-3.0-pro`); `IMAGE_MODEL` only defaults pin-less nodes.
+      // `qwen-image-3.0-pro`); pin-less nodes ride the config default (the
+      // IMAGE_MODEL override, else the registry image models head).
       const pinned = text(inputs['model'])
       const model = pinned ?? config.model
       if (model === '') {
-        throw new Error('image generation failed: no image model — the node carries no model pin and IMAGE_MODEL is unset')
+        throw new Error('image generation failed: no image model — the node carries no model pin and neither IMAGE_MODEL nor the registry image models head resolves one')
       }
       // Reference images FIRST (the edit instruction reads them), then prose —
       // the qwen-image-edit content order.

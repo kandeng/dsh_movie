@@ -27,8 +27,8 @@
     "  The provider ladder honors the preferred provider only when it is AVAILABLE (configured AND the live",
     "  Supply inventory serves the pin); else the first available in a deterministic order (bailian, comfy);",
     "  else the run warns the chatroom via the D15 notice (never a silent placeholder).",
-    "  Model resolution: DSH_*_MODEL env override (comfy.env) > the first catalog id the Supply inventory",
-    "  serves > the head (index 0).",
+    "  Model resolution: node `model` pin > env override (VIDEO_MODEL / IMAGE_MODEL / TTS_MODEL in server/.env,",
+    "    OPTIONAL — unset in the shipped deployment) > the first catalog id the Supply inventory serves > the head.",
     "  The `text` modality is the conversational LLM. Its binding is the SINGLE source of the pi-ai",
     "  route the `dsh-llm-registry` home plugin mounts at boot for EVERY profile (movie + headless):",
     "  api / displayName / baseUrl / apiKeyEnv / catalog. It replaced the former hardcoded",
@@ -100,11 +100,12 @@
             ]
           },
           "image": {
+            "_note": "Operator-curated best-first order (manually re-organized): head = the operative pin-less default (the video/image/tts legs fall back to it when the node has no model pin and no env override). `qwen-image-3.0-pro` is the head and the contrastive-stills seam's pin; `wan2.7-image-pro` is the platform-published alternate; `wan2.7-image` trails. IMAGE_MODEL in server/.env remains an OPTIONAL override (unset in the shipped deployment). Ids MUST match the live platform listing (Supply page).",
             "family": "bailian-image",
             "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
             "baseUrlEnv": "IMAGE_BASE_URL",
             "apiKeyEnv": "IMAGE_API_KEY",
-            "models": ["qwen-image-3.0-pro"]
+            "models": ["qwen-image-3.0-pro", "wan2.7-image-pro", "wan2.7-image"]
           },
           "audio": {
             "family": "bailian-tts",
@@ -114,11 +115,12 @@
             "models": ["qwen-audio-3.0-tts-plus"]
           },
           "video": {
+            "_note": "Operator-curated best-first order (manually re-organized): head = the operative pin-less default (the video/image/tts legs fall back to it when the node has no model pin and no env override). `wan3.0-video` is the head/default and the id server/test/bailian_video_check.py proves; `happywan` is the platform-published alternate Wan brand behind it; wan2.7/wan2.6 are older fallbacks. VIDEO_MODEL in server/.env remains an OPTIONAL override (unset in the shipped deployment). Ids MUST match the live platform listing (Supply page).",
             "family": "bailian-video",
             "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
             "baseUrlEnv": "VIDEO_BASE_URL",
             "apiKeyEnv": "VIDEO_API_KEY",
-            "models": ["wan3.0-video", "wan2.7-video", "wan2.6-t2v"]
+            "models": ["wan3.0-video", "happywan", "wan2.7-video", "wan2.6-t2v"]
           }
         }
       },

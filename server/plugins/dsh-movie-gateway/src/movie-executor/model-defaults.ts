@@ -4,18 +4,19 @@
  * Why this exists: a pin-less generator node (the Studio editor's `model`
  * widget left empty) previously resolved to an EMPTY deployment default unless
  * `VIDEO_MODEL` / `IMAGE_MODEL` happened to be exported, and the video
- * / image legs then hard-failed with "no video model — the node carries no
- * model pin and VIDEO_MODEL is unset". The TTS leg already ships a
- * hardcoded default; video and image did not.
+ * / image legs then hard-failed with "no video model …". The legs now fall
+ * back to this module's curated head, so the env vars are OPTIONAL overrides
+ * and the registry list below is the single source of pin-less defaults.
  *
  * Bailian/DashScope exposes no public "rank models by quality" API, so "the
  * best model the provider provides" cannot be queried at runtime. Instead each
- * modality carries a curated BEST-FIRST preference list (the proven, entitled
- * model first — e.g. `wan3.0-video`, the id `server/test/bailian_video_check.py`
- * exercises — with older/alternate variants behind it). Resolution is:
+ * modality carries a curated BEST-FIRST preference list (the operator-chosen
+ * head first — the manual order in `provider-registry.json` is authoritative —
+ * with alternates/older variants behind it, e.g. `wan3.0-video`, the id
+ * `server/test/bailian_video_check.py` exercises, sits in the video list). Resolution is:
  *
- *   env override (DSH_*_MODEL)  >  first preferred id the connected Supply
- *   inventory actually serves   >  the curated head.
+ *   node pin  >  env override (*_MODEL, optional)  >  first preferred id the
+ *   connected Supply inventory actually serves  >  the curated head.
  *
  * The env override is applied by the caller (the `*ConfigFromEnv` legs); this
  * module only supplies the curated fallback + the inventory refinement, so a
@@ -71,11 +72,17 @@ export const MODEL_DEFAULTS_CONFIG_PATH = CONFIG_PATH
  * serves them but not the head.
  */
 export const PREFERRED_MODELS: Readonly<Record<ConfigModality, readonly string[]>> = {
-  // `wan3.0-video` is the modern Wan seam (ratio/resolution/duration aware) and
-  // the id the reference Bailian video check proves for this platform.
-  video: ['wan3.0-video', 'wan2.7-video', 'wan2.6-t2v'],
-  // The DashScope multimodal image model the contrastive-stills seam pins.
-  image: ['qwen-image-3.0-pro'],
+  // Operator-curated manual order (mirrors provider-registry.json exactly): head
+  // = the operative pin-less default — the video/image/tts legs fall back to it
+  // when the node has no model pin and no env override (*_MODEL in server/.env,
+  // an OPTIONAL override unset in the shipped deployment). `wan3.0-video` (head)
+  // is the id the reference Bailian video check proves; `happywan` is the
+  // platform-published alternate Wan brand behind it; wan2.7/wan2.6 are older fallbacks.
+  video: ['wan3.0-video', 'happywan', 'wan2.7-video', 'wan2.6-t2v'],
+  // Operator-curated manual order: `qwen-image-3.0-pro` head (the
+  // contrastive-stills seam's pin), then the platform-published
+  // `wan2.7-image-pro` alternate and `wan2.7-image`.
+  image: ['qwen-image-3.0-pro', 'wan2.7-image-pro', 'wan2.7-image'],
   // The integrated, entitled speech model (matches the TTS leg's own default);
   // the newer audiogen beta is invite-only, so it is never the head.
   audio: ['qwen-audio-3.0-tts-plus'],

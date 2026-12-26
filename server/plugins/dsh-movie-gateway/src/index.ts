@@ -333,12 +333,17 @@ export function apply(ctx: Context, config: Config): void {
       ctx.logger.warn('[movie-gateway] the AI voice OWNS the room reply; ensure matrix-chat agentEnabled=false to avoid a double voice')
     }
     const videoConfigRaw = videoConfigFromEnv(bailianEnv)
-    // Auto-default: a pin-less VideoGenerator must never hard-fail with "no
-    // video model". When VIDEO_MODEL is unset, fall back to the curated
-    // best-first Bailian default (refined by the connected Supply inventory).
-    const videoConfig = videoConfigRaw === undefined || videoConfigRaw.model !== ''
+    // Refine the pin-less default: the leg resolver already falls back to the
+    // registry head (`preferredModelFor`) when VIDEO_MODEL is unset, so the
+    // .env pin is an OPTIONAL override. Here we only upgrade a plain registry
+    // head to the first catalog id the connected Supply inventory serves, so a
+    // pin-less VideoGenerator never hard-fails with "no video model" and never
+    // requests an id the account lacks.
+    const refineDefault = (modality: 'video' | 'image' | 'audio', model: string): string =>
+      model === preferredModelFor(modality) ? preferredModelFor(modality, inventoryServesModel) : model
+    const videoConfig = videoConfigRaw === undefined
       ? videoConfigRaw
-      : { ...videoConfigRaw, model: preferredModelFor('video', inventoryServesModel) }
+      : { ...videoConfigRaw, model: refineDefault('video', videoConfigRaw.model) }
     const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
     // Server-side `mxc://` media resolver (the reference-image seam). The Studio
     // client submits a canvas upload / chat pick as a Matrix `mxc://` content URI
@@ -369,11 +374,12 @@ export function apply(ctx: Context, config: Config): void {
     // `qwen-image-3.0-pro`) is authoritative, so a `bailian-image` pin rides
     // THIS leg while checkpoint-filename pins keep the ComfyUI image leg.
     const bailianImageConfigRaw = imageConfigFromEnv(bailianEnv)
-    // Auto-default (mirror of the video leg): IMAGE_MODEL unset -> curated
-    // best-first Bailian image default so pin-less nodes still render.
-    const bailianImageConfig = bailianImageConfigRaw === undefined || bailianImageConfigRaw.model !== ''
+    // Refine the pin-less default (mirror of the video leg): the resolver
+    // already falls back to the registry head; here we only upgrade it to the
+    // first id the connected Supply inventory serves.
+    const bailianImageConfig = bailianImageConfigRaw === undefined
       ? bailianImageConfigRaw
-      : { ...bailianImageConfigRaw, model: preferredModelFor('image', inventoryServesModel) }
+      : { ...bailianImageConfigRaw, model: refineDefault('image', bailianImageConfigRaw.model) }
     const bailianImageProvider = bailianImageConfig === undefined ? undefined : createBailianImageProvider(bailianImageConfig, ctx.logger, mxcDownloader)
     // Supply-driven model-pin → backend-family resolver. The primary source of
     // truth is the client-published Supply inventory (the connected providers'
@@ -387,8 +393,9 @@ export function apply(ctx: Context, config: Config): void {
       bailianImage: bailianImageProvider !== undefined,
       comfyConfigured: comfyProvider !== undefined,
     }
-    // Deployment-wide default model per modality (IMAGE_MODEL /
-    // VIDEO_MODEL / TTS_MODEL, exported by start.sh from .env).
+    // Deployment-wide default model per modality (the *_MODEL env overrides in
+    // .env when set, else the provider-registry.json `models` heads, refined by
+    // the connected Supply inventory above).
     // backendForModel treats an EMPTY pin as "ComfyUI first", which would send
     // pin-less generator nodes to the GPU engine even when a Bailian default is
     // configured; substituting the default pin here makes the configured default

@@ -39,6 +39,7 @@
  */
 
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
+import { preferredModelFor } from './model-defaults.ts'
 import { resolveProviderConnection } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
@@ -67,7 +68,8 @@ export interface TtsModelConfig {
   timeoutMs: number
 }
 
-/** The default Bailian speech model (matches `server/test/bailian_audio_check.py`). */
+/** The compiled last-resort Bailian speech model (matches `server/test/bailian_audio_check.py`);
+ * used only when neither `TTS_MODEL` nor the registry audio models head resolves one. */
 const DEFAULT_TTS_MODEL = 'qwen-audio-3.0-tts-plus'
 /** Default system voice for the default model (Alibaba official voice sheet). */
 const DEFAULT_TTS_VOICE = 'qwen-audio-3.0-tts-plus-longcanzhuyue'
@@ -84,7 +86,9 @@ const MIME_BY_FORMAT: Record<string, string> = {
 /**
  * Resolve the TTS config from the environment (settings gate).
  * TTS is wired only when an API key is present; otherwise the Audio Generator
- * keeps its legacy ComfyUI Stable Audio backend.
+ * keeps its legacy ComfyUI Stable Audio backend. The default model is the
+ * `TTS_MODEL` env override when set, else the registry head
+ * (`preferredModelFor('audio')`), else the compiled {@link DEFAULT_TTS_MODEL}.
  * @param env - the process environment (injectable for tests).
  * @returns the config, or `undefined` when no key is configured.
  */
@@ -101,7 +105,7 @@ export function ttsConfigFromEnv(env: NodeJS.ProcessEnv = process.env): TtsModel
   return {
     baseUrl,
     apiKey,
-    defaultModel: (env['TTS_MODEL'] ?? DEFAULT_TTS_MODEL).trim() || DEFAULT_TTS_MODEL,
+    defaultModel: (env['TTS_MODEL'] ?? '').trim() || preferredModelFor('audio') || DEFAULT_TTS_MODEL,
     voice: (env['TTS_VOICE'] ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE,
     format: (['mp3', 'wav', 'pcm', 'opus'] as const).includes(format as TtsModelConfig['format'])
       ? (format as TtsModelConfig['format'])

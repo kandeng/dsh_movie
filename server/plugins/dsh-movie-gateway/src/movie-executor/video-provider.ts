@@ -28,8 +28,10 @@
  * The provider is **key-gated**: {@link videoConfigFromEnv} returns `undefined`
  * unless a Bailian key is present; the model id is NOT required because the
  * Studio node's `model` pin (e.g. `wan3.0-video`) is authoritative for WHICH
- * DashScope video model renders a clip — `VIDEO_MODEL` is only the default
- * for pin-less nodes. Gating on the model id instead silently dropped this leg
+ * DashScope video model renders a clip — for pin-less nodes the default is the
+ * `VIDEO_MODEL` env override when set, else the registry head
+ * (`provider-registry.json` video `models[0]`). Gating on the model id instead
+ * silently dropped this leg
  * and let the router substitute the (soundless) ComfyUI backend for Bailian
  * pins, so a missing model must never disable the leg.
  *
@@ -37,6 +39,7 @@
  */
 
 import type { MediaGeneration, MediaProvider } from './media-provider.ts'
+import { preferredModelFor } from './model-defaults.ts'
 import { resolveProviderConnection } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
@@ -67,12 +70,14 @@ export interface VideoModelConfig {
  * Resolve the video-model config from the environment (D15 settings gate).
  * Video is `available` when a Bailian key is present; the model id is optional
  * because the generator node's `model` pin selects the DashScope video model
- * per-run and `VIDEO_MODEL` merely defaults pin-less nodes.
+ * per-run — for pin-less nodes `VIDEO_MODEL` is an optional override and the
+ * registry head (`preferredModelFor('video')`) is the default, so the shipped
+ * `.env` no longer needs a pin.
  * @param env - the process environment (injectable for tests).
  * @returns the config, or `undefined` when no Bailian key is configured.
  */
 export function videoConfigFromEnv(env: NodeJS.ProcessEnv = process.env): VideoModelConfig | undefined {
-  const model = (env['VIDEO_MODEL'] ?? '').trim()
+  const model = (env['VIDEO_MODEL'] ?? '').trim() || preferredModelFor('video')
   // Base URL + key come from the provider registry (`bailian`/`video` binding):
   // VIDEO_BASE_URL ?? BAILIAN_BASE_URL ?? the compiled default, with the
   // /api/v1 suffix appended when missing (a deployment-wide token-plan host whose
@@ -194,12 +199,13 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
       const imgUrl = text(inputs['image'])
       // Supply-driven routing: the node editor's configured model pin is
       // authoritative for WHICH DashScope video model renders this clip
-      // (e.g. `wan3.0-video`); the env `VIDEO_MODEL` is only the default
-      // when the node carries no pin. Mirrors `server/test/bailian_video_check.py`.
+      // (e.g. `wan3.0-video`); pin-less nodes ride the config default (the
+      // VIDEO_MODEL override, else the registry video models head).
+      // Mirrors `server/test/bailian_video_check.py`.
       const pinned = text(inputs['model'])
       const model = pinned ?? config.model
       if (model === '') {
-        throw new Error('video generation failed: no video model — the node carries no model pin and VIDEO_MODEL is unset')
+        throw new Error('video generation failed: no video model — the node carries no model pin and neither VIDEO_MODEL nor the registry video models head resolves one')
       }
       // Phase-9 format trio (Studio "Model & Format"): the per-node audio
       // widget overrides the deployment default; ratio/resolution/duration

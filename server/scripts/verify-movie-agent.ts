@@ -731,7 +731,7 @@ async function retryFromFailed(h: Harness): Promise<void> {
   check('isRetryIntent matches an explicit English retry', isRetryIntent('we have configured the video generation model. You can retry the video generation now.'), 'no match')
   check('isRetryIntent matches a zh continue', isRetryIntent('模型配置好了，继续吧'), 'no match')
   check('isRetryIntent ignores unrelated chatter', isRetryIntent('what is the story about?') === false, 'matched')
-  check('preferredModelFor video head is the proven wan id', preferredModelFor('video') === 'wan3.0-video', preferredModelFor('video'))
+  check('preferredModelFor video head tracks the compiled head (JSON sync locked below)', preferredModelFor('video') === PREFERRED_MODELS.video[0], preferredModelFor('video'))
   check('preferredModelFor refines down to a served fallback', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v') === 'wan2.6-t2v', preferredModelFor('video', (id): boolean => id === 'wan2.6-t2v'))
 
   // The curated table is human-editable JSON in server/ (the unified
