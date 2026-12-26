@@ -130,6 +130,20 @@ class FakeExecutor implements ControllerExecutor {
   async retryFailed(_roomId: string, filmId: string): Promise<void> {
     this.retries.push(filmId)
   }
+  /** Toggles the per-item regen seam (revise routing) on/off for a scenario. */
+  canRegen = false
+  readonly regenProbes: { roomId: string; target: 'frame' | 'clip'; index: number }[] = []
+  canRegenerate(roomId: string, target: 'frame' | 'clip', index: number): boolean {
+    this.regenProbes.push({ roomId, target, index })
+    return this.canRegen
+  }
+  /** df20: controllable quote-anchor resolution (a quoted event_id -> its item). */
+  anchors: Record<string, { index: number; kind: 'frame' | 'clip'; nodeId: string; filmId?: string | undefined }> = {}
+  readonly anchorProbes: { roomId: string; eventId: string }[] = []
+  resolveFrameByEventId(roomId: string, eventId: string): { index: number; kind: 'frame' | 'clip'; nodeId: string; filmId?: string | undefined } | null {
+    this.anchorProbes.push({ roomId, eventId })
+    return this.anchors[eventId] ?? null
+  }
 }
 
 class FakeCommitter implements ControllerCommitter {
@@ -146,10 +160,12 @@ class FakeLlm implements ClarifyLlm {
   belief = ''
   draft = ''
   adapt = ''
+  distill = ''
   async clarifyTurn(prompt: string, label: string): Promise<string> {
     this.calls.push({ prompt, label })
     if (label === 'clarify-draft') return this.draft
     if (label === 'clarify-adapt') return this.adapt
+    if (label === 'distill-revision') return this.distill
     return this.belief
   }
 }
@@ -174,8 +190,8 @@ const logger: ControllerLogger = { info: (): void => {}, warn: (): void => {} }
 
 /* --- Event helpers -------------------------------------------------------- */
 
-function msg(body: string, roomId: string, senderId: MatrixUserId = USER): ControllerEvent {
-  return { kind: 'message', roomId, senderId, body, utterance: body }
+function msg(body: string, roomId: string, senderId: MatrixUserId = USER, quote?: { eventId: string; senderName: string; body: string; mxc?: string }): ControllerEvent {
+  return { kind: 'message', roomId, senderId, body, utterance: body, quote }
 }
 function graphEv(event: GraphEvent, roomId: string, filmId: string): ControllerEvent {
   return { kind: 'graph', roomId, filmId, event }
@@ -271,8 +287,13 @@ async function run(): Promise<void> {
         executor.pauses.length = 0
         executor.unpauses.length = 0
         executor.gate = null
+        executor.canRegen = false
+        executor.regenProbes.length = 0
+        executor.anchors = {}
+        executor.anchorProbes.length = 0
         committer.commits.length = 0
         llm.calls.length = 0
+        llm.distill = ''
         stills.calls = 0
         availability.missing.clear()
       },
@@ -301,6 +322,8 @@ async function run(): Promise<void> {
     await silenceLadder(harness)
     await stopResume(harness)
     await parkMint(harness)
+    await reviseRouting(harness)
+    await multiTurnDiscussion(harness)
     await blackboardProjection(harness)
     restartResume(harness, root)
 
@@ -871,6 +894,102 @@ async function parkMint(h: Harness): Promise<void> {
   const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!park', fA))
   check('a run-success still reaches the parked film A', okTurn.decision.action === 'finish' && h.store.load('!park', fA)?.status === 'done', JSON.stringify(h.store.load('!park', fA)?.status))
   check('finishing A leaves the active film B untouched', fB !== null && h.store.load('!park', fB)?.status !== 'done', JSON.stringify(fB === null ? null : h.store.load('!park', fB)?.status))
+}
+
+async function reviseRouting(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): a revise verdict regenerates ONE item in place (no park/mint) —\n')
+  h.reset()
+  // A film is already executing with committed Frames/Clips cards behind it.
+  const fA = seedFilm(h, '!revise', { ...instantiateCard(h.movie, 'a finished film', h.clock()), status: 'executing' })
+  // POSITIVE: the regen seam is available, so "change frame 2" routes to a
+  // host-gated one-shot `regen` plan step instead of parking + minting.
+  h.executor.canRegen = true
+  h.llm.belief = JSON.stringify({ kind: 'revise', reviseTarget: 'frame', reviseIndex: 2, reviseInstruction: 'make it dusk', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const turn = await h.agent.submit(msg('change the second storyboard image to dusk', '!revise'))
+  check('the revise verdict takes the revise path', turn.decision.action === 'revise', JSON.stringify(turn.decision))
+  check('canRegenerate was probed for the right item', h.executor.regenProbes.length === 1 && h.executor.regenProbes[0]?.roomId === '!revise' && h.executor.regenProbes[0]?.target === 'frame' && h.executor.regenProbes[0]?.index === 2, JSON.stringify(h.executor.regenProbes))
+  check('exactly one host-gated plan was started', h.executor.starts.length === 1 && h.executor.starts[0]?.policy === 'ask', JSON.stringify(h.executor.starts.map((s): string => s.policy)))
+  const step = h.executor.starts[0]?.blueprint.steps[0]
+  check('the plan carries a single regen step', h.executor.starts[0]?.blueprint.steps.length === 1 && step?.kind === 'regen', JSON.stringify(h.executor.starts[0]?.blueprint.steps))
+  const param = step?.param === undefined ? null : JSON.parse(step.param) as { target: string; index: number; instruction: string }
+  check('the regen param addresses frame 2 with the instruction', param?.target === 'frame' && param?.index === 2 && param?.instruction === 'make it dusk', JSON.stringify(param))
+  check('the plan targets the SAME bound film (no new film minted)', h.executor.starts[0]?.filmId === fA, JSON.stringify(h.executor.starts[0]?.filmId))
+  check('the room still holds ONE film', h.films.listFilms('!revise').length === 1, String(h.films.listFilms('!revise').length))
+  check('the bound film KEEPS its executing status (not parked)', h.store.load('!revise', fA)?.status === 'executing', JSON.stringify(h.store.load('!revise', fA)?.status))
+
+  // NEGATIVE: without the regen seam the revise verdict must NOT start a regen
+  // plan; it falls through to the normal belief path (degrade-safe).
+  h.reset()
+  seedFilm(h, '!revise2', { ...instantiateCard(h.movie, 'another film', h.clock()), status: 'executing' })
+  h.executor.canRegen = false
+  h.llm.belief = JSON.stringify({ kind: 'revise', reviseTarget: 'clip', reviseIndex: 1, reviseInstruction: 'trim it', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const fallThrough = await h.agent.submit(msg('change the first clip', '!revise2'))
+  check('a revise verdict without the seam does NOT take the revise path', fallThrough.decision.action !== 'revise', JSON.stringify(fallThrough.decision))
+  check('no regen plan was started without the seam', h.executor.starts.every((s): boolean => s.blueprint.steps.every((st): boolean => st.kind !== 'regen')), JSON.stringify(h.executor.starts.map((s): unknown => s.blueprint.steps)))
+}
+
+async function multiTurnDiscussion(h: Harness): Promise<void> {
+  process.stdout.write('\n— flow (NEW): quote a frame -> discuss across turns -> apply regenerates it once —\n')
+  h.reset()
+  // A film is already executing with committed Frames cards behind it.
+  const fA = seedFilm(h, '!discuss', { ...instantiateCard(h.movie, 'a finished film', h.clock()), status: 'executing' })
+  // The quoted frame event resolves to frame #2; the regen seam is available.
+  h.executor.anchors['$frame2'] = { index: 2, kind: 'frame', nodeId: 'storyboard', filmId: fA }
+  h.executor.canRegen = true
+
+  // TURN 1: quote frame #2 + a first note -> OPENS the discussion (no plan yet).
+  h.llm.belief = JSON.stringify({ kind: 'discuss', reviseInstruction: 'make it dusk', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const t1 = await h.agent.submit(msg('about this frame', '!discuss', USER, { eventId: '$frame2', senderName: 'Bot', body: '[image]' }))
+  let card = h.store.load('!discuss', fA)
+  check('turn 1 takes the discuss path', t1.decision.action === 'discuss', JSON.stringify(t1.decision))
+  check('the quote anchor was probed', h.executor.anchorProbes.length === 1 && h.executor.anchorProbes[0]?.eventId === '$frame2', JSON.stringify(h.executor.anchorProbes))
+  check('turn 1 opened the discussion anchored to frame 2', card?.itemDiscussion?.target === 'frame' && card?.itemDiscussion?.index === 2 && card?.itemDiscussion?.anchorEventId === '$frame2', JSON.stringify(card?.itemDiscussion))
+  check('turn 1 seeded the buffer with the first note', JSON.stringify(card?.itemDiscussion?.buffer) === JSON.stringify(['make it dusk']), JSON.stringify(card?.itemDiscussion?.buffer))
+  check('turn 1 started NO plan', h.executor.starts.length === 0, String(h.executor.starts.length))
+  check('turn 1 did NOT park the film (still executing, one film)', card?.status === 'executing' && h.films.listFilms('!discuss').length === 1, JSON.stringify(card?.status))
+
+  // TURN 2: a further note (no new quote) ACCUMULATES into the open buffer.
+  h.llm.belief = JSON.stringify({ kind: 'discuss', reviseInstruction: 'warm sky', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const t2 = await h.agent.submit(msg('and the sky warmer', '!discuss'))
+  card = h.store.load('!discuss', fA)
+  check('turn 2 stays on the discuss path', t2.decision.action === 'discuss', JSON.stringify(t2.decision))
+  check('turn 2 appended to the buffer (both notes kept)', JSON.stringify(card?.itemDiscussion?.buffer) === JSON.stringify(['make it dusk', 'warm sky']), JSON.stringify(card?.itemDiscussion?.buffer))
+  check('turn 2 started NO plan', h.executor.starts.length === 0, String(h.executor.starts.length))
+
+  // TURN 3: apply -> distill -> ONE host-gated regen plan on the SAME film/index.
+  h.llm.belief = JSON.stringify({ kind: 'apply', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  h.llm.distill = 'dusk with a warm sky'
+  const t3 = await h.agent.submit(msg('apply it', '!discuss'))
+  card = h.store.load('!discuss', fA)
+  check('turn 3 takes the apply-regen path', t3.decision.action === 'apply-regen', JSON.stringify(t3.decision))
+  check('a distill-revision LLM turn ran over the buffer', h.llm.calls.some((c): boolean => c.label === 'distill-revision'), JSON.stringify(h.llm.calls.map((c): string => c.label)))
+  check('exactly ONE host-gated plan was started', h.executor.starts.length === 1 && h.executor.starts[0]?.policy === 'ask', JSON.stringify(h.executor.starts.map((s): string => s.policy)))
+  const step = h.executor.starts[0]?.blueprint.steps[0]
+  const param = step?.param === undefined ? null : JSON.parse(step.param) as { target: string; index: number; instruction: string }
+  check('the plan is a single regen step on frame 2 with the DISTILLED brief', h.executor.starts[0]?.blueprint.steps.length === 1 && step?.kind === 'regen' && param?.target === 'frame' && param?.index === 2 && param?.instruction === 'dusk with a warm sky', JSON.stringify(param))
+  check('the regen targets the SAME bound film (no new film minted)', h.executor.starts[0]?.filmId === fA, JSON.stringify(h.executor.starts[0]?.filmId))
+  check('apply cleared the discussion buffer', card?.itemDiscussion === undefined, JSON.stringify(card?.itemDiscussion))
+  check('the room still holds ONE film (not parked)', h.films.listFilms('!discuss').length === 1, String(h.films.listFilms('!discuss').length))
+
+  // DEGRADE A: an unresolvable quote anchor does NOT open a discussion / fire.
+  h.reset()
+  seedFilm(h, '!discuss-bad', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  h.executor.canRegen = true
+  h.llm.belief = JSON.stringify({ kind: 'discuss', reviseInstruction: 'make it dusk', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const bad = await h.agent.submit(msg('about this', '!discuss-bad', USER, { eventId: '$unknown', senderName: 'Bot', body: '[image]' }))
+  const badFilm = h.films.activeFilm('!discuss-bad')
+  check('an unresolvable anchor does NOT take the discuss path', bad.decision.action !== 'discuss', JSON.stringify(bad.decision))
+  check('an unresolvable anchor opened NO discussion', badFilm === null || h.store.load('!discuss-bad', badFilm)?.itemDiscussion === undefined, JSON.stringify(badFilm === null ? null : h.store.load('!discuss-bad', badFilm)?.itemDiscussion))
+  check('an unresolvable anchor started NO regen plan', h.executor.starts.every((s): boolean => s.blueprint.steps.every((st): boolean => st.kind !== 'regen')), String(h.executor.starts.length))
+
+  // DEGRADE B: apply with NO open discussion does NOT fire.
+  h.reset()
+  seedFilm(h, '!apply-noop', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
+  h.executor.canRegen = true
+  h.llm.belief = JSON.stringify({ kind: 'apply', axisUpdates: {}, freeText: {}, constraints: [], customOptions: {} })
+  const noop = await h.agent.submit(msg('apply it', '!apply-noop'))
+  check('apply with no open discussion does NOT take the apply path', noop.decision.action !== 'apply-regen', JSON.stringify(noop.decision))
+  check('apply with no open discussion started NO regen plan', h.executor.starts.every((s): boolean => s.blueprint.steps.every((st): boolean => st.kind !== 'regen')), String(h.executor.starts.length))
 }
 
 async function blackboardProjection(h: Harness): Promise<void> {

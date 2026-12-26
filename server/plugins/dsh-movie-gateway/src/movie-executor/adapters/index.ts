@@ -650,12 +650,38 @@ function runTextSplit(schema: MovieNodeSchema, ctx: NodeHandlerContext): NodeHan
  * whole replay list as a multi-piece card). Cards accumulate across runs in
  * the runner-bound `ctx.cache` store; without a store (offline verification)
  * this run's arrivals degrade into ephemeral cards numbered from 1.
+ *
+ * df19 typed recording: when the runtime exposes the piece seam
+ * (`ctx.resolvePieces`, the dataflow engine), each card piece keeps its OWN
+ * artifact type plus the bundle/role tags it arrived with — a storyboard
+ * bundle [TEXT shotline, IMAGE frame] is stored assembled, so its replay
+ * re-emits as the same bundle and the downstream i2v call still sees its
+ * per-clip prompt. The batch runner has no piece seam and keeps the
+ * link-level source-type recording (T11/T12 parity).
+ *
+ * df19 replace mode: `onRerun: 'replace'` drops the prior-run cards of each
+ * arriving source before recording (once per source per run — the binding
+ * guards repeats, so a streaming fan-out still accumulates this run's items).
  */
 function runCache(ctx: NodeHandlerContext): NodeHandlerOutput {
   const single = asLink(ctx.inputs['in'])
   const links = asLinkList(ctx.inputs['in']) ?? (single === undefined ? [] : [single])
   const arrivals: CacheArrival[] = []
   for (const link of links) {
+    const sourceName = ctx.nodeTitle?.(link[0]) ?? link[0]
+    const pieces = ctx.resolvePieces?.(link[0], link[1])
+    if (pieces !== undefined) {
+      const typed = pieces
+        .filter((piece): boolean => piece.artifact !== '')
+        .map((piece): CachePiece => ({
+          artifact: piece.artifact,
+          ...(piece.type === undefined ? {} : { sourceType: piece.type }),
+          ...(piece.bundle === undefined ? {} : { bundle: piece.bundle }),
+          ...(piece.role === undefined ? {} : { role: piece.role }),
+        }))
+      if (typed.length > 0) arrivals.push({ sourceName, pieces: typed })
+      continue
+    }
     const resolved = ctx.resolve(link[0], link[1])
     const elements = (Array.isArray(resolved) ? resolved : [resolved])
       .map((entry): string => display(entry))
@@ -663,13 +689,31 @@ function runCache(ctx: NodeHandlerContext): NodeHandlerOutput {
     if (elements.length === 0) continue
     const sourceType = ctx.linkSourceType?.(link[0], link[1])
     arrivals.push({
-      sourceName: ctx.nodeTitle?.(link[0]) ?? link[0],
+      sourceName,
       pieces: elements.map((artifact): CachePiece => (sourceType === undefined ? { artifact } : { artifact, sourceType })),
     })
   }
-  const cards: CacheCard[] = ctx.cache === undefined
-    ? arrivals.map((arrival, index): CacheCard => ({ seq: index + 1, sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces }))
-    : ctx.cache.append(arrivals)
+  const cache = ctx.cache
+  const replace = String(ctx.inputs['onRerun'] ?? 'append') === 'replace' ? cache?.replaceBySource : undefined
+  let cards: CacheCard[]
+  if (cache === undefined) {
+    cards = arrivals.map((arrival, index): CacheCard => ({ seq: index + 1, sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces }))
+  } else if (replace === undefined) {
+    cards = cache.append(arrivals)
+  } else {
+    // Replace per SOURCE (a multi-link zip firing can carry several); both
+    // store calls return the full list, so the last one is authoritative.
+    // With no arrivals this degrades to a read (append of nothing), keeping
+    // the historical replay-everything behavior.
+    cards = cache.append([])
+    const bySource = new Map<string, CacheArrival[]>()
+    for (const arrival of arrivals) {
+      const group = bySource.get(arrival.sourceName)
+      if (group === undefined) bySource.set(arrival.sourceName, [arrival])
+      else group.push(arrival)
+    }
+    for (const [sourceName, group] of bySource) cards = cache.replaceBySource!(sourceName, group)
+  }
   // The variadic output slot's artifact IS the ordered replay list; downstream
   // resolveSlotValues splices it into the consumer's ordered value list.
   const replay = cards.flatMap((card): string[] => card.pieces.map((piece): string => piece.artifact))

@@ -114,6 +114,13 @@ export interface CacheCardStore {
   getCacheCards(roomId: string, nodeId: string): CacheCard[]
   /** Append this run's arrivals (seq assigned by the store); returns all cards. */
   appendCacheCards(roomId: string, nodeId: string, arrivals: CacheArrival[]): CacheCard[]
+  /**
+   * df19 replace mode: drop the cards of one source, append the arrivals with
+   * fresh seqs (one atomic write); returns all cards. OPTIONAL: offline test
+   * stores may omit it, and a `onRerun: 'replace'` Cache then degrades to
+   * plain append (first-run behavior is identical).
+   */
+  replaceCacheCardsBySource?(roomId: string, nodeId: string, sourceName: string, arrivals: CacheArrival[]): CacheCard[]
 }
 
 /** Everything the runner needs to schedule and drive one prompt job. */
@@ -292,6 +299,10 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                   cache: {
                     read: (): CacheCard[] => cacheStore.getCacheCards(cacheRoom, id),
                     append: (arrivals: CacheArrival[]): CacheCard[] => cacheStore.appendCacheCards(cacheRoom, id, arrivals),
+                    ...(cacheStore.replaceCacheCardsBySource === undefined ? {} : {
+                      replaceBySource: (sourceName: string, arrivals: CacheArrival[]): CacheCard[] =>
+                        cacheStore.replaceCacheCardsBySource!(cacheRoom, id, sourceName, arrivals),
+                    }),
                   },
                 } : {}),
                 nodeTitle: (sourceId: string): string => {

@@ -275,6 +275,14 @@ interface TestCardStore extends CacheCardStore {
 
 function makeCardStore(): TestCardStore {
   const byKey = new Map<string, CacheCard[]>()
+  // Monotonic per-key seq counter (never reused after a replace/delete) — the
+  // df19 per-run replay dedup keys on seq, so uniqueness matters.
+  const seqByKey = new Map<string, number>()
+  const nextSeq = (key: string): number => {
+    const seq = (seqByKey.get(key) ?? 0) + 1
+    seqByKey.set(key, seq)
+    return seq
+  }
   return {
     getCacheCards(roomId: string, nodeId: string): CacheCard[] {
       return [...(byKey.get(`${roomId}:${nodeId}`) ?? [])]
@@ -282,9 +290,17 @@ function makeCardStore(): TestCardStore {
     appendCacheCards(roomId: string, nodeId: string, arrivals: Array<{ sourceName: string; pieces: CacheCard['pieces'] }>): CacheCard[] {
       const key = `${roomId}:${nodeId}`
       const cards = byKey.get(key) ?? []
-      let seq = cards.length > 0 ? Math.max(...cards.map((card): number => card.seq)) : 0
       for (const arrival of arrivals) {
-        cards.push({ seq: ++seq, sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces })
+        cards.push({ seq: nextSeq(key), sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces })
+      }
+      byKey.set(key, cards)
+      return [...cards]
+    },
+    replaceCacheCardsBySource(roomId: string, nodeId: string, sourceName: string, arrivals: Array<{ sourceName: string; pieces: CacheCard['pieces'] }>): CacheCard[] {
+      const key = `${roomId}:${nodeId}`
+      const cards = (byKey.get(key) ?? []).filter((card): boolean => card.sourceName !== sourceName)
+      for (const arrival of arrivals) {
+        cards.push({ seq: nextSeq(key), sourceName: arrival.sourceName, arrivedAt: Date.now(), pieces: arrival.pieces })
       }
       byKey.set(key, cards)
       return [...cards]
@@ -2094,16 +2110,27 @@ async function main(): Promise<void> {
   // seams — the two TextGenerator legs each make ONE model call, Storyboard fans
   // the numbered shot plan into N frames, VideoGenerator renders one clip per
   // fanned frame, and the single-slot MediaConcat/SaveOutput fire once per clip.
+  // df19: the two Cache checkpoints (`Frame cache` node 8, `Clip cache` node 9)
+  // record every item as a card WITHOUT duplicating the downstream deliveries —
+  // a single-link Cache fed by a streaming fan-out fires per item and must
+  // replay only the cards it has not replayed yet this run.
   {
     const { prompt, workflow } = materializeMoviePipeline({ story: 'a knight rescues a dragon, style: watercolor' })
     const validation = validatePromptGraph(prompt)
     check('T48 the materialized drama graph validates as a PromptGraph', validation.ok, validation.ok ? `${Object.keys(prompt).length} nodes` : JSON.stringify(validation.nodeErrors))
     const sorted = topoSortGuarded(prompt)
-    check('T48 the materialized drama graph topo-sorts (acyclic, 7 nodes)', sorted.ok && sorted.order.length === 7, sorted.ok ? sorted.order.join(' -> ') : `cycle: ${sorted.cycle.join(',')}`)
+    check('T48 the materialized drama graph topo-sorts (acyclic, 9 nodes)', sorted.ok && sorted.order.length === 9, sorted.ok ? sorted.order.join(' -> ') : `cycle: ${sorted.cycle.join(',')}`)
     check(
-      'T48 the canvas workflow mirrors the prompt graph (7 nodes, 6 links)',
-      workflow.nodes.length === 7 && (workflow.links?.length ?? 0) === 6 && workflow.last_node_id === 7 && workflow.last_link_id === 6,
+      'T48 the canvas workflow mirrors the prompt graph (9 nodes, 8 links)',
+      workflow.nodes.length === 9 && (workflow.links?.length ?? 0) === 8 && workflow.last_node_id === 9 && workflow.last_link_id === 8,
       `${workflow.nodes.length} nodes / ${String(workflow.links?.length ?? 0)} links`,
+    )
+    check(
+      'T48 both cache checkpoints ship in replace mode',
+      prompt['8']?.class_type === 'Cache' && prompt['9']?.class_type === 'Cache' &&
+        (prompt['8']?.inputs as Record<string, unknown>)['onRerun'] === 'replace' &&
+        (prompt['9']?.inputs as Record<string, unknown>)['onRerun'] === 'replace',
+      `${prompt['8']?.class_type ?? '?'}/${prompt['9']?.class_type ?? '?'}`,
     )
 
     let textCalls = 0
@@ -2111,10 +2138,11 @@ async function main(): Promise<void> {
     let videoCalls = 0
     const videoInputs: Array<Record<string, unknown>> = []
     const recorder = makeRecorder()
+    const store = makeCardStore()
     const outcome = await runDataflow({
       graph: prompt,
       runId: 'verify-t48',
-      coreFactory: createMovieCoreFactory({ graph: prompt, cacheStore: makeCardStore(), roomId: '!room:t48' }),
+      coreFactory: createMovieCoreFactory({ graph: prompt, cacheStore: store, roomId: '!room:t48' }),
       seams: {
         availability: AVAILABILITY,
         text: async (): Promise<string> => {
@@ -2157,6 +2185,128 @@ async function main(): Promise<void> {
       JSON.stringify(videoInputs.map((entry): unknown => entry['image'])) === JSON.stringify([['https://img/frame1.png'], ['https://img/frame2.png'], ['https://img/frame3.png']]),
       JSON.stringify(videoInputs.map((entry): unknown => entry['image'])),
     )
+    // df19 checkpoint locks: the Frame cache holds one ASSEMBLED card per shot
+    // (shot line as TEXT/PROMPT + frame as IMAGE/FIRST, so the replayed bundle
+    // still drives a per-clip i2v prompt), and the Clip cache one VIDEO card
+    // per rendered clip. Three cards each — NOT the 1+2+3 a per-firing full
+    // replay would produce downstream.
+    const frames = store.dump('!room:t48', '8')
+    check('T48 the Frame cache recorded exactly one card per shot (3)', frames.length === 3, `${String(frames.length)} cards`)
+    check(
+      'T48 every frame card kept its shot line (TEXT/PROMPT) beside its frame (IMAGE/FIRST)',
+      frames.every((card): boolean =>
+        card.pieces.length === 2 &&
+        card.pieces[0]?.sourceType === 'TEXT' && card.pieces[0]?.role === 'PROMPT' &&
+        card.pieces[1]?.sourceType === 'IMAGE' && card.pieces[1]?.role === 'FIRST',
+      ),
+      JSON.stringify(frames.map((card): unknown => card.pieces)),
+    )
+    const clips = store.dump('!room:t48', '9')
+    check('T48 the Clip cache recorded exactly one VIDEO card per clip (3)', clips.length === 3 && clips.every((card): boolean => card.pieces.length === 1 && card.pieces[0]?.sourceType === 'VIDEO'), JSON.stringify(clips.map((card): unknown => card.pieces)))
+    check(
+      'T48 the clip cards replayed in render order',
+      JSON.stringify(clips.map((card): string => card.pieces[0]?.artifact ?? '')) === JSON.stringify(['https://v/clip1.mp4', 'https://v/clip2.mp4', 'https://v/clip3.mp4']),
+      JSON.stringify(clips.map((card): string => card.pieces[0]?.artifact ?? '')),
+    )
+
+    // df19 replace-mode rerun: the SAME graph + room runs again — the prior
+    // cards are superseded per source (still 3 + 3, never 6 + 6) and the
+    // second run renders the same 3 clips with their shot-line prompts.
+    textCalls = 0
+    imageCalls = 0
+    videoCalls = 0
+    videoInputs.length = 0
+    const rerunRecorder = makeRecorder()
+    const rerun = await runDataflow({
+      graph: prompt,
+      runId: 'verify-t48-rerun',
+      coreFactory: createMovieCoreFactory({ graph: prompt, cacheStore: store, roomId: '!room:t48' }),
+      seams: {
+        availability: AVAILABILITY,
+        text: async (): Promise<string> => {
+          textCalls++
+          return '1. hero enters\n2. close-up\n3. wide shot'
+        },
+        media: {
+          generate: async (step: string, inputs: Record<string, unknown>): Promise<{ artifact: string; media: string }> => {
+            if (step === 'VideoGenerator') {
+              videoCalls++
+              videoInputs.push(inputs)
+              return { artifact: `https://v/rerun${String(videoCalls)}.mp4`, media: 'video' }
+            }
+            imageCalls++
+            return { artifact: `https://img/rerun${String(imageCalls)}.png`, media: 'image' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: rerunRecorder,
+      concurrency: 1,
+    })
+    check('T48 the drama rerun completes end-to-end', rerun.status === 'completed', JSON.stringify(rerun))
+    check('T48 the rerun rendered 3 clips again (no replay duplication)', videoCalls === 3 && imageCalls === 3, `imageCalls=${String(imageCalls)} videoCalls=${String(videoCalls)}`)
+    const framesAfter = store.dump('!room:t48', '8')
+    const clipsAfter = store.dump('!room:t48', '9')
+    check('T48 replace mode superseded the prior cards (3 + 3, not 6 + 6)', framesAfter.length === 3 && clipsAfter.length === 3, `${String(framesAfter.length)} frames / ${String(clipsAfter.length)} clips`)
+    check(
+      'T48 the rerun cards hold the new artifacts',
+      JSON.stringify(clipsAfter.map((card): string => card.pieces[0]?.artifact ?? '')) === JSON.stringify(['https://v/rerun1.mp4', 'https://v/rerun2.mp4', 'https://v/rerun3.mp4']),
+      JSON.stringify(clipsAfter.map((card): string => card.pieces[0]?.artifact ?? '')),
+    )
+    check(
+      'T48 the rerun clip prompts still carried their shot lines',
+      JSON.stringify(videoInputs.map((entry): unknown => entry['prompt'])) === JSON.stringify(['hero enters', 'close-up', 'wide shot']),
+      JSON.stringify(videoInputs.map((entry): unknown => entry['prompt'])),
+    )
+  }
+
+  // T49 — df19 append mode under a streaming fan-out: a single-link Cache fed
+  // per item still ACCUMULATES across runs (T12 semantics intact), and the
+  // per-run replay dedup keeps the downstream deliveries linear — run 2 replays
+  // the prior cards once plus this run's new cards, never 1+2+…+N.
+  {
+    const store = makeCardStore()
+    const build = (): PromptGraph => graphOf({
+      A: { classType: 'TextInput', inputs: { text: '1. alpha\n2. beta' } },
+      B: { classType: 'Storyboard', inputs: { prompt: ['A', 0], maxItems: 2 } },
+      C: { classType: 'Cache', inputs: { in: ['B', 0], onRerun: 'append' } },
+      S: { classType: 'SaveOutput', inputs: { media: ['C', 0] } },
+    })
+    const seam = (tag: string): { generate: (step: string, inputs: Record<string, unknown>) => Promise<{ artifact: string; media: string }> } => ({
+      generate: async (): Promise<{ artifact: string; media: string }> => ({ artifact: `https://img/${tag}.png`, media: 'image' }),
+    })
+    const run1 = build()
+    const recorder1 = makeRecorder()
+    const outcome1 = await runDataflow({
+      graph: run1,
+      runId: 'verify-t49-run1',
+      coreFactory: createMovieCoreFactory({ graph: run1, cacheStore: store, roomId: '!room:t49' }),
+      seams: { availability: AVAILABILITY, media: seam('one') },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder1,
+      concurrency: 1,
+    })
+    check('T49 the append-mode run completes', outcome1.status === 'completed', JSON.stringify(outcome1))
+    check('T49 run 1 stored one card per fanned frame (2)', store.dump('!room:t49', 'C').length === 2, `${String(store.dump('!room:t49', 'C').length)} cards`)
+    check('T49 run 1 delivered each card once downstream', recorder1.executed.filter((node): boolean => node === 'S').length === 2, JSON.stringify(recorder1.executed))
+
+    const run2 = build()
+    const recorder2 = makeRecorder()
+    const outcome2 = await runDataflow({
+      graph: run2,
+      runId: 'verify-t49-run2',
+      coreFactory: createMovieCoreFactory({ graph: run2, cacheStore: store, roomId: '!room:t49' }),
+      seams: { availability: AVAILABILITY, media: seam('two') },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: recorder2,
+      concurrency: 1,
+    })
+    check('T49 the append-mode rerun completes', outcome2.status === 'completed', JSON.stringify(outcome2))
+    check('T49 run 2 ACCUMULATED the cards (4, not replaced)', store.dump('!room:t49', 'C').length === 4, `${String(store.dump('!room:t49', 'C').length)} cards`)
+    check('T49 run 2 replayed every card exactly once (4 deliveries, not 6)', recorder2.executed.filter((node): boolean => node === 'S').length === 4, JSON.stringify(recorder2.executed))
   }
 
   process.stdout.write(failures === 0 ? '\nALL DATAFLOW-ENGINE CHECKS PASSED\n' : `\n${failures} CHECK(S) FAILED\n`)

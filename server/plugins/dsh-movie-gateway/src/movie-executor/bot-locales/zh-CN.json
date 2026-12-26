@@ -203,5 +203,11 @@
   "video: warming up": "video：预热中",
   "video: unreachable": "video：无法连接",
   "speech: warming up": "speech：预热中",
-  "speech: unreachable": "speech：无法连接"
+  "speech: unreachable": "speech：无法连接",
+  "Regenerating storyboard frame {0}…": "正在重新生成第 {0} 张分镜画面…",
+  "Regenerating clip {0}…": "正在重新生成第 {0} 个视频片段…",
+  "Re-cutting the montage…": "正在重新剪辑成片…",
+  "Regenerate storyboard frame {0}": "重新生成第 {0} 张分镜画面",
+  "Regenerate clip {0}": "重新生成第 {0} 个视频片段",
+  "Noted for {0} #{1} — keep going, or say “apply it” when you are ready.": "已记录关于 {0} #{1} 的修改意见——请继续补充，或在准备好后说“应用”。"
 }

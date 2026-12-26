@@ -29,10 +29,27 @@
  * @module dsh-movie-gateway/movie-executor/plan-executor
  */
 
-import type { ExecMessage, MatrixUserId, PromptGraph } from '@dsh-movie/protocol'
+import type { ExecMessage, MatrixUserId, PromptGraph, WorkflowGraph } from '@dsh-movie/protocol'
 import type { WorkspaceStore } from '../workspace-store.ts'
 import type { CanvasScriptAgent } from '../canvas-agent.ts'
 import { workflowToPrompt } from './workflow-to-prompt.ts'
+import {
+  buildClipRegenGraph,
+  buildFrameRegenGraph,
+  buildMontageRefreshGraph,
+  cardImageRef,
+  cardShotText,
+  clipPieces,
+  contentRefUri,
+  copyImageWidgets,
+  copyVideoWidgets,
+  findCacheNode,
+  framePieces,
+  mergeInstruction,
+  parseRegenParam,
+  swapCacheCard,
+  type RegenRequest,
+} from './regen.ts'
 import { t } from './bot-i18n.ts'
 import { diagnoseFailure } from './clarify/diagnose.ts'
 import { defaultPlaybook, playbookLine } from './playbook.ts'
@@ -78,10 +95,24 @@ export interface PlanExecutorLogger {
 /** The terminal outcome of an admitted `run` step. */
 type RunOutcome = 'success' | 'error' | 'interrupted' | 'timeout'
 
+/**
+ * The resolved terminal of an admitted run: its outcome plus (on success) the
+ * persisted artifact `contentRef` captured from the last `executed` frame. df19
+ * per-item regeneration reads that URI to swap the regenerated card.
+ */
+export interface RunTerminal {
+  /** How the run ended. */
+  outcome: RunOutcome
+  /** The last generated frame's `contentRef` (`{origin,uri,mime?,name?}`), if any. */
+  contentRef?: Record<string, unknown> | undefined
+}
+
 /** A pending run-step terminal wait, resolved by {@link PlanExecutor.notifyExec}. */
 interface RunWait {
-  resolve(outcome: RunOutcome): void
+  resolve(terminal: RunTerminal): void
   timer: ReturnType<typeof setTimeout>
+  /** Mutable: the last `executed` frame's `contentRef` seen for this prompt id. */
+  contentRef?: Record<string, unknown> | undefined
 }
 
 /** The host services the executor drives; injected once at gateway activation. */
@@ -267,6 +298,38 @@ export class PlanExecutor {
   hasFailedPlan(roomId: string, filmId: string): boolean {
     const record = this.deps.memory.readPlan(roomId, filmId)
     return record !== null && record.state === 'failed'
+  }
+
+  /**
+   * df19 per-item regeneration probe: whether the room HEAD carries a
+   * Frames/Clips cache with an item at the 1-based `index`. Room-scoped (the
+   * workspace store keys HEAD + cache cards by room, exactly like a `run` step).
+   * @param roomId - the room the film lives in.
+   * @param target - a storyboard `frame` or a rendered `clip`.
+   * @param index - the 1-based item number the user asked to change.
+   * @returns true when a `regen` step could address that item.
+   */
+  canRegenerate(roomId: string, target: 'frame' | 'clip', index: number): boolean {
+    if (!Number.isInteger(index) || index < 1) return false
+    const head = this.deps.store.getHead(roomId)
+    if (head === null) return false
+    const cacheNode = findCacheNode(head.graph, target === 'clip' ? 'VideoGenerator' : 'Storyboard')
+    if (cacheNode === undefined) return false
+    return index <= this.deps.store.getCacheCards(roomId, cacheNode).length
+  }
+
+  /**
+   * df20 quote-anchor probe: resolve a quoted media message's Matrix `event_id`
+   * back to the produced frame/clip it shows, by reading the room's posted-frame
+   * stamps (`workspace-store`). Room-scoped, exactly like {@link canRegenerate}.
+   * @param roomId - the room the quoted media was posted in.
+   * @param eventId - the quoted message's Matrix `event_id`.
+   * @returns the anchor (1-based index, kind, node, best-effort film) or null.
+   */
+  resolveFrameByEventId(roomId: string, eventId: string): { index: number; kind: 'frame' | 'clip'; nodeId: string; filmId?: string | undefined } | null {
+    const stamp = this.deps.store.resolveFrameByEventId(roomId, eventId)
+    if (stamp === null) return null
+    return { index: stamp.index, kind: stamp.kind, nodeId: stamp.nodeId, ...(stamp.filmId === undefined ? {} : { filmId: stamp.filmId }) }
   }
 
   /**
@@ -469,6 +532,14 @@ export class PlanExecutor {
       if (promptId === undefined) continue
       const wait = this.runWaits.get(promptId)
       if (wait === undefined) continue
+      if (message.type === 'executed') {
+        // df19 regen: capture the persisted artifact URI off the generated
+        // frame's `contentRef` (last executed frame wins) WITHOUT settling —
+        // the run's terminal `execution_*` frame still decides the outcome.
+        const output = (message.data as { output?: { contentRef?: Record<string, unknown> } }).output
+        if (output?.contentRef !== undefined) wait.contentRef = output.contentRef
+        continue
+      }
       if (message.type === 'execution_success') {
         this.settleRun(promptId, wait, 'success')
       } else if (message.type === 'execution_error') {
@@ -484,7 +555,7 @@ export class PlanExecutor {
     this.closed = true
     for (const [promptId, wait] of this.runWaits) {
       clearTimeout(wait.timer)
-      wait.resolve('interrupted')
+      wait.resolve({ outcome: 'interrupted' })
       this.runWaits.delete(promptId)
     }
     this.queues.clear()
@@ -492,11 +563,11 @@ export class PlanExecutor {
 
   /* --- internals --- */
 
-  /** Resolve and remove one run wait. */
+  /** Resolve and remove one run wait, threading the captured `contentRef`. */
   private settleRun(promptId: string, wait: RunWait, outcome: RunOutcome): void {
     this.runWaits.delete(promptId)
     clearTimeout(wait.timer)
-    wait.resolve(outcome)
+    wait.resolve({ outcome, ...(wait.contentRef === undefined ? {} : { contentRef: wait.contentRef }) })
   }
 
   /** Serialize one executor task behind the FILM's prior task. */
@@ -620,6 +691,9 @@ export class PlanExecutor {
       case 'run':
         ({ ok, note } = await this.runRunStep(roomId, filmId, step.param))
         break
+      case 'regen':
+        ({ ok, note } = await this.runRegenStep(roomId, filmId, step.param))
+        break
       case 'verify':
         ({ ok, note } = this.runVerifyStep(roomId, step.param))
         break
@@ -704,9 +778,86 @@ export class PlanExecutor {
     const admitted = await this.deps.admitRun(prompt, roomId, filmId)
     if (!admitted.ok) return { ok: false, note: `run rejected: ${admitted.message}` }
     await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Running the committed workflow ({0}).', param))
-    const outcome = await this.awaitTerminal(admitted.promptId)
-    if (outcome === 'success') return { ok: true, note: 'run complete' }
-    return { ok: false, note: `run ${outcome}` }
+    const terminal = await this.awaitTerminal(admitted.promptId)
+    if (terminal.outcome === 'success') return { ok: true, note: 'run complete' }
+    return { ok: false, note: `run ${terminal.outcome}` }
+  }
+
+  /**
+   * Run a `regen` step (df19 per-item regeneration): regenerate ONE storyboard
+   * frame or ONE clip via a one-shot sub-graph, then swap its cache card in
+   * place so every other item stays byte-identical. The step param is the JSON
+   * `{target,index,instruction}` the `revise` intent produced.
+   */
+  private async runRegenStep(roomId: string, filmId: string, param: string): Promise<{ ok: boolean; note: string }> {
+    const request = parseRegenParam(param)
+    if (request === null) return { ok: false, note: 'malformed regen parameter' }
+    const head = this.deps.store.getHead(roomId)
+    if (head === null) return { ok: false, note: 'no committed HEAD to regenerate from' }
+    if (request.target === 'clip') return this.regenerateClip(roomId, filmId, head.graph, request)
+    return this.regenerateFrame(roomId, filmId, head.graph, request)
+  }
+
+  /** Regenerate ONE storyboard frame and swap its Frames-cache card in place. */
+  private async regenerateFrame(roomId: string, filmId: string, graph: WorkflowGraph, request: RegenRequest): Promise<{ ok: boolean; note: string }> {
+    const locale = this.roomLocale(roomId)
+    const cacheNode = findCacheNode(graph, 'Storyboard')
+    if (cacheNode === undefined) return { ok: false, note: 'no frame cache node in HEAD' }
+    const position = request.index - 1
+    const card = this.deps.store.getCacheCards(roomId, cacheNode)[position]
+    if (card === undefined) return { ok: false, note: `no storyboard frame at position ${request.index}` }
+    const shotText = mergeInstruction(cardShotText(card), request.instruction)
+    const prompt = buildFrameRegenGraph({ text: shotText, widgets: copyImageWidgets(graph) })
+    const admitted = await this.deps.admitRun(prompt, roomId, filmId)
+    if (!admitted.ok) return { ok: false, note: `frame regen rejected: ${admitted.message}` }
+    await this.deps.notifier.postText(roomId, t(locale, 'Regenerating storyboard frame {0}…', request.index))
+    const terminal = await this.awaitTerminal(admitted.promptId)
+    if (terminal.outcome !== 'success') return { ok: false, note: `frame regen ${terminal.outcome}` }
+    const uri = contentRefUri(terminal.contentRef)
+    if (uri === undefined) return { ok: false, note: 'frame regen produced no persisted artifact' }
+    const swapped = swapCacheCard(this.deps.store, roomId, cacheNode, position, card.sourceName, framePieces(shotText, uri, position))
+    if (swapped === null) return { ok: false, note: 'frame card swap failed' }
+    return { ok: true, note: `frame ${request.index} regenerated` }
+  }
+
+  /**
+   * Regenerate ONE clip (conditioned on its UNCHANGED storyboard frame) and swap
+   * its Clips-cache card, then re-cut the montage so the reel carries the new
+   * clip and every other clip stays byte-identical.
+   */
+  private async regenerateClip(roomId: string, filmId: string, graph: WorkflowGraph, request: RegenRequest): Promise<{ ok: boolean; note: string }> {
+    const locale = this.roomLocale(roomId)
+    const clipNode = findCacheNode(graph, 'VideoGenerator')
+    if (clipNode === undefined) return { ok: false, note: 'no clip cache node in HEAD' }
+    const frameNode = findCacheNode(graph, 'Storyboard')
+    if (frameNode === undefined) return { ok: false, note: 'no frame cache node in HEAD' }
+    const position = request.index - 1
+    const clipCard = this.deps.store.getCacheCards(roomId, clipNode)[position]
+    if (clipCard === undefined) return { ok: false, note: `no clip at position ${request.index}` }
+    const frameCard = this.deps.store.getCacheCards(roomId, frameNode)[position]
+    if (frameCard === undefined) return { ok: false, note: `no storyboard frame at position ${request.index}` }
+    const imageRef = cardImageRef(frameCard)
+    if (imageRef === '') return { ok: false, note: `frame ${request.index} has no image to condition on` }
+    const shotText = mergeInstruction(cardShotText(frameCard), request.instruction)
+    const prompt = buildClipRegenGraph({ text: shotText, imageRef, widgets: copyVideoWidgets(graph) })
+    const admitted = await this.deps.admitRun(prompt, roomId, filmId)
+    if (!admitted.ok) return { ok: false, note: `clip regen rejected: ${admitted.message}` }
+    await this.deps.notifier.postText(roomId, t(locale, 'Regenerating clip {0}…', request.index))
+    const terminal = await this.awaitTerminal(admitted.promptId)
+    if (terminal.outcome !== 'success') return { ok: false, note: `clip regen ${terminal.outcome}` }
+    const uri = contentRefUri(terminal.contentRef)
+    if (uri === undefined) return { ok: false, note: 'clip regen produced no persisted artifact' }
+    const swapped = swapCacheCard(this.deps.store, roomId, clipNode, position, clipCard.sourceName, clipPieces(uri))
+    if (swapped === null) return { ok: false, note: 'clip card swap failed' }
+    // Re-cut the reel: a source Cache (no inbound link) replays every clip card
+    // once → MediaConcat → SaveOutput, so only the swapped clip differs.
+    const montage = buildMontageRefreshGraph({ cacheNodeId: clipNode })
+    const montageAdmit = await this.deps.admitRun(montage, roomId, filmId)
+    if (!montageAdmit.ok) return { ok: false, note: `montage refresh rejected: ${montageAdmit.message}` }
+    await this.deps.notifier.postText(roomId, t(locale, 'Re-cutting the montage…'))
+    const montageTerminal = await this.awaitTerminal(montageAdmit.promptId)
+    if (montageTerminal.outcome !== 'success') return { ok: false, note: `montage refresh ${montageTerminal.outcome}` }
+    return { ok: true, note: `clip ${request.index} regenerated` }
   }
 
   /** Run a `verify` step: HEAD exists and (if a run was attempted) it succeeded. */
@@ -740,11 +891,11 @@ export class PlanExecutor {
   }
 
   /** Await a run's terminal frame, resolving `timeout` after the run-step TTL. */
-  private awaitTerminal(promptId: string): Promise<RunOutcome> {
-    return new Promise<RunOutcome>((resolve) => {
+  private awaitTerminal(promptId: string): Promise<RunTerminal> {
+    return new Promise<RunTerminal>((resolve) => {
       const timer = setTimeout(() => {
         this.runWaits.delete(promptId)
-        resolve('timeout')
+        resolve({ outcome: 'timeout' })
       }, RUN_STEP_TIMEOUT_MS)
       this.runWaits.set(promptId, { resolve, timer })
     })

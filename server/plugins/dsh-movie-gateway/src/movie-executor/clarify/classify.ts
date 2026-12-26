@@ -35,7 +35,7 @@ export interface ClarifyLlm {
 }
 
 /** What kind of move the user's message makes. */
-export type VerdictKind = 'goal' | 'answer' | 'chatter' | 'approve' | 'reject' | 'question'
+export type VerdictKind = 'goal' | 'answer' | 'chatter' | 'approve' | 'reject' | 'question' | 'revise' | 'discuss' | 'apply'
 
 /** The validated classifier verdict (the `BeliefUpdate` superset). */
 export interface ClarifyVerdict {
@@ -84,9 +84,23 @@ export interface ClarifyVerdict {
    * block). Absent when the model omitted it.
    */
   reasoningCompact?: string | undefined
+  /**
+   * df19 per-item regeneration: when `kind === 'revise'`, WHICH item the user
+   * wants changed — a storyboard `frame` or a rendered `clip`. Absent when the
+   * message is not a well-formed per-item revision (the agent then falls back to
+   * the normal belief/park-mint path).
+   */
+  reviseTarget?: 'frame' | 'clip' | undefined
+  /**
+   * The 1-based item number to regenerate (as the user counts the frames/clips).
+   * Absent when the revision named no valid positive index.
+   */
+  reviseIndex?: number | undefined
+  /** The free-text revision instruction ("make it night", "add rain"). */
+  reviseInstruction?: string | undefined
 }
 
-const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject', 'question']
+const VERDICT_KINDS: readonly VerdictKind[] = ['goal', 'answer', 'chatter', 'approve', 'reject', 'question', 'revise', 'discuss', 'apply']
 
 /**
  * Build the belief-update classifier prompt for one inbound message.
@@ -252,6 +266,23 @@ export function parseBeliefReply(reply: string, schema: FamilySchema): ClarifyVe
   const modeChoice = optStr(entry['modeChoice'])
   if (kind === 'approve' && (modeChoice === 'auto' || modeChoice === 'step')) verdict.modeChoice = modeChoice
   if (kind === 'approve' && entry['restAuto'] === true) verdict.restAuto = true
+  // df19 per-item regeneration: a `revise` verdict carries WHICH item and the
+  // instruction. Degrade-safe — an unusable target/index simply leaves the
+  // fields absent, so the agent falls back to the normal belief/park-mint path
+  // instead of regenerating the wrong item.
+  // df20 multi-turn discussion reuses the SAME slots: a `discuss` verdict carries
+  // this turn's note in `reviseInstruction` (the index/target come from the
+  // resolved quote anchor, not the model), and an `apply` verdict fires on the
+  // OPEN discussion's anchor (no index required, so it stays absent here).
+  if (kind === 'revise' || kind === 'discuss' || kind === 'apply') {
+    const target = optStr(entry['reviseTarget'])
+    if (target === 'frame' || target === 'clip') verdict.reviseTarget = target
+    const rawIndex = entry['reviseIndex']
+    const index = typeof rawIndex === 'number' ? rawIndex : Number(rawIndex)
+    if (Number.isInteger(index) && index >= 1) verdict.reviseIndex = index
+    const instruction = optStr(entry['reviseInstruction'])
+    if (instruction !== '') verdict.reviseInstruction = instruction
+  }
   return verdict
 }
 
@@ -321,4 +352,35 @@ export function parseAdaptReply(reply: string): string {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return ''
   const outline = (raw as Record<string, unknown>)['outline']
   return typeof outline === 'string' ? outline.trim() : ''
+}
+
+/**
+ * df20 (Task 7): build the distill-revision prompt that reduces a multi-message
+ * discussion about ONE produced frame/clip into a SINGLE coherent revision brief.
+ * The brief is what `regenerateFrame`/`regenerateClip` feed to `mergeInstruction`
+ * (the shot text used to rebuild the item), so the WHOLE discussion influences
+ * the output. Self-corrections resolve in favour of LATER notes.
+ * @param target - a storyboard `frame` or a rendered `clip`.
+ * @param index - the 1-based item number under discussion.
+ * @param buffer - the discussion notes in arrival order.
+ * @param locale - the room locale; pins the OUTPUT LANGUAGE of the brief.
+ * @returns the full prompt (the reply is PLAIN TEXT, not JSON).
+ */
+export function buildDistillPrompt(target: 'frame' | 'clip', index: number, buffer: readonly string[], locale?: string): string {
+  const language = locale === undefined ? undefined : botLanguageName(locale)
+  const notes = buffer
+    .map((line): string => line.trim())
+    .filter((line): boolean => line !== '')
+    .map((line, position): string => `${position + 1}. ${line}`)
+    .join('\n')
+  return [
+    `You distill a multi-message discussion about ONE storyboard ${target} (#${index}) into a SINGLE concise revision brief.`,
+    '',
+    '## Discussion notes (in arrival order)',
+    notes === '' ? '(none)' : notes,
+    '',
+    '## Your task',
+    'Merge these notes into ONE coherent instruction for regenerating that single item. Resolve self-corrections so LATER notes win over earlier ones; drop anything the user retracted; keep every surviving concrete request. Reply with ONLY the brief itself — no preamble, no numbering, no JSON.',
+    ...(language === undefined ? [] : [`OUTPUT LANGUAGE: write the brief in ${language}, regardless of the language the notes are written in.`]),
+  ].join('\n')
 }

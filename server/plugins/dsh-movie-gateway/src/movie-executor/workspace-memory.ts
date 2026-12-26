@@ -87,7 +87,7 @@ export interface ProjectState {
 }
 
 /** The kind of one planned step in the plan/todo layer. */
-export type PlanStepKind = 'edit' | 'commit' | 'run' | 'verify' | 'ask' | 'report'
+export type PlanStepKind = 'edit' | 'commit' | 'run' | 'regen' | 'verify' | 'ask' | 'report'
 
 /** The live todo status of one plan step. */
 export type PlanStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped'

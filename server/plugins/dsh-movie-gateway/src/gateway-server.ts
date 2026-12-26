@@ -352,6 +352,13 @@ export interface RoomMessageLike {
    * command produces exactly one reply.
    */
   cmdId?: string | undefined
+  /**
+   * df20: the quoted/replied-to message when this turn carries an
+   * `m.relates_to`/`m.in_reply_to` relation that resolved in the bot's local
+   * timeline. `mxc` is the quoted event's media uri when it was an image/clip,
+   * so a quote of a posted storyboard frame anchors back to its render index.
+   */
+  quote?: { eventId: string; senderName: string; body: string; mxc?: string } | undefined
 }
 
 /**
@@ -662,17 +669,22 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // volatile in-memory store. When no root is injected (verifiers/tests), fall
   // back to a throwaway temp dir so the gateway still boots.
   const workflowStore = createWorkspaceStore(workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces'))
-  // D15/D8: the `customer_service` room notifier (posts the unavailable-model
-  // notice and echoes executed artifacts). P8-M3: the workspace store doubles
-  // as the artifact writer so generated media bytes land in <roomDir>/artifacts/.
-  // Degrades safely: no matrixChat → log-only notices.
-  const notifier = createRoomNotifier(matrixChat, logger, workflowStore)
   // Multi-film addressing: the per-room film index and the per-film blackboard
   // share the SAME workspace root as the memory manager and clarify store, so a
   // film's artifacts (card / plan / artifact-index / blackboard) land beside it.
   const memoryRoot = workspaceRoot ?? join(tmpdir(), 'dsh-movie-workspaces')
   const filmStore = createFilmStore(memoryRoot)
   const blackboardStore = createBlackboardStore(memoryRoot)
+  // D15/D8: the `customer_service` room notifier (posts the unavailable-model
+  // notice and echoes executed artifacts). P8-M3: the workspace store doubles
+  // as the artifact writer so generated media bytes land in <roomDir>/artifacts/.
+  // df20: the frame-stamp sink anchors each echoed storyboard frame's Matrix
+  // event_id -> 1-based render index (with the best-effort active film id), so a
+  // later quote of that frame resolves back to the item to regenerate.
+  // Degrades safely: no matrixChat → log-only notices.
+  const notifier = createRoomNotifier(matrixChat, logger, workflowStore, (roomId, record) => {
+    workflowStore.recordPostedFrame(roomId, { ...record, filmId: filmStore.activeFilm(roomId) ?? undefined })
+  })
   // Slice 3: the plan/todo execution engine (host-gated multi-step plans). It
   // reuses the shared ACT pipeline for `edit` steps and `admitPromptRun` for
   // `run` steps, and owns its OWN per-room queue so gate answers (which arrive
@@ -1037,6 +1049,10 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     // 2) Bot session memory + clarify belief card (full forget).
     memory?.clearRoom(roomId)
+    // 2.0) df20: drop this room's posted-frame anchors (event_id -> index) — the
+    //     frames they reference are about to be redacted, so a stale quote must
+    //     never resolve to a regeneration target.
+    workflowStore.clearPostedFrames(roomId)
     // 2a) Multi-film: the film index and EVERY film directory are now gone, so
     //     drop this room's in-flight run routing (their graph turns have no film
     //     to bind to) and its sweeper membership. Any live job is left to settle
@@ -1369,7 +1385,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // so the web's ephemeral bubble never sticks.
     agentTurnStatus.set(roomId, 'thinking')
     try {
-      const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance })
+      const transition = await conversation.submit({ kind: 'message', roomId, senderId: message.senderId, body, utterance, quote: message.quote })
       const phase = transition.dialogue.phase
       // Multi-film: a room stays swept while ANY film is live, even if the film
       // this message bound to went idle/done (another may still be running).

@@ -51,6 +51,12 @@ export interface RoomPoster {
    */
   sendMedia(roomId: string, bytes: Uint8Array, file: PostFile, options?: PostOptions): Promise<string>
   /**
+   * Like {@link RoomPoster.sendMedia} but ALSO returns the posted event's Matrix
+   * `event_id` (df20 per-item frame anchor). `eventId` is '' when the send did
+   * not report one.
+   */
+  sendMediaStamped(roomId: string, bytes: Uint8Array, file: PostFile, options?: PostOptions): Promise<{ uri: string; eventId: string }>
+  /**
    * Send the rich workspace-ref video event: poster into
    * `info.thumbnail_url`, optional clip into `url` (`m.video`), and always
    * `dsh.workspace` so our client streams from the gateway Range route.
@@ -78,6 +84,29 @@ export function createRoomPoster(client: sdk.MatrixClient): RoomPoster {
   const sendRoomMessage = client.sendEvent.bind(client) as unknown as (
     roomId: string, eventType: string, content: Record<string, unknown>,
   ) => Promise<unknown>
+  /**
+   * Upload + post one media event, returning BOTH the `mxc://` content uri and
+   * the posted event's Matrix `event_id` (df20 frame anchor). Shared by
+   * `sendMedia` (uri only) and `sendMediaStamped`.
+   */
+  async function postMediaEvent(roomId: string, bytes: Uint8Array, file: PostFile, options?: PostOptions): Promise<{ uri: string; eventId: string }> {
+    const uploaded = await client.uploadContent(bytes, { name: file.filename, type: file.mimetype })
+    const msgtype = file.mimetype.startsWith('image/')
+      ? sdk.MsgType.Image
+      : file.mimetype.startsWith('video/')
+        ? sdk.MsgType.Video
+        : sdk.MsgType.File
+    const sent = await sendRoomMessage(roomId, sdk.EventType.RoomMessage, {
+      msgtype,
+      body: file.filename,
+      filename: file.filename,
+      url: uploaded.content_uri,
+      info: { mimetype: file.mimetype, size: bytes.byteLength },
+      ...relate(options),
+    }) as { event_id?: unknown } | undefined
+    const eventId = typeof sent?.event_id === 'string' ? sent.event_id : ''
+    return { uri: uploaded.content_uri, eventId }
+  }
   return {
     async sendText(roomId, body, options) {
       await sendRoomMessage(roomId, sdk.EventType.RoomMessage, {
@@ -96,21 +125,11 @@ export function createRoomPoster(client: sdk.MatrixClient): RoomPoster {
       })
     },
     async sendMedia(roomId, bytes, file, options) {
-      const uploaded = await client.uploadContent(bytes, { name: file.filename, type: file.mimetype })
-      const msgtype = file.mimetype.startsWith('image/')
-        ? sdk.MsgType.Image
-        : file.mimetype.startsWith('video/')
-          ? sdk.MsgType.Video
-          : sdk.MsgType.File
-      await sendRoomMessage(roomId, sdk.EventType.RoomMessage, {
-        msgtype,
-        body: file.filename,
-        filename: file.filename,
-        url: uploaded.content_uri,
-        info: { mimetype: file.mimetype, size: bytes.byteLength },
-        ...relate(options),
-      })
-      return uploaded.content_uri
+      const { uri } = await postMediaEvent(roomId, bytes, file, options)
+      return uri
+    },
+    async sendMediaStamped(roomId, bytes, file, options) {
+      return postMediaEvent(roomId, bytes, file, options)
     },
     async sendVideoRef(roomId, ref, options) {
       // Both uploads are best-effort: playback rides the gateway workspace Range

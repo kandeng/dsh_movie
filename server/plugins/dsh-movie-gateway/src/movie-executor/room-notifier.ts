@@ -97,6 +97,13 @@ export interface RoomPoster {
    */
   postMedia?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined>
   /**
+   * df20: like {@link postMedia} but ALSO returns the posted message's Matrix
+   * `event_id`, so the caller can anchor a storyboard frame to the exact room
+   * event a later quote will reference. Optional — falls back to `postMedia`.
+   * @returns the uploaded `mxc://` uri plus the `event_id` (blank on failure).
+   */
+  postMediaStamped?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri: string; eventId: string }>
+  /**
    * Rich workspace-ref video event (chatroom "gadget"): poster thumbnail +
    * `dsh.workspace` path, plus a real `mxc` url only when `clipBytes` rides
    * along. Optional — posters without it keep the legacy `postMedia` echo.
@@ -117,6 +124,27 @@ export interface ArtifactWriter {
    */
   writeArtifact(roomId: string, relPath: string, bytes: Uint8Array): boolean
 }
+
+/**
+ * df20: one echoed frame/clip anchored to its Matrix `event_id`, so a later
+ * quote of that media resolves back to its render index. The gateway sink adds
+ * the (best-effort) `filmId` and persists it via `WorkspaceStore.recordPostedFrame`.
+ */
+export interface FrameStampRecord {
+  /** The Matrix `event_id` of the posted media message. */
+  eventId: string
+  /** The 1-based render index of the item within its storyboard/reel. */
+  index: number
+  /** Whether the item is a storyboard `frame` or a rendered `clip`. */
+  kind: 'frame' | 'clip'
+  /** The producing node id (informational). */
+  nodeId: string
+  /** The posted `mxc://` uri (or workspace-relative path) of the media. */
+  uri: string
+}
+
+/** Sink invoked once per successfully-anchored frame echo (df20). */
+export type FrameStampSink = (roomId: string, record: FrameStampRecord) => void
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface NotifierLogger {
@@ -156,12 +184,17 @@ export interface RoomNotifier {
    * @param bytes - the raw media bytes.
    * @param filename - the backend's file name.
    * @param mime - the media MIME type.
-   * @returns the posted `mxc://` uri and/or room-relative path, or `undefined`
-   * when neither sink was available (the run still succeeds). Video media with
-   * a workspace sink returns the path SYNCHRONOUSLY (fail-closed) while the
-   * Matrix echo (poster + rich event) proceeds on a background queue.
+   * @param frameIndex - df20: the 1-based render index of this item within its
+   * storyboard fanout (omitted for non-fanout echoes). When present AND the
+   * media is anchored to a Matrix `event_id`, the `frameStamp` sink records the
+   * event_id -> index anchor so a later quote resolves back to this frame.
+   * @returns the posted `mxc://` uri and/or room-relative path (plus the Matrix
+   * `eventId` when captured), or `undefined` when neither sink was available
+   * (the run still succeeds). Video media with a workspace sink returns the
+   * path SYNCHRONOUSLY (fail-closed) while the Matrix echo (poster + rich event)
+   * proceeds on a background queue.
    */
-  echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>
+  echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined>
   /**
    * Resolve once every queued background Matrix echo has settled (test and
    * graceful-shutdown seam; playback never waits on this).
@@ -217,9 +250,12 @@ export interface RoomNotifier {
  * the chat transport is absent (e.g. the isolated verifier).
  * @param logger - diagnostics sink.
  * @param artifactWriter - optional Phase-8 local artifact persistence seam.
+ * @param frameStamp - optional df20 sink: invoked when a fanout frame echo is
+ * anchored to a Matrix `event_id`, so the host can persist the event_id -> index
+ * map. Absent in the isolated verifier (frames then cannot be quote-anchored).
  * @returns the notifier; every post degrades to a log line without a poster/room.
  */
-export function createRoomNotifier(poster: RoomPoster | undefined, logger: NotifierLogger, artifactWriter?: ArtifactWriter): RoomNotifier {
+export function createRoomNotifier(poster: RoomPoster | undefined, logger: NotifierLogger, artifactWriter?: ArtifactWriter, frameStamp?: FrameStampSink): RoomNotifier {
   /** Post one body into a room, degrading to a log line when there is nowhere to speak. */
   async function post(roomId: string, body: string, what: string, options?: PostTextOptions): Promise<void> {
     if (poster === undefined || roomId === '') {
@@ -360,9 +396,9 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
       const body = kind === 'media' ? `[${classType}] ${artifact}` : artifact
       await post(roomId, body, 'artifact echo (D8)')
     },
-    async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined> {
+    async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined> {
       if (roomId === '') return undefined
-      const result: { uri?: string | undefined; path?: string | undefined } = {}
+      const result: { uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } = {}
       // Faststart the clip BEFORE persistence so every consumer (gateway Range
       // route, optional clip mxc) serves a browser-friendly container.
       const stored = await faststart(bytes, mime)
@@ -386,14 +422,32 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
         // becomes a warn-only background echo — a slow or dead homeserver can
         // no longer delay or fail the generating node.
         enqueueVideoEcho(roomId, classType, relPath, stored, filename, mime)
-      } else if (poster?.postMedia !== undefined) {
+      } else if (poster?.postMediaStamped !== undefined || poster?.postMedia !== undefined) {
         // Non-video media (chat-inline images/audio) and video WITHOUT a
         // workspace sink keep the legacy synchronous Matrix media message.
+        // Prefer the stamped seam so a fanout frame can be anchored to its
+        // event_id (df20); fall back to plain postMedia when unavailable.
         try {
-          const uri = await poster.postMedia(roomId, bytes, filename, mime)
-          if (uri !== undefined && uri !== '') result.uri = uri
+          if (poster?.postMediaStamped !== undefined) {
+            const stamped = await poster.postMediaStamped(roomId, bytes, filename, mime)
+            if (stamped.uri !== '') result.uri = stamped.uri
+            if (stamped.eventId !== '') result.eventId = stamped.eventId
+          } else if (poster?.postMedia !== undefined) {
+            const uri = await poster.postMedia(roomId, bytes, filename, mime)
+            if (uri !== undefined && uri !== '') result.uri = uri
+          }
         } catch (error) {
           logger.warn('[movie-executor] media post failed for room %s: %s', roomId, error instanceof Error ? error.message : String(error))
+        }
+      }
+      // df20: anchor an image fanout frame to its event_id so a later quote of
+      // that media resolves back to this render index. Clips are NOT anchored
+      // here (their Matrix echo is a background queue with no event_id yet).
+      if (frameStamp !== undefined && typeof frameIndex === 'number' && frameIndex >= 1 && result.eventId !== undefined && result.eventId !== '') {
+        try {
+          frameStamp(roomId, { eventId: result.eventId, index: frameIndex, kind: 'frame', nodeId, uri: result.uri ?? '' })
+        } catch (error) {
+          logger.warn('[movie-executor] frame stamp failed for room %s: %s', roomId, error instanceof Error ? error.message : String(error))
         }
       }
       if (result.uri === undefined && result.path === undefined) {

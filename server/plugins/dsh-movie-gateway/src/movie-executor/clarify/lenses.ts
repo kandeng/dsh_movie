@@ -319,6 +319,15 @@ function renderCardState(schema: FamilySchema, card: BeliefCard | null): string 
         : 'Read the message against THIS pending question: a number, letter, or description naming one of the numbered choices is a pick (axisUpdates weight 1 for that option); a message offering a DIFFERENT value for the same axis (for example a style they prefer) is kind=answer carrying that value in customOptions AND axisUpdates weight 1 for it; only an explicit NEW creation request is kind=goal; an unrelated remark is kind=chatter.',
     )
   }
+  // df20: surface an OPEN focused-item discussion so the model reads this turn
+  // against the quoted frame/clip (add a note vs. apply) instead of as chatter.
+  const discussion = card.itemDiscussion
+  if (discussion !== undefined) {
+    lines.push(
+      `A ${discussion.target} #${discussion.index} is UNDER DISCUSSION (the user quoted it and is adding notes across several messages). Notes so far: ${discussion.buffer.length === 0 ? '(none yet)' : discussion.buffer.map((entry): string => JSON.stringify(entry)).join(' | ')}`,
+    )
+    lines.push('Read the message against THIS open item: a further note/refinement about it is kind=discuss (carry the note verbatim in reviseInstruction); an instruction to apply/regenerate it now ("apply it", "regenerate", "looks good, do it") is kind=apply; only an explicit NEW creation request is kind=goal; an unrelated remark is kind=chatter.')
+  }
   return lines.join('\n')
 }
 
@@ -371,6 +380,10 @@ export interface ComposedCall {
  * @param gate - a pending host gate hint; teaches the classifier the gate's
  *   vocabulary so a NATURAL-LANGUAGE reply ("step by step", "run the rest
  *   automatically") is read as the gate's answer instead of chatter.
+ * @param quoteAnchor - df20: true when THIS turn quoted a media message that
+ *   resolved to a produced frame/clip index. Together with an already-open
+ *   `itemDiscussion`, it unlocks the `discuss`/`apply` kinds so a quoted item can
+ *   start (or continue) a multi-message refinement before regenerating.
  * @returns the composed prompt + its audit contract.
  */
 export function composeBeliefPrompt(
@@ -381,6 +394,7 @@ export function composeBeliefPrompt(
   lenses?: readonly LensId[],
   craft?: readonly UntrustedBlock[],
   gate?: GateHint,
+  quoteAnchor?: boolean,
 ): ComposedCall {
   const active = beliefLenses(schema, card, lenses)
   const activeLenses = active
@@ -397,10 +411,22 @@ export function composeBeliefPrompt(
     )
     .join('\n')
 
+  // df19 per-item regeneration: only teach the `revise` shape once the film has
+  // PRODUCED items (committed/executing/done), so a still-clarifying card never
+  // invites a single-item edit it has nothing to address.
+  const canRevise = card !== null && (card.status === 'committed' || card.status === 'executing' || card.status === 'done')
+  // df20: the multi-turn discuss/apply kinds are offered ONLY once a produced
+  // item is in play AND this turn either quoted such an item or continues an
+  // already-open discussion — so a still-clarifying card never invites them.
+  const canDiscuss = canRevise && (quoteAnchor === true || (card !== null && card.itemDiscussion !== undefined))
   const jsonInner: string[] = [
     '  "reasoning": "<your step-by-step chain of thought — at most ~120 words>",',
     '  "reasoningCompact": "<ONE sentence (<= 25 words) user-facing summary of the reasoning above>",',
-    '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject" | "question",',
+    canDiscuss
+      ? '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject" | "question" | "revise" | "discuss" | "apply",'
+      : canRevise
+        ? '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject" | "question" | "revise",'
+        : '  "kind": "goal" | "answer" | "chatter" | "approve" | "reject" | "question",',
     '  "topic": "<axis id or plan or failure, only when kind=question>",',
     '  "family": "<family id, only when kind=goal and the message names a NEW goal>",',
     '  "axisUpdates": { "<questionId>": { "<option>": <weight 0..1> } },',
@@ -408,6 +434,18 @@ export function composeBeliefPrompt(
     '  "constraints": ["<each new hard constraint, verbatim>"],',
     '  "customOptions": { "<questionId>": ["<option label the user invented>"] },',
     '  "outlineChoice": <0-based index when the user picks a drafted outline (by number, letter, or description), else omit>',
+    ...(canRevise
+      ? [
+        '  "reviseTarget": "frame" | "clip" (only when kind=revise: WHICH storyboard frame or rendered clip the user wants changed),',
+        '  "reviseIndex": <1-based item number the user names, e.g. "the 2nd frame" -> 2; only when kind=revise>,',
+        '  "reviseInstruction": "<the verbatim change the user wants for that ONE item; only when kind=revise>",',
+      ]
+      : []),
+    ...(canDiscuss
+      ? [
+        '  "reviseInstruction": "<for kind=discuss: the verbatim note the user is adding about the quoted/under-discussion item; for kind=apply: omit — it fires on the open discussion>",',
+      ]
+      : []),
     ...(gate === undefined
       ? []
       : [
@@ -436,6 +474,12 @@ export function composeBeliefPrompt(
     ...jsonInner,
     '}',
     'Rules: kind=goal for a fresh creation request; kind=answer when it responds to a pending question or supplies axis information; kind=approve/reject only for an explicit yes/no on a proposed plan; kind=question when the user asks YOU about the card (the story, one axis, the plan, or WHY a step failed) instead of moving the belief — set "topic" to the axis id, "plan", or "failure" (use "failure" when they ask about the root cause / reason of an error) and leave axisUpdates/freeText/constraints/customOptions empty; kind=chatter otherwise.',
+    ...(canRevise
+      ? ['Revise rule: when the user asks to CHANGE exactly ONE already-produced storyboard frame or video clip and keep the rest (e.g. "make the 2nd frame night", "redo clip 3 with rain", "change the last image"), reply kind=revise with reviseTarget ("frame" or "clip"), reviseIndex (1-based) and reviseInstruction (the verbatim change). Use kind=revise ONLY for a single-item edit of produced media; a whole-story change or a brand-new idea stays kind=goal.']
+      : []),
+    ...(canDiscuss
+      ? ['Discuss/apply rule (multi-turn refinement of ONE quoted item): when the user QUOTED a produced frame/clip, or an item is already UNDER DISCUSSION, and this message adds a note/refinement about it WITHOUT asking to regenerate yet ("make it dusk", "the sky should be warmer", "also add a bird"), reply kind=discuss and carry the note verbatim in reviseInstruction (do NOT set reviseIndex — the anchor is already known). When the user instead says to APPLY/regenerate the discussed item now ("apply it", "regenerate", "looks good, do it", "go ahead and change it"), reply kind=apply (no reviseIndex/reviseInstruction needed). A single self-contained "change frame N to X" with no ongoing discussion is still kind=revise, NOT discuss.']
+      : []),
     'Use the weights to express confidence (1 = the user stated it outright). Do NOT invent information the message does not carry. Empty objects/arrays are fine.',
     ...(gate === undefined
       ? []

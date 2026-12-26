@@ -283,6 +283,14 @@ export interface MaterializedDrama {
  * it into a script then a numbered shot plan; `MediaConcat` + `SaveOutput`
  * close the reel (final assembly is a later increment).
  *
+ * df19 per-item regeneration: two `Cache` checkpoints ride the pipeline —
+ * `Frame cache` (node 8) between Storyboard and Clips, `Clip cache` (node 9)
+ * between Clips and Montage — each seeded `onRerun: 'replace'` so a full
+ * re-run supersedes the prior cards instead of accumulating. They persist
+ * every frame/clip as an editable card, which is what lets a later `revise`
+ * request regenerate ONE item (via a one-shot mini-graph + card swap) while
+ * the rest replay unchanged into the montage.
+ *
  * Both representations are produced together so they agree by construction:
  * the `prompt` named widget/slot inputs and the `workflow` positional
  * `widgets_values` + ComfyUI link tuples come from the same seeded values.
@@ -303,17 +311,21 @@ export function materializeMoviePipeline(seed: { story: string; maxShots?: numbe
     { id: 2, classType: 'TextGenerator', pos: [260, 70], title: 'Script', widgets: { prompt: SCRIPT_INSTRUCTION } },
     { id: 3, classType: 'TextGenerator', pos: [520, 70], title: 'Shot plan', widgets: { prompt: SHOTPLAN_INSTRUCTION } },
     { id: 4, classType: 'Storyboard', pos: [780, 70], title: 'Storyboard', widgets: { maxItems: maxShots } },
-    { id: 5, classType: 'VideoGenerator', pos: [1040, 70], title: 'Clips', widgets: {} },
-    { id: 6, classType: 'MediaConcat', pos: [1300, 70], title: 'Montage', widgets: {} },
-    { id: 7, classType: 'SaveOutput', pos: [1560, 70], title: 'Save', widgets: {} },
+    { id: 5, classType: 'VideoGenerator', pos: [1300, 70], title: 'Clips', widgets: {} },
+    { id: 6, classType: 'MediaConcat', pos: [1820, 70], title: 'Montage', widgets: {} },
+    { id: 7, classType: 'SaveOutput', pos: [2080, 70], title: 'Save', widgets: {} },
+    { id: 8, classType: 'Cache', pos: [1040, 70], title: 'Frame cache', widgets: { onRerun: 'replace' } },
+    { id: 9, classType: 'Cache', pos: [1560, 70], title: 'Clip cache', widgets: { onRerun: 'replace' } },
   ]
   const links: ReadonlyArray<{ id: number; from: number; fromSlot: number; to: number; toSlot: number }> = [
     { id: 1, from: 1, fromSlot: 0, to: 2, toSlot: 0 },
     { id: 2, from: 2, fromSlot: 0, to: 3, toSlot: 0 },
     { id: 3, from: 3, fromSlot: 0, to: 4, toSlot: 0 },
-    { id: 4, from: 4, fromSlot: 0, to: 5, toSlot: 0 },
-    { id: 5, from: 5, fromSlot: 0, to: 6, toSlot: 0 },
-    { id: 6, from: 6, fromSlot: 0, to: 7, toSlot: 0 },
+    { id: 4, from: 4, fromSlot: 0, to: 8, toSlot: 0 },
+    { id: 5, from: 8, fromSlot: 0, to: 5, toSlot: 0 },
+    { id: 6, from: 5, fromSlot: 0, to: 9, toSlot: 0 },
+    { id: 7, from: 9, fromSlot: 0, to: 6, toSlot: 0 },
+    { id: 8, from: 6, fromSlot: 0, to: 7, toSlot: 0 },
   ]
 
   const prompt: PromptGraph = {}

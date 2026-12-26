@@ -208,6 +208,13 @@ export interface NodeHandlerContext {
     read(): CacheCard[]
     /** Append this run's arrivals; returns the full card list after the append. */
     append(arrivals: CacheArrival[]): CacheCard[]
+    /**
+     * df19 replace mode: drop the stored cards of ONE source, append the
+     * arrivals with fresh seqs (one atomic write); returns the full card list.
+     * Absent when the bound store does not persist replacements (offline test
+     * stores) — the handler then degrades to plain `append`.
+     */
+    replaceBySource?(sourceName: string, arrivals: CacheArrival[]): CacheCard[]
   } | undefined
   /**
    * Resolves a prompt-graph node id to its human name for card labels: the

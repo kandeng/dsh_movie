@@ -89,5 +89,11 @@
   "video: warming up": "video: warming up",
   "video: unreachable": "video: unreachable",
   "speech: warming up": "speech: warming up",
-  "speech: unreachable": "speech: unreachable"
+  "speech: unreachable": "speech: unreachable",
+  "Regenerating storyboard frame {0}…": "Regenerating storyboard frame {0}…",
+  "Regenerating clip {0}…": "Regenerating clip {0}…",
+  "Re-cutting the montage…": "Re-cutting the montage…",
+  "Regenerate storyboard frame {0}": "Regenerate storyboard frame {0}",
+  "Regenerate clip {0}": "Regenerate clip {0}",
+  "Noted for {0} #{1} — keep going, or say “apply it” when you are ready.": "Noted for {0} #{1} — keep going, or say “apply it” when you are ready."
 }

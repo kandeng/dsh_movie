@@ -58,7 +58,7 @@ export type GraphEvent =
  * live-run registry resolves the `filmId` when it routes the terminal frame.
  */
 export type ControllerEvent =
-  | { kind: 'message'; roomId: string; senderId: MatrixUserId; body: string; utterance: string }
+  | { kind: 'message'; roomId: string; senderId: MatrixUserId; body: string; utterance: string; quote?: { eventId: string; senderName: string; body: string; mxc?: string } | undefined }
   | { kind: 'timer'; roomId: string }
   | { kind: 'graph'; roomId: string; filmId: string; event: GraphEvent }
 
@@ -177,6 +177,22 @@ export interface ControllerExecutor {
   hasFailedPlan(roomId: string, filmId: string): boolean
   /** Retry a film's `failed` plan from exactly the step that failed. */
   retryFailed(roomId: string, filmId: string): Promise<void>
+  /**
+   * df19 per-item regeneration probe: whether the room's committed HEAD carries a
+   * Frames/Clips cache with an item at the 1-based `index` for `target`, so a
+   * `revise` intent can regenerate ONE item in place. Optional — an executor
+   * without it (or a room with no cache cards) simply declines, and the agent
+   * falls back to the normal belief/park-mint path.
+   */
+  canRegenerate?(roomId: string, target: 'frame' | 'clip', index: number): boolean
+  /**
+   * df20 quote-anchor probe: resolve a quoted media message's Matrix `event_id`
+   * back to the produced frame/clip it shows (its 1-based render `index`,
+   * `kind`, and best-effort `filmId`), so a discussion can be anchored to the
+   * exact item the user quoted. Optional — an executor without it (or an unknown
+   * event id) returns null and the agent treats the turn as unanchored.
+   */
+  resolveFrameByEventId?(roomId: string, eventId: string): { index: number; kind: 'frame' | 'clip'; nodeId: string; filmId?: string | undefined } | null
 }
 
 /** The graph-commit seam (the gateway wraps `putGraph` + `broadcastWatch`). */

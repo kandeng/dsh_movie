@@ -206,12 +206,18 @@ function emissionsOf(classType: string, outputs: readonly unknown[]): TokenEmiss
  * order survives the inbound queue and a downstream i2v core fires per
  * bundle. Untagged cards keep the df13 flat replay (all pieces in one
  * token, positions stamped) preserving T12 batch parity. Returns an empty
- * list when the cards hold nothing replayable, so the caller falls back to
- * the handler-output path (ephemeral offline mode).
- * @param cards - the node's persisted cards, in replay order.
+ * list when the given cards hold nothing replayable, so that firing simply
+ * emits nothing (df19: the store-bound Cache NEVER falls back to the
+ * handler-output path — that would duplicate the whole replay per firing).
+ * @param cards - the cards to replay, in replay order.
+ * @param indices - optional GLOBAL card position per entry (df19 per-run replay
+ *   dedup hands over a filtered subset); priorities derive from these so bundle
+ *   order survives even when earlier cards were replayed by a previous firing.
+ *   Defaults to the position within `cards` (historical behavior).
  * @returns the variadic-slot emissions, or an empty list.
  */
-function cacheReplayEmissions(cards: readonly CacheCard[]): TokenEmission[] {
+function cacheReplayEmissions(cards: readonly CacheCard[], indices?: readonly number[]): TokenEmission[] {
+  const indexAt = (position: number): number => indices?.[position] ?? position
   const toPiece = (piece: CachePiece): TokenPiece => ({
     artifact: piece.artifact,
     ...(piece.sourceType === undefined ? {} : { type: piece.sourceType }),
@@ -221,10 +227,10 @@ function cacheReplayEmissions(cards: readonly CacheCard[]): TokenEmission[] {
   const assembled = cards.some((card): boolean => card.pieces.some((piece): boolean => piece.bundle !== undefined || piece.role !== undefined))
   if (assembled) {
     const emissions: TokenEmission[] = []
-    cards.forEach((card, index): void => {
+    cards.forEach((card, position): void => {
       const pieces = card.pieces.filter((piece): boolean => piece.artifact !== '').map(toPiece)
       if (pieces.length === 0) return
-      emissions.push({ slot: 0, pieces, priority: -index })
+      emissions.push({ slot: 0, pieces, priority: -indexAt(position) })
     })
     return emissions
   }
@@ -234,7 +240,7 @@ function cacheReplayEmissions(cards: readonly CacheCard[]): TokenEmission[] {
     .map(toPiece)
   if (pieces.length === 0) return []
   const stamped = pieces.length > 1 ? stampBundleRoles(pieces, 0) : pieces
-  return [{ slot: 0, pieces: stamped, ...(pieces.length > 1 ? { priority: 0 } : {}) }]
+  return [{ slot: 0, pieces: stamped, ...(pieces.length > 1 ? { priority: -indexAt(0) } : {}) }]
 }
 
 /**
@@ -460,6 +466,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
     // sequence numbers once per core (the graph is static) so the exclusive
     // router knows how many boolean decisions to make and which slot to emit on.
     const outputBranches = mergesOutputs(classType) ? wiredOutputSlots(deps.graph, nodeId) : undefined
+    // df19 Cache replay bookkeeping — per node per run (the factory builds one
+    // core per node per run, so this state is run-scoped exactly like the Loop
+    // core's iteration state):
+    // - `replayedSeqs`: the cards already replayed downstream THIS run. A
+    //   single-link Cache fed by a streaming fan-out fires once per item; without
+    //   this dedup every firing would replay the WHOLE store and the consumer
+    //   would see 1+2+…+N tokens (quadratic duplicate clips).
+    // - `replacedSources`: the sources whose prior-run cards were already
+    //   dropped this run, so `onRerun: 'replace'` supersedes history exactly
+    //   once and the run's later arrivals accumulate normally.
+    const replayedSeqs = new Set<number>()
+    const replacedSources = new Set<string>()
 
     return {
       usesModel,
@@ -506,6 +524,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                   read: (): CacheCard[] => (cacheStore as CacheCardStore).getCacheCards(roomId as string, nodeId),
                   append: (arrivals: CacheArrival[]): CacheCard[] =>
                     (cacheStore as CacheCardStore).appendCacheCards(roomId as string, nodeId, arrivals),
+                  // df19 replace mode: the FIRST arrival from a source this run
+                  // drops that source's stored cards; repeats (the streaming
+                  // fan-out fires per item from the same source) append, and a
+                  // store without the method degrades to append as well.
+                  replaceBySource: (sourceName: string, arrivals: CacheArrival[]): CacheCard[] => {
+                    const store = cacheStore as CacheCardStore
+                    if (store.replaceCacheCardsBySource === undefined || replacedSources.has(sourceName)) {
+                      return store.appendCacheCards(roomId as string, nodeId, arrivals)
+                    }
+                    replacedSources.add(sourceName)
+                    return store.replaceCacheCardsBySource(roomId as string, nodeId, sourceName, arrivals)
+                  },
                 },
               }
             : {}),
@@ -605,7 +635,9 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             let piece = item.artifact
             if (piece === '') continue
             if (item.silent !== true && item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
-              const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream')
+              // df20: pass the 1-based fanout index so the notifier can anchor the
+              // posted frame's Matrix event_id -> render index (quote resolution).
+              const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream', index + 1)
               if (posted === undefined || posted.path === undefined) {
                 throw new Error(`${classType}: frame ${index + 1} was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
               }
@@ -694,10 +726,26 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         // bundle stamping derives FIRST/LAST/PROMPT roles and the i2v guard
         // downstream sees real per-piece types. Artifacts/order are untouched
         // — batch parity holds (T12).
-        const cached = classType === 'Cache' && cacheEnabled
-          ? cacheReplayEmissions((cacheStore as CacheCardStore).getCacheCards(roomId as string, nodeId))
-          : []
-        const emissions: TokenEmission[] = cached.length > 0 ? cached : emissionsOf(classType, outputs)
+        // df19: with a store bound the Cache's emissions are ALWAYS the card
+        // replay, restricted to the cards not yet replayed THIS run (each keeps
+        // its global card index as priority). Falling back to `emissionsOf`
+        // would re-emit the handler's whole replay list on every firing of a
+        // streaming fan-out — quadratic duplicate deliveries downstream.
+        let emissions: TokenEmission[]
+        if (classType === 'Cache' && cacheEnabled) {
+          const cards = (cacheStore as CacheCardStore).getCacheCards(roomId as string, nodeId)
+          const fresh: CacheCard[] = []
+          const freshIndices: number[] = []
+          cards.forEach((card, index): void => {
+            if (replayedSeqs.has(card.seq)) return
+            replayedSeqs.add(card.seq)
+            fresh.push(card)
+            freshIndices.push(index)
+          })
+          emissions = cacheReplayEmissions(fresh, freshIndices)
+        } else {
+          emissions = emissionsOf(classType, outputs)
+        }
         return {
           emissions,
           artifact,

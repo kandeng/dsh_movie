@@ -66,9 +66,9 @@ import { buildResearchPrompt, instantiate, isThinSubject, parseResearchReply, re
 import type { ActPolicy, PlanGateState, WorkspaceMemory } from './workspace-memory.ts'
 
 import type { BeliefCard, CardStatus } from './clarify/belief.ts'
-import { applyUpdate, cardPhase, commitAnswers, confusionScore, instantiateCard, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
+import { appendDiscussion, applyUpdate, cardPhase, clearDiscussion, commitAnswers, confusionScore, instantiateCard, openDiscussion, type BeliefUpdate, type CardPhase } from './clarify/belief.ts'
 import type { ClarifyLlm, ClarifyVerdict } from './clarify/classify.ts'
-import { buildDraftPrompt, buildOutlineAdaptPrompt, parseAdaptReply, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
+import { buildDistillPrompt, buildDraftPrompt, buildOutlineAdaptPrompt, parseAdaptReply, parseBeliefReply, parseDraftReply } from './clarify/classify.ts'
 import type { AdvisorySkill, GateHint } from './clarify/lenses.ts'
 import { beliefLenses, composeBeliefPrompt, formatCapabilityRecord, formatResearchRecord, selectAdvisoryCraft } from './clarify/lenses.ts'
 import type { UntrustedBlock } from './prompt-regions.ts'
@@ -857,7 +857,7 @@ export class MovieAgent {
   private async handleEvent(event: ControllerEvent): Promise<AgentTransition> {
     if (event.kind === 'graph') return this.handleGraph(event.roomId, event.filmId, event.event)
     if (event.kind === 'timer') return this.handleTimer(event.roomId)
-    return this.handleMessage(event.roomId, event.senderId, event.body, event.utterance)
+    return this.handleMessage(event.roomId, event.senderId, event.body, event.utterance, event.quote)
   }
 
   /* ------------------------------------------------------------------------ */
@@ -865,7 +865,7 @@ export class MovieAgent {
   /* ------------------------------------------------------------------------ */
 
   /** Handle one inbound message turn. */
-  private async handleMessage(roomId: string, senderId: MatrixUserId, body: string, utterance: string): Promise<AgentTransition> {
+  private async handleMessage(roomId: string, senderId: MatrixUserId, body: string, utterance: string, quote?: { eventId: string; senderName: string; body: string; mxc?: string } | undefined): Promise<AgentTransition> {
     agentMetrics.messages += 1
     const now = this.clock()
     const locale = this.roomLocale(roomId)
@@ -926,9 +926,15 @@ export class MovieAgent {
 
     // Classify once: the verdict BOTH drives the park/mint decision and folds
     // into the belief card. A deterministic bare-number pick skips the LLM.
+    // df20: resolve a quoted media message to the produced frame/clip it shows,
+    // so a multi-message refinement can be anchored to ONE item. Degrade-safe:
+    // no quote, an unresolvable event id, or no executor seam -> no anchor.
+    const anchor = quote !== undefined && quote.eventId !== ''
+      ? this.deps.executor.resolveFrameByEventId?.(roomId, quote.eventId) ?? null
+      : null
     const numericIndex = numericPickIndex(body, liveCard)
     const gateHint: GateHint | undefined = gate === 'awaiting-mode' || gate === 'awaiting-step' ? gate : undefined
-    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, boundFilm, locale, gateHint)
+    const verdict = numericIndex !== null ? null : await this.classify(schema, liveCard, utterance, roomId, boundFilm, locale, gateHint, anchor !== null)
 
     // PARK/MINT: a fresh goal (a NEW family) arriving while the active film is
     // committed/executing does NOT fold into the running card or supersede its
@@ -944,6 +950,84 @@ export class MovieAgent {
       if (admitted.declined !== null) return admitted.declined
       if (admitted.filmId === null || admitted.card === null) return this.transition(roomId, admitted.filmId, 'silent', null)
       return this.transition(roomId, admitted.filmId, 'park-mint', admitted.card)
+    }
+
+    // df20 DISCUSS: a note about a QUOTED (or already-under-discussion) frame/
+    // clip accumulates into the card's bounded discussion buffer; it does NOT
+    // fire a regeneration. A fresh quote (or a quote of a DIFFERENT item)
+    // (re)opens the discussion against the resolved anchor. Degrade-safe: with
+    // neither an anchor nor an open discussion, fall through to the normal path
+    // so a stray `discuss` never strands the turn.
+    const openDiscussionState = liveCard.itemDiscussion
+    if (verdict !== null && verdict.kind === 'discuss' && (anchor !== null || openDiscussionState !== undefined)) {
+      const note = verdict.reviseInstruction ?? utterance
+      if (anchor !== null && (openDiscussionState === undefined || openDiscussionState.index !== anchor.index || openDiscussionState.target !== anchor.kind)) {
+        liveCard = openDiscussion(liveCard, anchor.kind, anchor.index, quote?.eventId ?? '', note, now)
+      } else {
+        liveCard = appendDiscussion(liveCard, note, now)
+      }
+      this.save(roomId, boundFilm, liveCard)
+      const discussion = liveCard.itemDiscussion
+      const discIndex = discussion?.index ?? 0
+      const discTarget = discussion?.target ?? 'frame'
+      console.log('[movie-agent] discuss note room=%s film=%s target=%s index=%d buffer=%d', roomId, boundFilm, discTarget, discIndex, discussion?.buffer.length ?? 0)
+      this.deps.memory.appendConclusion(roomId, `Discuss ${discTarget} ${discIndex}: ${note}`)
+      await this.deps.notifier.postText(roomId, t(locale, 'Noted for {0} #{1} — keep going, or say “apply it” when you are ready.', discTarget, discIndex))
+      return this.transition(roomId, boundFilm, 'discuss', liveCard)
+    }
+
+    // df20 APPLY: the user said to regenerate the discussed item NOW. Distill
+    // the buffered notes into ONE instruction (Task 7), fire a single host-gated
+    // `regen` plan on the SAME film (reusing regenerateFrame/regenerateClip),
+    // then clear the buffer. Degrade-safe: an `apply` with no open discussion,
+    // or whose anchored item is no longer regenerable, falls through.
+    if (
+      verdict !== null && verdict.kind === 'apply' && openDiscussionState !== undefined
+      && this.deps.executor.canRegenerate?.(roomId, openDiscussionState.target, openDiscussionState.index) === true
+    ) {
+      const author: MatrixUserId | null = senderId !== '' ? senderId : await this.deps.roomHost(roomId)
+      if (author !== null && author !== '') {
+        const target = openDiscussionState.target
+        const index = openDiscussionState.index
+        const instruction = await this.distillRevision(roomId, target, index, openDiscussionState.buffer, locale)
+        const goal = t(locale, target === 'clip' ? 'Regenerate clip {0}' : 'Regenerate storyboard frame {0}', index)
+        console.log('[movie-agent] apply regen room=%s film=%s target=%s index=%d notes=%d', roomId, boundFilm, target, index, openDiscussionState.buffer.length)
+        this.deps.memory.appendConclusion(roomId, `Apply ${target} ${index}: ${instruction === '' ? '(no notes)' : instruction}`)
+        await this.deps.executor.startPlan(roomId, boundFilm, author, {
+          goal,
+          steps: [{ kind: 'regen', param: JSON.stringify({ target, index, instruction }) }],
+        }, 'ask')
+        liveCard = clearDiscussion(liveCard, now)
+        this.save(roomId, boundFilm, liveCard)
+        return this.transition(roomId, boundFilm, 'apply-regen', liveCard)
+      }
+    }
+
+    // REVISE (df19): a "change THIS frame/clip" instruction against a bound film
+    // whose committed HEAD already carries Frames/Clips cards regenerates ONE
+    // item in place (host-gated `regen` plan step) instead of parking the film
+    // and minting a fresh goal. Without a regen target (no cards yet, or an
+    // unusable index) it falls through to the normal belief/park-mint path, so a
+    // genuine new goal is never mistaken for a per-item edit.
+    if (
+      verdict !== null && verdict.kind === 'revise'
+      && verdict.reviseTarget !== undefined && verdict.reviseIndex !== undefined
+      && this.deps.executor.canRegenerate?.(roomId, verdict.reviseTarget, verdict.reviseIndex) === true
+    ) {
+      const author: MatrixUserId | null = senderId !== '' ? senderId : await this.deps.roomHost(roomId)
+      if (author !== null && author !== '') {
+        const target = verdict.reviseTarget
+        const index = verdict.reviseIndex
+        const instruction = verdict.reviseInstruction ?? ''
+        const goal = t(locale, target === 'clip' ? 'Regenerate clip {0}' : 'Regenerate storyboard frame {0}', index)
+        console.log('[movie-agent] revise regen room=%s film=%s target=%s index=%d', roomId, boundFilm, target, index)
+        this.deps.memory.appendConclusion(roomId, `Revise ${target} ${index}: ${instruction === '' ? '(no extra instruction)' : instruction}`)
+        await this.deps.executor.startPlan(roomId, boundFilm, author, {
+          goal,
+          steps: [{ kind: 'regen', param: JSON.stringify({ target, index, instruction }) }],
+        }, 'ask')
+        return this.transition(roomId, boundFilm, 'revise', liveCard)
+      }
     }
 
     const evaluation = evaluateAgent({
@@ -1443,11 +1527,11 @@ export class MovieAgent {
   }
 
   /** Run the belief classifier, degrading to null on any failure (chatter). */
-  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, filmId: string, locale: string, gate?: GateHint): Promise<ClarifyVerdict | null> {
+  private async classify(schema: FamilySchema | null, card: BeliefCard | null, utterance: string, roomId: string, filmId: string, locale: string, gate?: GateHint, quoteAnchor?: boolean): Promise<ClarifyVerdict | null> {
     if (schema === null) return null
     try {
       const craft = await this.advisoryCraftFor(schema, card)
-      const composed = composeBeliefPrompt(schema, card, utterance, locale, undefined, craft, gate)
+      const composed = composeBeliefPrompt(schema, card, utterance, locale, undefined, craft, gate, quoteAnchor)
       // Per-turn capability record (Task 6): audits which lenses + craft composed
       // this reasoning call. console.log so it reaches logs/gateway.log.
       console.log('[movie-agent] capability room=%s film=%s %s', roomId, filmId, formatCapabilityRecord(schema.id, composed.contract))
@@ -1459,6 +1543,32 @@ export class MovieAgent {
       agentMetrics.parseFailures += 1
       this.deps.logger.warn('[movie-agent] classifier failed: %s', error instanceof Error ? error.message : String(error))
       return null
+    }
+  }
+
+  /**
+   * df20 (Task 7): distill the buffered multi-message discussion about ONE
+   * produced frame/clip into a SINGLE coherent revision brief via one bounded
+   * LLM reduce turn (`distill-revision`). The brief is passed as the regen
+   * `instruction`, which `regenerateFrame`/`regenerateClip` feed to
+   * `mergeInstruction` -> the shot text used to rebuild the item, so the WHOLE
+   * discussion influences the output. Degrade-safe: 0 notes -> '' (no extra
+   * instruction); 1 note -> that note verbatim (no LLM); on a throwing seam or a
+   * blank reply -> the bounded concatenation of the notes, so regeneration always
+   * has an instruction.
+   */
+  private async distillRevision(roomId: string, target: 'frame' | 'clip', index: number, buffer: readonly string[], locale: string): Promise<string> {
+    const notes = buffer.map((line): string => line.trim()).filter((line): boolean => line !== '')
+    if (notes.length === 0) return ''
+    if (notes.length === 1) return notes[0]!
+    const fallback = notes.join('; ').slice(0, 1200)
+    try {
+      const reply = await this.deps.llm.clarifyTurn(buildDistillPrompt(target, index, notes, locale), 'distill-revision', roomId)
+      const brief = reply.trim()
+      return brief === '' ? fallback : brief
+    } catch (error) {
+      this.deps.logger.warn('[movie-agent] distill-revision failed (using buffered notes): %s', error instanceof Error ? error.message : String(error))
+      return fallback
     }
   }
 

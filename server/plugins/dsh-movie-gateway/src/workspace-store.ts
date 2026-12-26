@@ -68,6 +68,30 @@ interface CacheFile {
   [nodeId: string]: { seq: number; cards: CacheCard[] }
 }
 
+/**
+ * df20 per-item frame anchor: one storyboard frame / clip the executor echoed
+ * into the room, keyed by the Matrix `event_id` of that posted media message.
+ * When the user later QUOTES that image, the relay resolves the quoted event id
+ * and the agent maps it back to the item's 1-based render index (the same index
+ * `regenerateFrame`/`canRegenerate` address), so a discussion can anchor to the
+ * exact frame. Upserted by `(kind, index)` so the LATEST post for an item wins
+ * (a regeneration re-posts frame k under the same index with a new event id).
+ */
+export interface PostedFrameStamp {
+  /** The Matrix `event_id` of the posted media message. */
+  eventId: string
+  /** The 1-based render index of the item within its storyboard/reel. */
+  index: number
+  /** Whether the item is a storyboard `frame` or a rendered `clip`. */
+  kind: 'frame' | 'clip'
+  /** The producing node id (informational; regen re-derives the Cache node). */
+  nodeId: string
+  /** The posted `mxc://` uri (or workspace-relative path) of the media. */
+  uri: string
+  /** The film the run belonged to (best-effort; regen itself is room-scoped). */
+  filmId?: string | undefined
+}
+
 /** The host-owned, file-backed workspace store. */
 export interface WorkspaceStore {
   /** Read the committed HEAD record for a room, or `null` when none exists. */
@@ -141,6 +165,14 @@ export interface WorkspaceStore {
    */
   appendCacheCards(roomId: string, nodeId: string, arrivals: CacheArrival[]): CacheCard[]
   /**
+   * df19 replace mode: drop every card whose `sourceName` matches, then append
+   * the arrivals with fresh monotonic seqs — ONE atomic write, so a re-run of a
+   * `onRerun: 'replace'` Cache supersedes the prior run's cards for that source
+   * instead of accumulating. Cards from other sources are untouched.
+   * @returns the full card list after the replace.
+   */
+  replaceCacheCardsBySource(roomId: string, nodeId: string, sourceName: string, arrivals: CacheArrival[]): CacheCard[]
+  /**
    * Reorder cards by an explicit seq list; seqs missing from `order` keep
    * their relative order and stay at the end (defensive against stale clients).
    * @returns the full card list after the reorder.
@@ -151,6 +183,19 @@ export interface WorkspaceStore {
    * @returns the full card list after the delete.
    */
   deleteCacheCard(roomId: string, nodeId: string, seq: number): CacheCard[]
+
+  /* --- df20 posted-frame anchors (`posted-frames.json` sidecar) --- */
+
+  /**
+   * Record (upsert by `(kind, index)`) the Matrix event id of one echoed frame
+   * / clip, so a later quote of that media resolves back to its render index.
+   * Degrade-safe: a blank event id or non-positive index is ignored.
+   */
+  recordPostedFrame(roomId: string, stamp: PostedFrameStamp): void
+  /** Resolve a quoted media event id back to its posted-frame anchor, or null. */
+  resolveFrameByEventId(roomId: string, eventId: string): PostedFrameStamp | null
+  /** Drop every posted-frame anchor for a room (the `/clear` room purge). */
+  clearPostedFrames(roomId: string): void
 }
 
 /**
@@ -496,6 +541,18 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
       return entry.cards
     },
 
+    replaceCacheCardsBySource(roomId: string, nodeId: string, sourceName: string, arrivals: CacheArrival[]): CacheCard[] {
+      const entry = readCacheEntry(roomId, nodeId)
+      entry.cards = entry.cards.filter((card): boolean => card.sourceName !== sourceName)
+      const now = Date.now()
+      for (const arrival of arrivals) {
+        entry.seq += 1
+        entry.cards.push({ seq: entry.seq, sourceName: arrival.sourceName, arrivedAt: now, pieces: arrival.pieces })
+      }
+      writeCacheEntry(roomId, nodeId, entry)
+      return entry.cards
+    },
+
     reorderCacheCards(roomId: string, nodeId: string, order: number[]): CacheCard[] {
       const entry = readCacheEntry(roomId, nodeId)
       const bySeq = new Map(entry.cards.map((card): [number, CacheCard] => [card.seq, card]))
@@ -521,6 +578,30 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
       entry.cards = entry.cards.filter((card): boolean => card.seq !== seq)
       writeCacheEntry(roomId, nodeId, entry)
       return entry.cards
+    },
+
+    /* --- Posted-frame stamps (event_id -> 1-based index) --- */
+
+    recordPostedFrame(roomId: string, stamp: PostedFrameStamp): void {
+      if (stamp.eventId === '' || !Number.isInteger(stamp.index) || stamp.index < 1) return
+      const file = join(roomDir(roomId), 'posted-frames.json')
+      const list = readJson<PostedFrameStamp[]>(file) ?? []
+      // Upsert by (kind, index): the latest event_id for an item wins, so a regen
+      // re-posting frame k simply replaces the prior stamp. Keeps the map bounded.
+      const filtered = list.filter((entry): boolean => !(entry.kind === stamp.kind && entry.index === stamp.index))
+      filtered.push(stamp)
+      writeJson(file, filtered)
+    },
+
+    resolveFrameByEventId(roomId: string, eventId: string): PostedFrameStamp | null {
+      if (eventId === '') return null
+      const list = readJson<PostedFrameStamp[]>(join(roomDir(roomId), 'posted-frames.json')) ?? []
+      return list.find((entry): boolean => entry.eventId === eventId) ?? null
+    },
+
+    clearPostedFrames(roomId: string): void {
+      const file = join(roomDir(roomId), 'posted-frames.json')
+      if (existsSync(file)) rmSync(file)
     },
   }
 }

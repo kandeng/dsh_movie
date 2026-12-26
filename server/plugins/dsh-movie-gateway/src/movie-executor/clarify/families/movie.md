@@ -26,6 +26,24 @@ asks the ones whose answers are expensive to get wrong and still uncertain.
   is a CONSTRAINT, not an axis answer — collect it verbatim in `constraints`.
 - The `story` axis is open: extract the user's story idea verbatim (trim only).
   Never invent story content the user did not say.
+- Once the film has produced storyboard frames / clips, a request to change
+  exactly ONE of them while keeping the rest ("make the 2nd frame night", "redo
+  clip 3 with rain", "change the last image but leave the others") is a
+  per-item REVISION: reply `kind=revise` with `reviseTarget` (`frame` for a
+  storyboard still, `clip` for a rendered shot), `reviseIndex` (1-based, as the
+  user counts them) and `reviseInstruction` (the verbatim change). A whole-story
+  change or a brand-new idea is still `kind=goal`, not a revision.
+- Sometimes the user does NOT name the change in one shot: they QUOTE one
+  produced frame/clip and then refine it across SEVERAL messages ("make it dusk"
+  → "the sky should be warmer" → "also add a bird") before asking for the
+  regenerate. While an item is quoted or already under discussion, a message that
+  ADDS a note about it (without yet asking to regenerate) is `kind=discuss` with
+  the note verbatim in `reviseInstruction` and NO `reviseIndex` (the anchor is
+  already known). When the user finally says to apply it ("apply it",
+  "regenerate", "looks good, do it", "go ahead and change it"), reply
+  `kind=apply` — it fires on the open discussion, so no index/instruction is
+  needed. A single self-contained "change frame 2 to night" with no ongoing
+  discussion stays `kind=revise` and fires immediately.
 
 ## Question phrasings
 

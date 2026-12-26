@@ -42,6 +42,15 @@ export interface RoomMessage {
    * slash command so a dual-ingress command produces exactly one reply.
    */
   cmdId?: string
+  /**
+   * The resolved quote/reply relation (`m.relates_to.m.in_reply_to`): the quoted
+   * event's id + its sender's display name + a single-lined body summary, plus
+   * the quoted `mxc://` content uri when the quoted event was media. Lets a
+   * consumer anchor a message to the exact historic item it references (df20
+   * per-frame discussion). Absent when the message carries no relation or the
+   * quoted event is not in the bot's local timeline (degrade, never fabricated).
+   */
+  quote?: { eventId: string; senderName: string; body: string; mxc?: string }
 }
 
 /** An agent reply posted back into a room. */
@@ -156,6 +165,14 @@ export interface MatrixChat {
    * transport is absent or the post failed.
    */
   postMedia(roomId: MatrixRoomId, bytes: Uint8Array, filename: string, mime: string, options?: PostOptions): Promise<string | undefined>
+  /**
+   * Like {@link MatrixChat.postMedia} but ALSO returns the posted event's Matrix
+   * `event_id`, so the movie executor can stamp a per-item anchor (df20 frame
+   * discussion: a quoted frame image resolves back to its storyboard index).
+   * Degrades to `{ uri: '', eventId: '' }` when the transport is absent or the
+   * post failed (never throws).
+   */
+  postMediaStamped(roomId: MatrixRoomId, bytes: Uint8Array, filename: string, mime: string, options?: PostOptions): Promise<{ uri: string; eventId: string }>
   /**
    * Download `mxc://` media bytes server-side through the bot's authenticated
    * media endpoint. Synapse 1.157 disables the legacy unauthenticated

@@ -109,6 +109,16 @@ export interface BeliefCard {
    * and additive so older cards stay loadable (absent = false).
    */
   confirmBrief?: boolean | undefined
+  /**
+   * df20: the focused-item discussion buffer. Set when the user quotes ONE
+   * storyboard frame/clip and starts a multi-message back-and-forth about it;
+   * each `discuss` turn appends a line to `buffer`, and an `apply` turn distills
+   * the buffer into a single regeneration instruction then clears it. `index` is
+   * the 1-based render index resolved from the quoted media's event_id;
+   * `anchorEventId` is that Matrix event id. Optional and additive so older
+   * `clarify.json` cards stay loadable (absent = no open item discussion).
+   */
+  itemDiscussion?: { target: 'frame' | 'clip'; index: number; anchorEventId: string; buffer: string[]; since: number } | undefined
 }
 
 /** A validated classifier verdict folded into the card. */
@@ -443,4 +453,47 @@ export function cardPhase(card: BeliefCard | null): CardPhase {
       // committed / executing cards, never on `stopped`.
       return 'capturing'
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* df20: focused-item discussion buffer (pure, immutable helpers).            */
+/* -------------------------------------------------------------------------- */
+
+/** The bounded discussion-buffer cap (note lines kept per open item). */
+const MAX_DISCUSSION_BUFFER = 20
+
+/**
+ * Open (or replace) the focused-item discussion on a card. Pure: returns a new
+ * card whose `itemDiscussion` is seeded with the first note line. A blank first
+ * line still opens the discussion (the anchor alone is meaningful).
+ */
+export function openDiscussion(card: BeliefCard, target: 'frame' | 'clip', index: number, anchorEventId: string, firstLine: string, now: number): BeliefCard {
+  const trimmed = firstLine.trim()
+  const buffer = trimmed === '' ? [] : [trimmed]
+  return { ...card, itemDiscussion: { target, index, anchorEventId, buffer, since: now }, updatedAt: now }
+}
+
+/**
+ * Append one note line to the open discussion's bounded buffer, dropping the
+ * oldest line past {@link MAX_DISCUSSION_BUFFER}. Pure; a no-op (returns the
+ * same card) when no discussion is open or the line is blank.
+ */
+export function appendDiscussion(card: BeliefCard, line: string, now: number): BeliefCard {
+  const open = card.itemDiscussion
+  if (open === undefined) return card
+  const trimmed = line.trim()
+  if (trimmed === '') return card
+  const buffer = [...open.buffer, trimmed]
+  while (buffer.length > MAX_DISCUSSION_BUFFER) buffer.shift()
+  return { ...card, itemDiscussion: { ...open, buffer }, updatedAt: now }
+}
+
+/**
+ * Clear the open focused-item discussion (after an `apply` fires the
+ * regeneration, or when the user abandons it). Pure; returns the card unchanged
+ * when none is open.
+ */
+export function clearDiscussion(card: BeliefCard, now: number): BeliefCard {
+  if (card.itemDiscussion === undefined) return card
+  return { ...card, itemDiscussion: undefined, updatedAt: now }
 }

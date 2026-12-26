@@ -23,16 +23,17 @@
  *     index 3 (both the legacy 4-widget schema and the interim 7-widget one),
  *     which would mis-zip onto `ratio`. Drop it so the remaining values
  *     re-align onto [mode, variant, model, ratio, resolution, stylePick].
- *  3. Cache `policy` retirement — the df18 `assemble` policy is gone and the
- *     Cache schema now carries NO widgets; stored Cache nodes still hold the
- *     one-element `widgets_values` (e.g. `assemble`). Drop it so a stale
- *     value can never be re-zipped onto a future widget.
+ *  3. Cache `policy` retirement — the df18 `assemble` policy is gone; stored
+ *     Cache nodes still hold that one-element `widgets_values`. Drop any value
+ *     that is NOT a live `onRerun` option (df19 gave the Cache exactly one
+ *     widget, `append`/`replace`) so a stale `policy` string can never be
+ *     re-zipped onto it — while a genuine `onRerun` value survives.
  *
  * @module @dsh-movie/protocol/migrate
  */
 
 import type { WorkflowGraph, WorkflowLinkTuple, WorkflowNode, WorkflowSlot } from './leg-b.ts'
-import { REF_SLOT_TYPE } from './nodes.ts'
+import { FUNCTIONAL_NODES, REF_SLOT_TYPE } from './nodes.ts'
 
 /** Class types whose saved graphs may use the legacy two-input layout. */
 const UNIFIED_REF_CLASSES: ReadonlySet<string> = new Set(['VideoGenerator'])
@@ -50,6 +51,17 @@ const LEGACY_FRAME_ROLES: ReadonlySet<string> = new Set(['', 'FIRST', 'LAST'])
 const LEGACY_FRAME_ROLE_INDEX = 3
 
 /**
+ * The Cache node's live `onRerun` options, read off the shipped schema so this
+ * migration cannot drift from it (df19). A stored first widget value inside
+ * this set is the CURRENT layout and is preserved; anything else (the retired
+ * df18 `policy`, e.g. `assemble`) is dropped.
+ */
+const CACHE_RERUN_MODES: ReadonlySet<string> = new Set(
+  (FUNCTIONAL_NODES.find((schema): boolean => schema.classType === 'Cache')?.widgets ?? [])
+    .flatMap((widget): readonly string[] => (widget.name === 'onRerun' ? widget.options ?? [] : [])),
+)
+
+/**
  * Bring one editor graph up to the current node-catalog schema.
  * @param graph - the stored (possibly legacy) workflow graph.
  * @returns the migrated graph — the SAME object when nothing changed.
@@ -58,12 +70,18 @@ export function migrateGraph(graph: WorkflowGraph): WorkflowGraph {
   if (typeof graph !== 'object' || graph === null || !Array.isArray(graph.nodes)) return graph
   // 2. Drop the retired ImageGenerator `frameRole` value (idempotent: after
   //    the splice index 3 holds a ratio like `16:9`, never a role literal).
-  // 3. Drop the retired Cache `policy` value (idempotent: the Cache schema
-  //    carries no widgets, so any stored value list is stale by definition).
+  // 3. Drop a retired Cache `policy` value but KEEP a live `onRerun` value
+  //    (idempotent: a surviving list is exactly one current-layout option).
   let rolesChanged = false
   const derolled: WorkflowNode[] = graph.nodes.map((node): WorkflowNode => {
     if (node.type === 'Cache') {
       if (!Array.isArray(node.widgets_values) || node.widgets_values.length === 0) return node
+      const first = node.widgets_values[0]
+      if (typeof first === 'string' && CACHE_RERUN_MODES.has(first)) {
+        if (node.widgets_values.length === 1) return node
+        rolesChanged = true
+        return { ...node, widgets_values: [first] }
+      }
       rolesChanged = true
       return { ...node, widgets_values: [] }
     }

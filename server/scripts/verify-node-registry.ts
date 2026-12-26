@@ -316,7 +316,17 @@ check(
     && cache.outputs[0]!.variadic === true,
   (cache?.outputs ?? []).map((slot): string => `${slot.name}:${slot.type}:${slot.variadic === true ? 'variadic' : 'single'}`).join(','),
 )
-check('Cache is a combiner that merges inputs and carries no widgets', cache?.family === 'combiner' && cache?.mergeInputs === true && cache?.widgets.length === 0)
+check(
+  'Cache is a combiner that merges inputs and carries only the df19 `onRerun` COMBO (append/replace, default append)',
+  cache?.family === 'combiner'
+    && cache?.mergeInputs === true
+    && cache?.widgets.length === 1
+    && cache.widgets[0]!.name === 'onRerun'
+    && cache.widgets[0]!.type === 'COMBO'
+    && JSON.stringify(cache.widgets[0]!.options) === JSON.stringify(['append', 'replace'])
+    && cache.widgets[0]!.default === 'append',
+  JSON.stringify(cache?.widgets ?? []),
+)
 
 const legacyGraph: WorkflowGraph = {
   last_node_id: 3,
@@ -371,6 +381,11 @@ const roledGraph: WorkflowGraph = {
     { id: 1, type: 'ImageGenerator', pos: [0, 0], size: [230, 130], flags: 0, order: 0, mode: 0, widgets_values: ['t2i', 'qwen', '', 'FIRST', '16:9', '720p', ''] },
     { id: 2, type: 'ImageGenerator', pos: [0, 150], size: [230, 130], flags: 0, order: 1, mode: 0, widgets_values: ['t2i', 'qwen', '', ''] },
     { id: 3, type: 'Cache', pos: [0, 300], size: [230, 130], flags: 0, order: 2, mode: 0, widgets_values: ['assemble'] },
+    // df19: the Cache schema carries exactly one widget now (`onRerun`) — a
+    // stored live option must SURVIVE the migration (the drama template ships
+    // `replace`), while a stray extra value is trimmed away.
+    { id: 4, type: 'Cache', pos: [0, 450], size: [230, 130], flags: 0, order: 3, mode: 0, widgets_values: ['replace'] },
+    { id: 5, type: 'Cache', pos: [0, 600], size: [230, 130], flags: 0, order: 4, mode: 0, widgets_values: ['append', 'stale'] },
   ],
   links: [],
 }
@@ -385,6 +400,12 @@ check(
   'migrateGraph strips the retired Cache policy value',
   JSON.stringify(derolled.nodes[2]?.widgets_values) === JSON.stringify([]),
   JSON.stringify(derolled.nodes[2]?.widgets_values),
+)
+check(
+  'migrateGraph keeps a live Cache onRerun value (and trims a stray extra)',
+  JSON.stringify(derolled.nodes[3]?.widgets_values) === JSON.stringify(['replace'])
+    && JSON.stringify(derolled.nodes[4]?.widgets_values) === JSON.stringify(['append']),
+  JSON.stringify(derolled.nodes.map((node): unknown => node.widgets_values)),
 )
 check('migrateGraph frameRole strip is idempotent', migrateGraph(derolled) === derolled)
 

@@ -162,7 +162,7 @@ export function apply(ctx: Context, config: Config): void {
     const sender = event.getSender()
     if (sender === config.botUserId) return null
     if (event.getType() !== 'm.room.message') return null
-    const content = event.getContent<{ msgtype?: string; body?: string; url?: string; 'dsh.cmdId'?: string }>() ?? {}
+    const content = event.getContent<{ msgtype?: string; body?: string; url?: string; 'dsh.cmdId'?: string; 'm.relates_to'?: { 'm.in_reply_to'?: { event_id?: string } } }>() ?? {}
     const msgtype = content.msgtype
     const isMedia = msgtype === 'm.image' || msgtype === 'm.video' || msgtype === 'm.audio' || msgtype === 'm.file'
     if (msgtype !== 'm.text' && !isMedia) return null
@@ -183,6 +183,27 @@ export function apply(ctx: Context, config: Config): void {
     // re-executing an already-run command that arrives here over Matrix.
     if (typeof content['dsh.cmdId'] === 'string' && content['dsh.cmdId'] !== '') {
       message.cmdId = content['dsh.cmdId']
+    }
+    // df20 quote anchor: resolve an `m.relates_to.m.in_reply_to` relation to the
+    // quoted event (sender + single-lined body + its `mxc` when media) so a
+    // consumer can bind this message to the exact historic item it references.
+    // Degrade-safe: an absent relation, an unknown event id, or a non-message
+    // quoted event simply leaves `quote` unset (never fabricated).
+    const quotedEventId = content['m.relates_to']?.['m.in_reply_to']?.event_id
+    if (typeof quotedEventId === 'string' && quotedEventId !== '') {
+      const room = instance.getRoom(roomId)
+      const quoted = room?.findEventById(quotedEventId)
+      if (quoted !== undefined && quoted.getType() === 'm.room.message') {
+        const quotedContent = quoted.getContent<{ body?: string; url?: string }>() ?? {}
+        const quotedSender = quoted.getSender() ?? ''
+        const quote: { eventId: string; senderName: string; body: string; mxc?: string } = {
+          eventId: quotedEventId,
+          senderName: room?.getMember(quotedSender)?.name ?? quotedSender,
+          body: (quotedContent.body ?? '').replace(/\s+/g, ' ').trim(),
+        }
+        if (typeof quotedContent.url === 'string' && quotedContent.url !== '') quote.mxc = quotedContent.url
+        message.quote = quote
+      }
     }
     return message
   }
@@ -291,6 +312,15 @@ export function apply(ctx: Context, config: Config): void {
       } catch (error) {
         ctx.logger.warn('[matrix-chat] postMedia %s failed: %s', roomId, String(error))
         return undefined
+      }
+    },
+    async postMediaStamped(roomId: MatrixRoomId, bytes: Uint8Array, filename: string, mime: string, options?: PostOptions): Promise<{ uri: string; eventId: string }> {
+      if (poster === null) return { uri: '', eventId: '' }
+      try {
+        return await poster.sendMediaStamped(roomId, bytes, { filename, mimetype: mime }, options)
+      } catch (error) {
+        ctx.logger.warn('[matrix-chat] postMediaStamped %s failed: %s', roomId, String(error))
+        return { uri: '', eventId: '' }
       }
     },
     async downloadMedia(mxc: string): Promise<MatrixMedia | undefined> {

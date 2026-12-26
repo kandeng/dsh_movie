@@ -608,7 +608,7 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     classType: 'Cache',
     displayName: 'Cache',
     description:
-      'Record every arriving upstream artifact as a persistent card (accumulated across runs, editable in the node editor); replay all cards downstream in card order.',
+      'Record every arriving upstream artifact as a persistent card (accumulated across runs, or superseded per source with `onRerun: replace`; editable in the node editor); replay all cards downstream in card order.',
     category: 'movie/combiner',
     family: 'combiner',
     modality: 'video',
@@ -621,7 +621,15 @@ export const FUNCTIONAL_NODES: readonly MovieNodeSchema[] = [
     // card's pieces; downstream resolution splices the list (see the Cache
     // branch in the combiner adapter).
     outputs: [{ name: 'media', type: '*', variadic: true }],
-    widgets: [],
+    widgets: [
+      // Per-item regeneration (df19): what a re-run does to cards already
+      // stored from a PRIOR run for the same upstream source. `append`
+      // (default) keeps the historical accumulate-and-replay behavior; the
+      // drama pipeline seeds `replace` so re-running the graph supersedes the
+      // prior frames/clips instead of doubling them. APPENDED to the (empty)
+      // widget list so saved graphs' positional `widgets_values` keep meaning.
+      { name: 'onRerun', type: 'COMBO', options: ['append', 'replace'], default: 'append' },
+    ],
   },
   // ── control: token routing driven by an out-of-process boolean skill (df14) ──
   {

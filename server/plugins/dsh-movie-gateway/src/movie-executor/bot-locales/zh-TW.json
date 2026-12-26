@@ -203,5 +203,11 @@
   "video: warming up": "video：暖機中",
   "video: unreachable": "video：無法連線",
   "speech: warming up": "speech：暖機中",
-  "speech: unreachable": "speech：無法連線"
+  "speech: unreachable": "speech：無法連線",
+  "Regenerating storyboard frame {0}…": "正在重新產生第 {0} 張分鏡畫面…",
+  "Regenerating clip {0}…": "正在重新產生第 {0} 個影片片段…",
+  "Re-cutting the montage…": "正在重新剪接成片…",
+  "Regenerate storyboard frame {0}": "重新產生第 {0} 張分鏡畫面",
+  "Regenerate clip {0}": "重新產生第 {0} 個影片片段",
+  "Noted for {0} #{1} — keep going, or say “apply it” when you are ready.": "已記錄關於 {0} #{1} 的修改意見——請繼續補充，或在準備好後說「應用」。"
 }
