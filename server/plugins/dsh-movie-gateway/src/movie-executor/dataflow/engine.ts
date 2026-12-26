@@ -154,6 +154,8 @@ interface NodeRuntime {
   emissionSeq: number
   /** df14b: OR-readiness control node (Loop) — fires when any slot holds a token. */
   fireOnAny: boolean
+  /** Real montage: latched once the quiescence flush pass has run for this node. */
+  flushed: boolean
 }
 
 /**
@@ -266,6 +268,7 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
       modelCalls: 0,
       emissionSeq: 0,
       fireOnAny: core.fireOnAny === true,
+      flushed: false,
     })
     nodeOrder.push(id)
   }
@@ -456,6 +459,57 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
     }
   }
 
+  /**
+   * Real montage: the quiescence flush pass for ONE stateful node. Invokes the
+   * core's optional `flush` exactly once (latched via `runtime.flushed`), fans
+   * out any emissions so a downstream node (SaveOutput) re-enters the loop and
+   * fires, and reports the executed frame through the sink on a synthetic token.
+   * @returns true when the flush emitted at least one token.
+   */
+  async function flushNode(runtime: NodeRuntime): Promise<boolean> {
+    const core = runtime.node.core
+    if (core.flush === undefined || runtime.flushed) return false
+    runtime.flushed = true
+    const nodeId = runtime.node.id
+    const synth: ExecToken = {
+      tokenId: `${runId}:${nodeId}:flush`,
+      runId,
+      srcNode: nodeId,
+      srcSlot: 0,
+      dstNode: nodeId,
+      dstSlot: SEED_SLOT,
+      priority: 0,
+      pieces: [],
+      attempt: 0,
+      idempotencyKey: `${runId}:${nodeId}:flush`,
+    }
+    const seams = wrapSeams(deps.seams, {
+      onModelCall: (): void => {
+        runtime.modelCalls++
+        counters.modelCalls++
+      },
+      onProgress: (): void => {
+        /* a flush is a single assembly step; no sampling progress to report */
+      },
+    })
+    try {
+      const result = await core.flush(runtime.binding, seams)
+      if (result === undefined) return false
+      for (const emission of result.emissions) fanOut(runtime, emission)
+      counters.executed++
+      sink.tokenExecuted(nodeId, synth, result)
+      return result.emissions.length > 0
+    } catch (error) {
+      counters.failed++
+      const err = error instanceof Error ? error : new Error(String(error))
+      sink.tokenFailed(nodeId, synth, err)
+      if (budgetBreach === undefined && !internal.signal.aborted) {
+        failure ??= { nodeId, message: err.message }
+      }
+      return false
+    }
+  }
+
   /** Snapshot the counters for an outcome payload. */
   const snapshot = (): RunCounters => ({ ...counters })
 
@@ -500,6 +554,21 @@ export async function runDataflow(deps: DataflowRunDeps): Promise<DataflowOutcom
       // Idle point: no firing in flight and nothing launchable.
       const anyReady = nodeOrder.some((id): boolean => isReady(runtimes.get(id) as NodeRuntime))
       if (anyReady) continue // pool was full a moment ago; re-scan
+
+      // Real montage: at true quiescence give every stateful core ONE final
+      // flush pass (MediaConcat assembles its accumulated clips here). A flush
+      // emission re-enters the loop so the downstream SaveOutput still fires;
+      // the per-node `flushed` latch keeps this from repeating on the next idle.
+      if (failure === undefined && budgetBreach === undefined && !internal.signal.aborted) {
+        let emittedAny = false
+        for (const id of nodeOrder) {
+          const runtime = runtimes.get(id) as NodeRuntime
+          if (runtime.node.core.flush === undefined || runtime.flushed) continue
+          if (await flushNode(runtime)) emittedAny = true
+        }
+        if (emittedAny) continue
+      }
+
       const left = residuals()
       if (Object.keys(left).length > 0 && failure === undefined && budgetBreach === undefined && !internal.signal.aborted) {
         return { status: 'deadlock', residuals: left, counters: snapshot() }

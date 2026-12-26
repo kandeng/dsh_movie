@@ -14,7 +14,9 @@
  *   - the D15 envelope check declines a family whose modality is unavailable,
  *   - gate delegation (awaiting-answer) + host gate approve,
  *   - checkpoint review approve -> finish,
- *   - graph node-error -> review, run-success -> done (and a review is preserved),
+ *   - graph node-error -> review, run-success -> done (a review held open by a
+ *     run-success is RECORDED + surfaced, never swallowed; approving a LIVE
+ *     mid-run checkpoint resumes it back to executing),
  *   - the silence nudge ladder -> a forced step-mode commit,
  *   - restart-resume through a fresh store instance,
  *   - NEW: a node completing at a DECLARED checkpoint opens a review ASK,
@@ -697,14 +699,23 @@ async function briefConfirm(h: Harness): Promise<void> {
 }
 
 async function reviewFinish(h: Harness): Promise<void> {
-  process.stdout.write('\n— flow: a checkpoint review approve finishes —\n')
+  process.stdout.write('\n— flow: approving a review AFTER the run finished, finishes —\n')
   h.reset()
-  seedFilm(h, '!s8', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'review', pendingReview: 'storyboard' })
+  // A review whose run already SUCCEEDED (a held run-success) resolves to DONE.
+  seedFilm(h, '!s8', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'review', pendingReview: 'storyboard', runSucceeded: true })
   h.llm.belief = JSON.stringify({ kind: 'approve' })
   const turn = await h.agent.submit(msg('looks great', '!s8'))
-  check('approving a review finishes the card', turn.decision.action === 'finish' && activeCard(h, '!s8')?.status === 'done', JSON.stringify(turn.decision))
+  check('approving a review whose run succeeded finishes the card', turn.decision.action === 'finish' && activeCard(h, '!s8')?.status === 'done', JSON.stringify(turn.decision))
   check('the all-done line was posted', h.notifier.posts.some((p): boolean => p.includes('All done')), JSON.stringify(h.notifier.posts))
   check('the dialogue phase maps to done', turn.dialogue.phase === 'done')
+
+  // A review opened by a node ERROR (lastFailure set) also resolves to DONE on
+  // approve — the run is not live, so there is nothing to resume.
+  h.reset()
+  seedFilm(h, '!s8e', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'review', pendingReview: '5', lastFailure: { nodeLabel: 'VideoGenerator', message: 'model unavailable', at: h.clock() } })
+  h.llm.belief = JSON.stringify({ kind: 'approve' })
+  const errTurn = await h.agent.submit(msg('ok, thanks', '!s8e'))
+  check('approving a node-error review finishes the card (no live run to resume)', errTurn.decision.action === 'finish' && activeCard(h, '!s8e')?.status === 'done', JSON.stringify(errTurn.decision))
 }
 
 async function graphLifecycle(h: Harness): Promise<void> {
@@ -715,10 +726,16 @@ async function graphLifecycle(h: Harness): Promise<void> {
   check('a node error moves the card to review', errTurn.decision.action === 'node-error' && h.store.load('!s9', f9)?.status === 'review', JSON.stringify(h.store.load('!s9', f9)?.status))
   check('the node error was reported to the room', h.notifier.posts.some((p): boolean => p.includes('went wrong')), JSON.stringify(h.notifier.posts))
   // A run-success arriving WHILE a review is open must NOT clobber the review
-  // (the Phase-9 fold-in: the user still owes the checkpoint a verdict).
+  // (the user still owes the checkpoint a verdict) — but it is NOT swallowed
+  // either: the completion is RECORDED (runSucceeded) and surfaced to the room.
   h.notifier.posts.length = 0
   const heldTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9', f9))
-  check('run-success while a review is open is held (silent)', heldTurn.decision.action === 'silent' && h.store.load('!s9', f9)?.status === 'review', JSON.stringify(heldTurn.decision))
+  check('run-success while a review is open is held + surfaced (not swallowed)', heldTurn.decision.action === 'run-success-held' && h.store.load('!s9', f9)?.status === 'review' && h.store.load('!s9', f9)?.runSucceeded === true, JSON.stringify(heldTurn.decision))
+  check('the held run-success told the room the film finished rendering', h.notifier.posts.some((p): boolean => p.includes('finished rendering')), JSON.stringify(h.notifier.posts))
+  // Approving that held review now resolves straight to DONE (run already done).
+  h.llm.belief = JSON.stringify({ kind: 'approve' })
+  const heldApprove = await h.agent.submit(msg('approve', '!s9'))
+  check('approving a held run-success review finishes the card', heldApprove.decision.action === 'finish' && h.store.load('!s9', f9)?.status === 'done', JSON.stringify(heldApprove.decision))
   // A clean run-success on an executing card finishes it.
   const f9b = seedFilm(h, '!s9b', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
   const okTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!s9b', f9b))
@@ -813,6 +830,15 @@ async function checkpointReview(h: Harness): Promise<void> {
   check('the checkpoint question was posted', h.notifier.posts.some((p): boolean => p.includes('Shall I render the clips')), JSON.stringify(h.notifier.posts))
   check('checkpoint telemetry bumped', agentMetrics.checkpoints === checkpointsBefore + 1)
   check('the HSM view is EXECUTING/review', turn.agent.phase === 'executing' && turn.agent.subphase === 'review', JSON.stringify(turn.agent))
+  // Approving a LIVE mid-run checkpoint transitions the card OUT of review back
+  // to EXECUTING (the run is still live — its eventual run-success finishes it).
+  h.llm.belief = JSON.stringify({ kind: 'approve' })
+  const resumeTurn = await h.agent.submit(msg('looks good, keep going', '!c1'))
+  check('approving a live mid-run checkpoint resumes the card to executing', resumeTurn.decision.action === 'review-resume' && h.store.load('!c1', fc1)?.status === 'executing' && h.store.load('!c1', fc1)?.pendingReview === '', JSON.stringify({ d: resumeTurn.decision, s: h.store.load('!c1', fc1)?.status }))
+  check('the resume line was posted', h.notifier.posts.some((p): boolean => p.includes('Checkpoint approved')), JSON.stringify(h.notifier.posts))
+  // With the card back to executing, the run's success now finishes the film.
+  const finishTurn = await h.agent.submit(graphEv({ type: 'run-success' }, '!c1', fc1))
+  check('the resumed run finishing moves the card to done', finishTurn.decision.action === 'finish' && h.store.load('!c1', fc1)?.status === 'done', JSON.stringify(finishTurn.decision))
   // An UNDECLARED node completion is ordinary progress (no review).
   const fc2 = seedFilm(h, '!c2', { ...instantiateCard(h.movie, 'a film', h.clock()), status: 'executing' })
   const progTurn = await h.agent.submit(graphEv({ type: 'node-complete', nodeId: '2', title: 'Script' }, '!c2', fc2))

@@ -644,9 +644,25 @@ export class PlanExecutor {
     if (mode === null) return // safety: mode must be set before executing.
 
     if (mode === 'step') {
-      // STEP mode suspends BEFORE each step (milestone), never per op.
+      // STEP mode suspends BEFORE each step (milestone), never per op — EXCEPT
+      // the FIRST step, which runs immediately. The host already answered
+      // "step" (or the room policy is 'step'), so gating step 1 again is a
+      // redundant confirmation; we run it, then pause for approval before every
+      // later step.
       if (record.stepIndex >= record.steps.length) {
         await this.finalize(roomId, filmId, record)
+        return
+      }
+      if (record.stepIndex === 0) {
+        const ok = await this.runStep(roomId, filmId, record, 0)
+        const fresh = this.deps.memory.readPlan(roomId, filmId) ?? record
+        // A failed step halts the plan; an `ask` step re-suspends on its own
+        // gate; a `/stop` mid-run leaves it suspended. In every case stop here.
+        if (!ok || fresh.state !== 'active') return
+        fresh.stepIndex += 1
+        fresh.updatedAt = Date.now()
+        this.deps.memory.writePlan(roomId, filmId, fresh)
+        await this.advance(roomId, filmId)
         return
       }
       await this.openStepGate(roomId, filmId, record)

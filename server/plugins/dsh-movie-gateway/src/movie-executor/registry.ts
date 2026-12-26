@@ -256,6 +256,16 @@ export interface NodeHandlerContext {
   echoFanoutItem?:
     | ((item: { bytes: Uint8Array; filename: string; mime: string }, index: number) => Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>)
     | undefined
+  /**
+   * Real montage assembly: resolve a media artifact reference (the
+   * workspace-relative `artifacts/<file>` path a persisted clip echo returns)
+   * to an ABSOLUTE local file path ffmpeg can read, or `null` when the
+   * reference is not a workspace artifact (a remote URL / mxc the assembler
+   * handles on its own). Bound by the runner to the room store's
+   * {@link WorkspaceStore#artifactPath}; absent without a room/store (offline
+   * verification), so `MediaConcat` degrades to its placeholder.
+   */
+  resolveLocalFile?: ((artifact: string) => string | null) | undefined
 }
 
 /** One node execution result: the ordered output slot artifacts. */
@@ -304,6 +314,19 @@ export interface NodeHandlerOutput {
    * degrade to a summary for the executed frame and the legacy batch walk.
    */
   fanout?: ReadonlyArray<NodeFanoutItem> | undefined
+  /**
+   * Human progress echo (Phase-10): override the default `[classType] artifact`
+   * room echo for this node's executed output.
+   *  - `false` → post NOTHING (internal plumbing whose content is already
+   *    announced elsewhere — e.g. a `Cache` checkpoint replaying cards, or the
+   *    terminal `SaveOutput` whose film already posted as a playable gadget).
+   *    This is what silences the incomprehensible `[Cache] [cache 3 card(s)…]`
+   *    and `[SaveOutput] [concat …]` machine-tag chatter.
+   *  - `{ key, args }` → post the localized human line `t(locale, key, …args)`
+   *    (via the notifier's `echoHuman`) instead of the machine framing.
+   *  - absent → keep the historical `echoArtifact` behavior.
+   */
+  echo?: { key: string; args?: readonly (string | number)[] } | false | undefined
 }
 
 /** One fan-out item produced by a batch generator (frame or character view). */

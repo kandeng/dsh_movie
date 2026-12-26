@@ -36,6 +36,7 @@
 import { FUNCTIONAL_NODES, MEDIA_SLOT_TYPES, PROMPT_TAG, REF_SLOT_TYPE, expandStylePick, isStyleAxis, parseStylePick, slotCompatible, type AxisText, type CacheCard, type CachePiece, type MovieNodeSchema, type StyleAxis } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { ModelUnavailableError } from '../errors.ts'
+import { assembleMontage } from '../media-concat.ts'
 import {
   registerNodeHandlers,
   type NodeFanoutItem,
@@ -594,7 +595,26 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
       }
       if (schema.classType === 'MediaConcat') {
         const present = parts.filter((part): boolean => part !== undefined && part !== null && part !== '')
-        const artifact = `[concat ${String(present.length)} media part(s)] ${present.map((part): string => display(part)).join(' + ')}`
+        const refs = present.map((part): string => display(part))
+        // Real montage: ffmpeg-concat the resolved clip files into ONE mp4. The
+        // bytes ride the P8-M3 echo path (the runner persists `6-montage.mp4`
+        // and posts the playable gadget), so the chatroom gets a single film
+        // instead of a canned `[concat N part(s)]` placeholder.
+        const assembled = await assembleMontage(refs, ctx.resolveLocalFile, 'montage.mp4', ctx.signal)
+        if (assembled !== undefined) {
+          return {
+            outputs: [assembled.filename],
+            artifact: `Assembled ${String(refs.length)} clip(s) into the final film`,
+            media: 'concat',
+            modality: 'video',
+            bytes: assembled.bytes,
+            filename: assembled.filename,
+            mime: assembled.mime,
+          }
+        }
+        // Nothing resolvable locally (offline / no room / ffmpeg absent): keep
+        // the placeholder so the run still terminates with a human note.
+        const artifact = `[concat ${String(present.length)} media part(s)] ${refs.join(' + ')}`
         return { outputs: [artifact], artifact, media: 'canned' }
       }
       // SaveOutput: terminal passthrough — the linked artifact is the run output.
@@ -613,6 +633,11 @@ function combinerHandler(schema: MovieNodeSchema): NodeHandler {
         artifact,
         media: 'canned',
         ...(modality === undefined ? {} : { modality }),
+        // Human echo: SaveOutput is a terminal PASSTHROUGH — its artifact is the
+        // upstream output already posted by its producer (the assembled film
+        // rides a playable video gadget), so re-echoing it as `[SaveOutput] <ref>`
+        // is redundant machine noise. Post nothing.
+        echo: false,
       }
     },
   }
@@ -732,7 +757,10 @@ function runCache(ctx: NodeHandlerContext): NodeHandlerOutput {
   // resolveSlotValues splices it into the consumer's ordered value list.
   const replay = cards.flatMap((card): string[] => card.pieces.map((piece): string => piece.artifact))
   const artifact = `[cache ${String(cards.length)} card(s), ${String(replay.length)} item(s)]`
-  return { outputs: [replay], artifact, media: 'canned' }
+  // Human echo: a Cache is an INTERNAL checkpoint — the frames/clips it stores
+  // were already posted by their producing nodes, so its per-firing machine tag
+  // (`[Cache] [cache N card(s), M item(s)]`) is redundant noise. Post nothing.
+  return { outputs: [replay], artifact, media: 'canned', echo: false }
 }
 
 /**

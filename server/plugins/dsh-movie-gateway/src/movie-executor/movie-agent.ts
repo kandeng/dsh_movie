@@ -299,6 +299,7 @@ export type AgentDecision =
   | { action: 'card-info'; topic: string }
   | { action: 'confirm-brief' }
   | { action: 'review-approve' }
+  | { action: 'review-resume' }
   | { action: 'ask-choice'; questionId: string; options: string[]; outline: boolean; reason: string }
   | { action: 'ask-contrast'; questionId: string; options: [string, string] }
   | { action: 'ask-open'; questionId: string; reason: string }
@@ -311,6 +312,7 @@ export type AgentDecision =
   | { action: 'run-error'; message: string }
   | { action: 'replan-exhausted'; message: string }
   | { action: 'finish' }
+  | { action: 'run-success-held' }
   | { action: 'heartbeat' }
   | { action: 'nudge' }
   | { action: 'force-commit' }
@@ -473,8 +475,11 @@ function mapAction(card: BeliefCard, action: ClarifyAction, now: number): AgentE
  * ask-choice / ask-contrast / ask-open / decline / silent). Graph source: (3) a
  * node completing at a DECLARED checkpoint -> review ASK; (4) node-error ->
  * review; (5) run-error -> bounded autonomous replan (reopen to THINKING) or
- * escalate once the cap is hit; (6) run-success -> finish (unless a review is
- * open); (7) progress -> heartbeat clock. Timer source: (8) heartbeat; (9) the
+ * escalate once the cap is hit; (6) run-success -> finish, UNLESS a review is
+ * open, in which case the completion is RECORDED + surfaced (run-success-held,
+ * never swallowed) and the review kept; approving a review resumes a LIVE
+ * mid-run checkpoint back to executing (review-resume) or finishes a review
+ * whose run already succeeded/failed; (7) progress -> heartbeat clock. Timer source: (8) heartbeat; (9) the
  * silence nudge ladder (nudge, then force-commit).
  * @param input - the event + coupled state + (message) verdict.
  * @returns the decision and the next durable card.
@@ -549,7 +554,16 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
     if (card.status === 'review') {
       const verdict = input.verdict
       if (verdict?.kind === 'approve') {
-        return { decision: { action: 'review-approve' }, card: { ...card, status: 'done', pendingReview: '', pendingAsk: '', updatedAt: now } }
+        // A review whose run already SUCCEEDED (a held run-success) or FAILED
+        // (a node-error / replan-exhausted review) resolves to DONE on approve.
+        // A review opened at a LIVE mid-run checkpoint instead returns the card
+        // to EXECUTING so the pipeline continues and its eventual run-success
+        // finishes the film — the checkpoint transition OUT of review that the
+        // old fold-in lacked (it always finished, stranding a live run).
+        if (card.runSucceeded === true || card.lastFailure !== undefined) {
+          return { decision: { action: 'review-approve' }, card: { ...card, status: 'done', pendingReview: '', pendingAsk: '', runSucceeded: false, updatedAt: now } }
+        }
+        return { decision: { action: 'review-resume' }, card: { ...card, status: 'executing', pendingReview: '', pendingAsk: '', lastProgressAt: now, lastNudgeAt: now, updatedAt: now } }
       }
       if (verdict?.kind === 'reject') {
         const schema = input.schema
@@ -558,6 +572,7 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
           status: 'clarifying',
           pendingReview: '',
           pendingAsk: '',
+          runSucceeded: false,
           lastScore: schema === null ? card.lastScore : confusionScore(card, schema),
           nudges: 0,
           updatedAt: now,
@@ -637,11 +652,15 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
       return { decision: { action: 'progress' }, card: next }
     }
 
-    // run-success: keep an open checkpoint review; otherwise finish.
+    // run-success while a review is open: DON'T swallow it. Record the
+    // completion (runSucceeded) and surface that the film finished rendering,
+    // but keep the review so the user still owes the checkpoint a verdict — an
+    // approve then resolves straight to DONE (see Rule 1b).
     if (card.status === 'review' || card.pendingReview !== '') {
-      return { decision: { action: 'silent' }, card: { ...card, lastProgressAt: now, updatedAt: now } }
+      const held: BeliefCard = { ...card, runSucceeded: true, lastProgressAt: now, updatedAt: now }
+      return { decision: { action: 'run-success-held' }, card: held }
     }
-    const done: BeliefCard = { ...card, status: 'done', pendingReview: '', pendingAsk: '', lastProgressAt: now, updatedAt: now }
+    const done: BeliefCard = { ...card, status: 'done', pendingReview: '', pendingAsk: '', runSucceeded: false, lastProgressAt: now, updatedAt: now }
     return { decision: { action: 'finish' }, card: done }
   }
 
@@ -1237,6 +1256,12 @@ export class MovieAgent {
         if (card !== null) this.save(roomId, filmId, card)
         await this.sayWithIntent(roomId, filmId, card, locale, render.renderDone(locale))
         return this.transition(roomId, filmId, 'finish', card)
+      case 'review-resume':
+        // A LIVE mid-run checkpoint was approved: the card leaves review and the
+        // pipeline continues (its eventual run-success finishes the film).
+        if (card !== null) this.save(roomId, filmId, card)
+        await this.say(roomId, t(locale, 'Checkpoint approved — continuing the render.'))
+        return this.transition(roomId, filmId, 'review-resume', card)
       case 'ask-choice': {
         if (card !== null) this.save(roomId, filmId, card)
         bump(agentMetrics.asks, 'ask-choice')
@@ -1289,6 +1314,12 @@ export class MovieAgent {
         await this.say(roomId, render.renderRunError(decision.message, locale))
         return this.transition(roomId, filmId, 'replan-exhausted', card)
       }
+      case 'run-success-held':
+        // The run finished while a checkpoint review was open: surface the
+        // completion (never swallow it) but keep the review for the verdict.
+        if (card !== null) this.save(roomId, filmId, card)
+        await this.say(roomId, t(locale, 'Your film finished rendering while we were at the checkpoint — reply "approve" to wrap up, or tell me what to change.'))
+        return this.transition(roomId, filmId, 'run-success-held', card)
       case 'finish':
         if (card !== null) this.save(roomId, filmId, card)
         await this.sayWithIntent(roomId, filmId, card, locale, render.renderDone(locale))

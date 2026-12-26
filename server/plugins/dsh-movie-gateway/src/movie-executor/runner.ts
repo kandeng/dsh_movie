@@ -121,6 +121,15 @@ export interface CacheCardStore {
    * plain append (first-run behavior is identical).
    */
   replaceCacheCardsBySource?(roomId: string, nodeId: string, sourceName: string, arrivals: CacheArrival[]): CacheCard[]
+  /**
+   * Real montage assembly: resolve a room-relative artifact path
+   * (`artifacts/<file>`) to its ABSOLUTE on-disk path, or `null` when the shape
+   * is wrong / the file is missing (zip-slip guarded). OPTIONAL: the concrete
+   * {@link WorkspaceStore} satisfies it structurally; offline test stores omit
+   * it, so `MediaConcat` then degrades to its placeholder. Bound into
+   * `NodeHandlerContext.resolveLocalFile` for the ffmpeg concat assembler.
+   */
+  artifactPath?(roomId: string, relPath: string): string | null
 }
 
 /** Everything the runner needs to schedule and drive one prompt job. */
@@ -269,6 +278,8 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
             let output: Record<string, unknown>
             /** Phase 8 P8-M3: true once real media bytes were posted into the room. */
             let mediaPosted = false
+            /** Phase-10: the handler's human-echo hint (`false` = post nothing). */
+            let echoHint: { key: string; args?: readonly (string | number)[] } | false | undefined
             const handler: NodeHandler | undefined = handlerFor(currentType)
             if (handler !== undefined) {
               // D4 family dispatch: the registered adapter resolves upstream
@@ -305,6 +316,11 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                     }),
                   },
                 } : {}),
+                // Real montage assembly: map a persisted clip's workspace-relative
+                // artifact to its absolute file path for the ffmpeg concat seam.
+                ...(cacheEnabled && cacheStore.artifactPath !== undefined ? {
+                  resolveLocalFile: (artifact: string): string | null => cacheStore.artifactPath!(cacheRoom as string, artifact),
+                } : {}),
                 nodeTitle: (sourceId: string): string => {
                   const sourceNode = graph[sourceId]
                   const title = sourceNode?._meta?.title
@@ -332,6 +348,7 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
                     }),
               }
               const result = await handler.run(ctx)
+              echoHint = result.echo
               outputsByNode.set(id, result.outputs)
               // Passthrough nodes (SaveOutput) inherit the upstream artifact's
               // modality so both runners stamp the same executed frame.
@@ -396,10 +413,15 @@ export function startPromptJob(deps: RunPromptDeps, graph: PromptGraph, order: r
             // ComfyUI `/prompt` path), so it never breaks offline verification.
             // P8-M3: real media bytes were already posted by echoMediaFile — no
             // duplicate text echo for those nodes.
-            if (!mediaPosted && deps.notifier !== undefined && deps.roomId !== undefined && deps.roomId !== '') {
-              const echoModality = modalityOf(currentType)
-              const kind: EchoKind = echoModality === 'text' || output['media'] === false || output['media'] === 'llm' ? 'text' : 'media'
-              await deps.notifier.echoArtifact(deps.roomId, currentType, String(output['artifact'] ?? ''), kind)
+            if (!mediaPosted && echoHint !== false && deps.notifier !== undefined && deps.roomId !== undefined && deps.roomId !== '') {
+              if (echoHint !== undefined) {
+                // Human progress echo: a localized line, no machine framing.
+                await deps.notifier.echoHuman(deps.roomId, echoHint.key, ...(echoHint.args ?? []))
+              } else {
+                const echoModality = modalityOf(currentType)
+                const kind: EchoKind = echoModality === 'text' || output['media'] === false || output['media'] === 'llm' ? 'text' : 'media'
+                await deps.notifier.echoArtifact(deps.roomId, currentType, String(output['artifact'] ?? ''), kind)
+              }
             }
           }
           deps.broadcast([

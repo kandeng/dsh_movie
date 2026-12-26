@@ -28,6 +28,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { MODEL_UNAVAILABLE_NOTICE } from './model-catalog.ts'
+import { t } from './bot-i18n.ts'
 import { txnNarrationBody } from '@dsh-movie/protocol'
 
 const execFileAsync = promisify(execFile)
@@ -175,6 +176,18 @@ export interface RoomNotifier {
    */
   echoArtifact(roomId: string, classType: string, artifact: string, kind: EchoKind): Promise<void>
   /**
+   * Post a HUMAN, localized progress line into the room (Phase-10). Unlike
+   * {@link echoArtifact} this carries NO `[classType]` machine framing and NO
+   * raw artifact reference — the caller supplies a canonical English `key`
+   * (localized through the room's bot locale via the injected `localeOf`) and
+   * its positional `{0}`/`{1}` args. Used for the friendly node-progress
+   * messages that replace the incomprehensible machine-tag echoes.
+   * @param roomId - the room to post into (empty → log-only degrade).
+   * @param key - the canonical English source text (the i18n key).
+   * @param args - values for the key's positional placeholders.
+   */
+  echoHuman(roomId: string, key: string, ...args: (string | number)[]): Promise<void>
+  /**
    * Phase 8 P8-M3: echo real generated media bytes into the room — upload to
    * Matrix (when the poster supports media) and persist a local copy under the
    * room's `artifacts/` directory (when a writer is injected).
@@ -253,9 +266,12 @@ export interface RoomNotifier {
  * @param frameStamp - optional df20 sink: invoked when a fanout frame echo is
  * anchored to a Matrix `event_id`, so the host can persist the event_id -> index
  * map. Absent in the isolated verifier (frames then cannot be quote-anchored).
+ * @param localeOf - optional Phase-10 resolver mapping a room to its bot locale
+ * (client `Locale` id) so {@link RoomNotifier.echoHuman} and the video-gadget
+ * body post localized human lines. Absent → English (the identity catalog).
  * @returns the notifier; every post degrades to a log line without a poster/room.
  */
-export function createRoomNotifier(poster: RoomPoster | undefined, logger: NotifierLogger, artifactWriter?: ArtifactWriter, frameStamp?: FrameStampSink): RoomNotifier {
+export function createRoomNotifier(poster: RoomPoster | undefined, logger: NotifierLogger, artifactWriter?: ArtifactWriter, frameStamp?: FrameStampSink, localeOf?: (roomId: string) => string | undefined): RoomNotifier {
   /** Post one body into a room, degrading to a log line when there is nowhere to speak. */
   async function post(roomId: string, body: string, what: string, options?: PostTextOptions): Promise<void> {
     if (poster === undefined || roomId === '') {
@@ -300,7 +316,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
   }
 
   /** One Matrix echo: ffmpeg poster + duration, then the rich room event. */
-  async function postVideoEcho(roomId: string, classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): Promise<void> {
+  async function postVideoEcho(roomId: string, _classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): Promise<void> {
     if (poster?.postVideoRef === undefined) {
       // Poster without rich-event support: keep the legacy media message.
       if (poster?.postMedia !== undefined) {
@@ -313,7 +329,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     const megabytes = (bytes.byteLength / (1024 * 1024)).toFixed(1)
     const posted = await poster.postVideoRef(roomId, {
       workspace: relPath,
-      body: `[${classType}] ${filename} (${megabytes} MB) — clip stored in the room workspace`,
+      body: t(localeOf?.(roomId), 'Video ready — {0} ({1} MB), saved in the room.', filename, megabytes),
       filename,
       mime,
       size: bytes.byteLength,
@@ -395,6 +411,10 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
       if (artifact === '') return
       const body = kind === 'media' ? `[${classType}] ${artifact}` : artifact
       await post(roomId, body, 'artifact echo (D8)')
+    },
+    async echoHuman(roomId: string, key: string, ...args: (string | number)[]): Promise<void> {
+      if (key === '') return
+      await post(roomId, t(localeOf?.(roomId), key, ...args), 'human progress echo')
     },
     async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined> {
       if (roomId === '') return undefined

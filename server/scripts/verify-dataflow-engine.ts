@@ -57,6 +57,12 @@ const AVAILABILITY: ModelAvailability = { for: (): 'available' => 'available' }
 
 const BUDGETS: RunBudgets = { maxTokens: 1000, maxModelCallsPerNode: 10, wallClockMs: 5000 }
 
+// Real montage assembly: the canned seams hand `MediaConcat` fake `https://…`
+// clip refs with no local files and no ffmpeg, so the assembler degrades to its
+// placeholder. Bound the per-clip download timeout so those dead refs fast-fail
+// instead of hanging on the sandbox proxy and tripping the 5s watchdog.
+process.env['DSH_CONCAT_DOWNLOAD_TIMEOUT_MS'] = '250'
+
 /** Event recorder standing in for the df07 Leg B mapper. */
 interface Recorder extends DataflowEventSink {
   executing: string[]
@@ -2109,7 +2115,9 @@ async function main(): Promise<void> {
   // PromptGraph, topo-sorts under the guarded sort, and runs end-to-end on canned
   // seams — the two TextGenerator legs each make ONE model call, Storyboard fans
   // the numbered shot plan into N frames, VideoGenerator renders one clip per
-  // fanned frame, and the single-slot MediaConcat/SaveOutput fire once per clip.
+  // fanned frame, and MediaConcat ACCUMULATES the clips across its per-clip
+  // firings then assembles them ONCE at the engine's quiescence flush, so the
+  // single-slot SaveOutput fires exactly once with the montage.
   // df19: the two Cache checkpoints (`Frame cache` node 8, `Clip cache` node 9)
   // record every item as a card WITHOUT duplicating the downstream deliveries —
   // a single-link Cache fed by a streaming fan-out fires per item and must
@@ -2170,7 +2178,12 @@ async function main(): Promise<void> {
     check('T48 exactly two model calls fired (script + shot-plan legs)', textCalls === 2, `textCalls=${String(textCalls)}`)
     check('T48 Storyboard fanned the 3-line shot plan into 3 frames', imageCalls === 3, `imageCalls=${String(imageCalls)}`)
     check('T48 VideoGenerator rendered one clip per frame (3)', videoCalls === 3, `videoCalls=${String(videoCalls)}`)
-    check('T48 the single-slot SaveOutput fired once per clip (3)', recorder.executed.filter((node): boolean => node === '7').length === 3, JSON.stringify(recorder.executed))
+    // Real montage: MediaConcat accumulates the 3 clip references across its
+    // per-clip firings (emitting nothing), then the quiescence flush assembles
+    // them and emits ONCE — so SaveOutput fires exactly once with the montage,
+    // not once per clip. (No ffmpeg/local files on the canned seams → the
+    // assembler degrades to its human placeholder, but the single-fire shape holds.)
+    check('T48 SaveOutput fired ONCE with the assembled montage (not per clip)', recorder.executed.filter((node): boolean => node === '7').length === 1, JSON.stringify(recorder.executed))
     // The clip-irrelevance regression lock: EVERY VideoGenerator firing must
     // see its shot-plan line as the prompt and its storyboard frame as the
     // image reference (the fan-out bundle's per-piece REF routing). An empty

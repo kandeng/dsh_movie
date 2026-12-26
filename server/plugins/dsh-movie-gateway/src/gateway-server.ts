@@ -684,7 +684,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   // Degrades safely: no matrixChat → log-only notices.
   const notifier = createRoomNotifier(matrixChat, logger, workflowStore, (roomId, record) => {
     workflowStore.recordPostedFrame(roomId, { ...record, filmId: filmStore.activeFilm(roomId) ?? undefined })
-  })
+  }, (roomId) => memory?.getState(roomId).locale ?? 'en')
   // Slice 3: the plan/todo execution engine (host-gated multi-step plans). It
   // reuses the shared ACT pipeline for `edit` steps and `admitPromptRun` for
   // `run` steps, and owns its OWN per-room queue so gate answers (which arrive

@@ -252,6 +252,16 @@ export interface NodeCore {
   readonly fireOnAny?: boolean | undefined
   /** Run one firing. Must reject (never hang) on malformed token shape. */
   invoke(input: CoreInput, binding: CoreBinding, seams: CoreSeams): Promise<CoreResult>
+  /**
+   * Real montage assembly: a FINAL pass invoked ONCE per node at engine
+   * quiescence (every queue drained, nothing in flight, no failure/budget/
+   * abort). A stateful core (MediaConcat) accumulates its per-firing inputs
+   * during `invoke` — which emits nothing — then assembles + emits the result
+   * here so the downstream SaveOutput still fires on the re-entered loop.
+   * Absent for stateless cores; returning `undefined` emits nothing (no-op).
+   * Must resolve (never hang) — the engine awaits it inline at the idle point.
+   */
+  flush?(binding: CoreBinding, seams: CoreSeams): Promise<CoreResult | undefined>
 }
 
 /* -------------------------------------------------------------------------- */

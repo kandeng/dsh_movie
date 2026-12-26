@@ -42,6 +42,7 @@ import {
   type NodeHandlerContext,
   type NodeHandlerOutput,
 } from '../registry.ts'
+import { assembleMontage } from '../media-concat.ts'
 import type { EchoKind, RoomNotifier } from '../room-notifier.ts'
 import type { CacheCardStore, ControlVerdictResolver, SkillExecutor, SkillResolver } from '../runner.ts'
 import type { SubroutineResolver, SubroutineRunner } from '../subroutine.ts'
@@ -360,6 +361,84 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
   }
 
   /**
+   * Real montage (MediaConcat): a STATEFUL core that accumulates every clip
+   * reference it receives across its per-firing invokes, then assembles them
+   * into ONE mp4 at the engine's quiescence flush.
+   *
+   * In the main pipeline the clip Cache replays one token per card, so
+   * MediaConcat fires once per clip — each `invoke` collects a single reference
+   * and emits NOTHING (no `[concat 1 part(s)]` spam); the `flush` then concats
+   * the full ordered set, room-posts the assembled film (persisting
+   * `<nodeId>-montage.mp4` plus the playable gadget) and emits its uri to
+   * SaveOutput. The regen montage-refresh graph fires MediaConcat ONCE with all
+   * clips, which the same accumulate-then-flush handles uniformly.
+   */
+  function makeConcatCore(nodeId: string): NodeCore {
+    const collected: string[] = []
+    const seen = new Set<string>()
+    const resolveLocal =
+      cacheEnabled && (cacheStore as CacheCardStore).artifactPath !== undefined
+        ? (ref: string): string | null => (cacheStore as CacheCardStore).artifactPath!(roomId as string, ref)
+        : undefined
+
+    return {
+      usesModel: false,
+      usesTool: false,
+      async invoke(input: CoreInput): Promise<CoreResult> {
+        // Accumulate this firing's clip references (ordered, de-duplicated).
+        for (const token of input.tokens) {
+          for (const piece of token.pieces) {
+            const ref = piece.artifact
+            if (typeof ref !== 'string' || ref === '' || seen.has(ref)) continue
+            seen.add(ref)
+            collected.push(ref)
+          }
+        }
+        // The assembled film is produced ONCE at flush, so a per-clip firing
+        // emits nothing and the chatroom stays quiet until the montage is ready.
+        return { emissions: [], artifact: `Collected ${collected.length} clip(s) for the montage`, media: false }
+      },
+      async flush(binding: CoreBinding): Promise<CoreResult | undefined> {
+        if (collected.length === 0) return undefined
+        const assembled = await assembleMontage(collected, resolveLocal, 'montage.mp4', binding.signal)
+        if (assembled === undefined) {
+          // No resolvable clip files / no ffmpeg: emit a human note so SaveOutput
+          // still terminates (never hang, never expose a canned machine tag).
+          const note = `Could not assemble the ${collected.length} clip(s) into a film (ffmpeg or the local clip files are unavailable)`
+          deps.log?.(`[montage] ${note}\n`)
+          return {
+            emissions: [{ slot: 0, pieces: [{ artifact: note, type: 'VIDEO' }] }],
+            artifact: note,
+            media: 'canned',
+            outputs: [note],
+            modality: 'video',
+          }
+        }
+        // Room-post the assembled film: persist `<nodeId>-montage.mp4` into the
+        // room workspace and queue the playable video gadget (P8-M3 fail-closed).
+        let artifact = assembled.filename
+        let contentRef: Record<string, unknown> | undefined
+        if (roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
+          const posted = await notifier.echoMediaFile(roomId, 'MediaConcat', nodeId, assembled.bytes, assembled.filename, assembled.mime)
+          if (posted === undefined || posted.path === undefined) {
+            throw new Error('MediaConcat: the assembled film was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted montage')
+          }
+          artifact = posted.uri ?? posted.path
+          contentRef = { origin: 'generated', uri: artifact, mime: assembled.mime, name: assembled.filename }
+        }
+        return {
+          emissions: [{ slot: 0, pieces: [{ artifact, type: 'VIDEO' }] }],
+          artifact: `Assembled ${collected.length} clip(s) into the final film`,
+          media: 'concat',
+          outputs: [artifact],
+          modality: 'video',
+          ...(contentRef === undefined ? {} : { contentRef }),
+        }
+      },
+    }
+  }
+
+  /**
    * df17b: the Import node's core. It resolves a compiled subroutine by name
    * (from the room workspace / catalog via the injected resolver), then runs it
    * on a NESTED token engine through the injected runner — binding this
@@ -451,6 +530,10 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
     // df14b: the Loop is a stateful orchestrator — bypass the shared stateless
     // adapter handler and build a per-node core holding its iteration state.
     if (classType === 'Loop') return makeLoopCore(spec)
+    // Real montage: MediaConcat is a stateful accumulator — bypass the shared
+    // stateless combiner handler and build a per-node core that collects clips
+    // across firings and assembles them at the engine's quiescence flush.
+    if (classType === 'MediaConcat') return makeConcatCore(nodeId)
     // df17b: the Import node calls a compiled subroutine on a nested engine —
     // no registered adapter, so build a dedicated core closing over the seams.
     if (classType === 'Import') return makeImportCore(spec)
@@ -537,6 +620,14 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                     return store.replaceCacheCardsBySource(roomId as string, nodeId, sourceName, arrivals)
                   },
                 },
+              }
+            : {}),
+          // Real montage assembly: map a persisted clip's workspace-relative
+          // artifact to its absolute file path for the ffmpeg concat seam.
+          ...(cacheEnabled && (cacheStore as CacheCardStore).artifactPath !== undefined
+            ? {
+                resolveLocalFile: (artifact: string): string | null =>
+                  (cacheStore as CacheCardStore).artifactPath!(roomId as string, artifact),
               }
             : {}),
           nodeTitle: (sourceId: string): string => {
@@ -732,9 +823,14 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         // artifact's modality (the handler stamps it); every other node keeps
         // its own schema modality.
         const frameModality = result.modality ?? modality
-        if (!mediaPosted && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
-          const kind: EchoKind = frameModality === 'text' || legacyText || result.media === 'llm' ? 'text' : 'media'
-          await notifier.echoArtifact(roomId, classType, String(artifact), kind)
+        if (!mediaPosted && result.echo !== false && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
+          if (result.echo !== undefined) {
+            // Human progress echo: a localized line, no machine framing.
+            await notifier.echoHuman(roomId, result.echo.key, ...(result.echo.args ?? []))
+          } else {
+            const kind: EchoKind = frameModality === 'text' || legacyText || result.media === 'llm' ? 'text' : 'media'
+            await notifier.echoArtifact(roomId, classType, String(artifact), kind)
+          }
         }
 
         /* -- step 5: assemble emissions + the executed-frame payload -------- */

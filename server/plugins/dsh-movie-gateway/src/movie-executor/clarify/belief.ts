@@ -103,6 +103,15 @@ export interface BeliefCard {
    */
   lastFailure?: { nodeLabel: string; message: string; at: number } | undefined
   /**
+   * Set when the graph `run-success` arrives WHILE a checkpoint review is open,
+   * so the completion is RECORDED instead of swallowed: the review stays open
+   * (the user still owes the checkpoint a verdict) but the card remembers the
+   * run finished, so an approve resolves straight to DONE rather than resuming
+   * a pipeline that is already complete. Optional and additive so older
+   * `clarify.json` cards stay loadable (absent = the run has not succeeded).
+   */
+  runSucceeded?: boolean | undefined
+  /**
    * Echo the selected outline back for confirmation before committing. Set by
    * the policy when a turn steers an already-outlined brief (an outline pick or
    * a restyle of a picked outline); cleared once the echo is posted. Optional

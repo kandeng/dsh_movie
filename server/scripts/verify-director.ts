@@ -442,6 +442,7 @@ async function run(): Promise<void> {
     const fakeNotifier: RoomNotifier = {
       notifyModelUnavailable: async () => {},
       echoArtifact: async () => {},
+      echoHuman: async () => {},
       echoMediaFile: async () => undefined,
       flushMediaEcho: async () => {},
       narrateTxn: async () => {},
@@ -477,19 +478,21 @@ async function run(): Promise<void> {
     check('auto mode ran both report steps', posts.some((p): boolean => p.body === 'first') && posts.some((p): boolean => p.body === 'second'))
     check('the plan finalized and cleared', executor.pendingGate(execRoom, film) === null && memory.readPlan(execRoom, film) === null)
 
-    // policy 'step' -> suspends before EACH step; restAuto flips the rest.
+    // policy 'step' -> runs step 1 immediately, then suspends before EACH later
+    // step; restAuto flips the remainder.
     const stepRoom = '!verify-step:localhost'
     posts.length = 0
-    await executor.startPlan(stepRoom, film, HOST, { goal: 'stepped', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }] }, 'step')
-    check('step policy suspends before step 1', executor.pendingGate(stepRoom, film) === 'awaiting-step')
-    check('the step approval @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('Step 1/2')))
+    await executor.startPlan(stepRoom, film, HOST, { goal: 'stepped', steps: [{ kind: 'report', param: 'one' }, { kind: 'report', param: 'two' }, { kind: 'report', param: 'three' }] }, 'step')
+    check('step policy ran step 1 immediately', posts.some((p): boolean => p.body === 'one') && !posts.some((p): boolean => p.body === 'two'))
+    check('step policy suspends before step 2', executor.pendingGate(stepRoom, film) === 'awaiting-step')
+    check('the step approval @-mentions the host', posts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('Step 2/3')))
     posts.length = 0
     await executor.onGateDecision(stepRoom, film, HOST, { action: 'approve' })
-    check('approving ran step 1 only', posts.some((p): boolean => p.body === 'one') && !posts.some((p): boolean => p.body === 'two'))
-    check('step mode re-suspends before step 2', executor.pendingGate(stepRoom, film) === 'awaiting-step')
+    check('approving ran step 2 only', posts.some((p): boolean => p.body === 'two') && !posts.some((p): boolean => p.body === 'three'))
+    check('step mode re-suspends before step 3', executor.pendingGate(stepRoom, film) === 'awaiting-step')
     posts.length = 0
     await executor.onGateDecision(stepRoom, film, HOST, { action: 'approve', restAuto: true })
-    check('restAuto ran the remaining step and finalized', posts.some((p): boolean => p.body === 'two') && memory.readPlan(stepRoom, film) === null)
+    check('restAuto ran the remaining step and finalized', posts.some((p): boolean => p.body === 'three') && memory.readPlan(stepRoom, film) === null)
 
     // veto cancels the plan.
     const vetoRoom = '!verify-veto:localhost'
