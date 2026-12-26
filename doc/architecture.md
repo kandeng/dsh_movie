@@ -419,4 +419,150 @@ Graph construction flows through a **typed `WorkflowGraphBuilder` facade** — O
 
 All new types stay **server-local** — no `protocol/` edits — sidestepping the Vite `/@fs` stale-module pitfall (§3 contract-as-code). Verification is offline-first: `verify-builder.ts`, `verify-controller.ts`, and extended `verify-director.ts` drive synthetic events against a fake notifier/store; live end-to-end still requires Synapse + ComfyUI.
 
+## 11. The unified movie agent: conversation, belief, and the four modes (Phase 10)
+
+Phase 9 (§10) built a conversation controller, and an earlier effort built a separate belief-card "clarify" controller, and the original director was a third path. They were switched on and off by environment flags and slowly drifted apart. Phase 10 folds all three into **one per-room agent** — the *MovieAgent* — that behaves like a filmmaking version of a coding agent: it takes a vague idea, thinks about it privately, asks the user only what it must, and then runs the plan. This section describes how it holds a conversation, how it keeps track of what it believes the user wants, how it decides what to do next, and how the prompt it sends to the model is assembled from reusable pieces.
+
+### 11.1 The four modes
+
+At any moment the agent is in exactly one of four modes. They are not a separate piece of state that can get out of sync — they are **read directly off the one durable belief card** (§11.2) plus any live approval gate, so the mode always tells the truth:
+
+- **IDLE** — there is no card yet, or the last idea is finished or was declined. The agent is waiting for a new goal or a reply.
+- **THINKING** — a card exists and there is *no* open question on the table. The agent is privately working: figuring out what is still uncertain, re-scoring, deciding whether to ask, draft, or run.
+- **TALKING** — a card exists and the agent *has asked something* and is waiting for the user's answer.
+- **EXECUTING** — the idea has been committed and a plan is running, under review, or waiting at a host approval gate.
+
+```mermaid
+graph LR
+    IDLE --> THINKING
+    THINKING --> TALKING
+    TALKING --> THINKING
+    THINKING --> EXECUTING
+    EXECUTING --> THINKING
+    EXECUTING --> IDLE
+```
+
+A useful way to hold this: the four **modes** describe *where the agent is*, and each turn also produces one small **decision** — stay silent, answer, ask, or act. The decision is what actually causes a message to be posted or a plan to start; the mode is the bigger picture those decisions move through. THINKING→TALKING is an "ask", a review verdict is an "answer", EXECUTING is an "act", and most idle chatter is simply "stay silent".
+
+### 11.2 The belief card: what the agent thinks the user wants
+
+The heart of the agent is a single per-room, per-film **belief card**. Think of it as the agent's private notebook about the current idea. It holds the user's original goal, the story text, any hard constraints ("no dialogue", "vertical video"), the outline candidates it drafted, and — most importantly — one **uncertainty score per question axis**.
+
+Each axis (for a film: *story*, *visual style*, *number of shots*) starts uncertain and, as the user answers, becomes confident. An axis the user answered explicitly is **locked**; an axis the agent filled in from a sensible default is marked **assumed**. This is the "belief dissolving" idea in plain terms: **a conversation is just the process of driving uncertainty down toward zero**, one answer at a time. When enough axes are resolved (past a threshold declared by the family), the card is ready to commit.
+
+The card is updated by **pure code, not by the model**. The model only proposes ("I think this message sets style = noir"); deterministic code disposes (it folds that into the axis, re-scores, and decides the next action). This is the same "LLM proposes, state disposes" guard from §10.1 and it is what keeps a stray bit of small talk from accidentally triggering a full render.
+
+### 11.3 The blackboard: one shared, honest snapshot
+
+The **blackboard** is a read-mostly snapshot of everything the agent currently knows about a film, gathered into one place so any part of the system (and later, other agents) can read the same picture. Its sections are:
+
+| Section | What it shows |
+|---|---|
+| intent | the goal, the family, and the card's status |
+| preferences | the committed answers, one per question (and whether the user or the agent supplied each) |
+| uncertainties | every still-open axis, worst-first — this is the "belief dissolving" view |
+| story | the story text, outline candidates, the user's pick, and open constraints |
+| assets | the artifacts the film has produced so far |
+| plan | the live step list, its mode, and where it is gated |
+| progress | a simple tally: how many steps are done / running / failed / pending |
+| lifecycle | an append-only history the blackboard itself owns: created, stopped, resumed |
+
+Two rules keep the blackboard trustworthy, and both are deliberate:
+
+1. **One writer.** Only the room's agent writes it. There is no multi-writer merge problem to solve — the same single-writer discipline as the graph (§5.2).
+2. **Projected, not copied.** Every section *except* lifecycle is a **projection** — it is recomputed from the component that truly owns the fact (the belief card, the plan record, the artifact index). The blackboard never stores its own copy of a fact someone else owns, so it can never drift out of sync. If the snapshot file is ever corrupt, it is simply rebuilt from the owners on the next turn.
+
+### 11.4 How a turn is classified, and how the mode is chosen
+
+When a message arrives the agent makes **exactly one small, bounded model call**, and that call is only ever a *classifier and extractor* — it never writes prose to the user and never builds a graph. The model returns a compact JSON verdict: a **kind** plus any values it spotted. The kinds are:
+
+- **goal** — a brand-new idea worth its own card.
+- **answer** — a reply to the question currently on the table.
+- **chatter** — small talk; the agent stays silent.
+- **approve / reject** — a yes/no to a proposal or a host gate.
+- **question** — the user is asking *us* something.
+- **revise** — change exactly one produced frame or clip ("make frame 2 night").
+- **discuss / apply** — the multi-turn refinement of one quoted item, covered in §12.
+
+Once the verdict is parsed (a malformed reply safely degrades to "chatter"), a **deterministic policy ladder** — not the model — picks the action: ask the most valuable open question, draft outline candidates, commit and run, or decline honestly. The chosen action is what moves the agent between the four modes. The model is used for three things only: reading a message into the belief card, drafting creative text (outlines, a restyled script), and giving a review verdict.
+
+```mermaid
+graph TB
+    Msg[Inbound message] --> Resolve[Resolve any quoted anchor]
+    Resolve --> Classify[One bounded model call: kind + values]
+    Classify --> Fold[Pure code folds verdict into the belief card]
+    Fold --> Ladder[Deterministic policy ladder]
+    Ladder --> Decision{Decision}
+    Decision -->|answer| Answer[Post a reply]
+    Decision -->|ask| Ask[Post one question]
+    Decision -->|act| Act[Commit and run the plan]
+    Decision -->|silent| Nothing[Do nothing]
+    Fold --> Board[Re-project the blackboard]
+```
+
+### 11.5 skill.md and the family template: how the prompt is built
+
+The prompt the agent sends to the model is **assembled from reusable pieces**, not hand-written per call. Three kinds of pieces come together:
+
+1. **The family schema (a `SKILL.md`-shaped markdown file).** Each kind of job has one file — `movie.md` for short films, `_universal.md` as the honest fallback for anything we cannot build yet. The file has two halves: a human-readable half (**classifier guidance** and **question phrasings**, e.g. "map 'cinematic' onto the realistic style"; "a hard requirement is a constraint, not an axis answer") and a machine-readable half (a fenced JSON block declaring the axes, their weights and costs, the ask/preview budget, the commit thresholds, and which plan template to instantiate). Adding a new kind of job is mostly writing a new markdown file, not new code.
+
+2. **Lenses (composable prompt regions).** A lens is a small, named reasoning move — extract belief, check for contradictions, read an open item against the current turn — that switches itself on depending on the card's state. The composer stacks the active lenses into a single prompt in a fixed **trust-graded order**:
+   - **Region A (trusted):** the role, the family guidance, the questionnaire axes, and the output contract.
+   - **Region B (trusted):** the current card state and the user's message.
+   - **Region C (untrusted, optional):** quoted craft material, admitted only when an active lens explicitly allows it.
+
+3. **Craft skills (`SKILL.md` bodies from the marketplace, §9).** A downloaded skill can *advise* a reasoning call, but only through a narrow, guarded binding, and only ever inside the quoted, capped, treated-as-untrusted Region C. A skill can suggest; it can never take over the authoritative belief path. This keeps third-party text from steering the agent's core decisions.
+
+The same family file's JSON block also names a **plan template**, so once a card commits, the template — pre-validated, correct-by-construction (§10.2) — expands into the actual steps. In short: *the family markdown is the questionnaire and the voice, the lenses are the reasoning moves, the skills are optional quoted advice, and the template is the executable plan.*
+
+## 12. A git-like conversation tree: quoting, branching, and knowing when to execute
+
+A phone chat is not really a straight line. A user replies to an old message, quotes one picture and keeps talking about it, forks off a side topic, then comes back. This section describes how we model that as a **tree** the way git models commits, how we find the right branch when the user quotes something from history, how we decide which branch a new message belongs to, and how we know a discussion is finished and it is time to act.
+
+### 12.1 Why a tree and not a flat log
+
+Today the room's conversation memory is a **flat, append-only log**: every inbound message, outbound reply, and execution marker is stamped with a time and appended in order. That is simple and it is enough for a single linear thread, but it cannot express "this message is a reply to *that* one from twenty messages ago". The good news is that we do not have to invent the parent link — **Matrix already carries it**: every reply/quote includes an `in_reply_to` event id pointing at the message it answers. That pointer is exactly a git-style parent reference, so the raw material for a tree is already in every message.
+
+### 12.2 Organizing the conversation as a tree
+
+The intended model mirrors git: each message is a **node** with a pointer to its **parent**. A message sent with no quote continues the current line; a message that quotes an older one **branches** off that older node. The main storyline is the trunk, and each quoted digression is a side branch that can be picked up, extended, and later merged back (its conclusion folded into the trunk's memory).
+
+```mermaid
+graph TB
+    A[goal: a short film at dusk] --> B[story + style answered]
+    B --> C[storyboard produced]
+    C --> D[quote frame 2: make it dusk]
+    D --> E[the sky should be warmer]
+    E --> F[also add a bird]
+    F --> G[apply it]
+    C --> H[unrelated: change the music]
+    G --> I[frame 2 regenerated]
+```
+
+In the diagram, D–E–F–G are a side branch hanging off the produced storyboard (C), refined over several messages, and G merges the result back. H is a different branch entirely and does not interfere.
+
+### 12.3 Finding the related branch when the user quotes a historic topic
+
+When a message arrives carrying a quote, we take its `in_reply_to` event id and **resolve it to an anchor**. The shipped example is the produced-frame case: as each storyboard frame is posted to the room, the agent records a small **stamp** — "this event id is frame #2" — in a per-room map. So when the user quotes that picture, resolving the event id tells the agent *exactly which item* the user means, with no guessing and no reliance on message order. The map is kept small and self-cleaning: re-posting the same item updates its stamp (latest event wins), and clearing the room clears the map.
+
+The general shape is the same for any historic topic: follow the quote's parent pointer to the node it references, and read that node's branch as the context for the new message. Frames and clips are the authoritative, fully-supported anchors today; anchoring to an arbitrary earlier *topic* is the natural extension of the same mechanism.
+
+### 12.4 Deciding which branch an incoming message belongs to
+
+For every message the agent applies a simple, ordered rule:
+
+1. **It quotes something** → resolve the anchor (§12.3) and treat the message as continuing *that* branch. If the anchor is a frame or clip, the message opens (or continues) a focused discussion about that one item.
+2. **It quotes nothing, but a discussion is already open** → treat the message as the next note on that same open branch. This is what lets a user refine across several messages without re-quoting every time.
+3. **Neither** → the message belongs to the trunk: read it as a new goal, an answer to the open question, chatter, and so on (§11.4).
+
+The classifier is told which situation it is in — the composed prompt surfaces the open item and its notes so far (§11.5, Region B) — so a note like "warmer sky" is read against the quoted frame instead of being mistaken for a brand-new idea. If a quote cannot be resolved (the event is unknown, or the map was cleared), the agent **fails safe**: it does not open a discussion and simply reads the message on the trunk.
+
+### 12.5 Knowing when the discussion ends and execution begins
+
+A discussion branch stays open while the user is *adding notes* (`discuss`). It ends when the user signals **intent to apply** in natural language — "apply it", "regenerate", "looks good, do it", "go ahead and change it". We deliberately chose a natural-language trigger over a button or a magic word, because a phone user should be able to say "do it" the way they would to a person.
+
+When that apply intent is recognized, the agent does not act on just the last message. It **distills the whole branch**: the buffered notes are reduced — by one small model call — into a single coherent instruction, resolving self-corrections so that **later notes win** ("make it dusk" then "actually keep it bright" ends up bright). If that distill call fails, the agent degrades to simply joining the notes rather than blocking. The distilled instruction is then turned into a normal regenerate step and run through the **same host approval gate** as any other plan (§11.1, EXECUTING), so nothing bypasses the single approval surface. Once it fires, the discussion buffer is cleared and the branch is closed.
+
+**Honest boundaries.** What is shipped today is the single-item case: quoting one produced frame or clip, refining it across messages, and applying it — with a bounded note buffer and the trunk as the authoritative line. The **full tree-aware log** (giving every memory entry a parent/thread id and assembling a branch's whole ancestry as context, so several items can be discussed in parallel) is the designed next step, not yet built. It is worth adopting only when parallel multi-item discussions become a real usage pattern; until then the flat log plus per-item anchors covers the stated scenario.
+
 
