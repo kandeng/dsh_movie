@@ -39,6 +39,8 @@
  */
 
 import type { MediaGeneration, MediaProvider } from './media-provider.ts'
+import { imageRefs } from './comfy-provider.ts'
+import { refToDataUri, type MxcDownloader } from './media-refs.ts'
 import { preferredModelFor } from './model-defaults.ts'
 import { resolveProviderConnection } from './provider-registry.ts'
 
@@ -184,9 +186,14 @@ const WAN_RESOLUTIONS = new Set(['480P', '720P'])
  * Create the Bailian "Happyhorse" video provider.
  * @param config - the resolved video-model config (from {@link videoConfigFromEnv}).
  * @param logger - diagnostics sink.
+ * @param mxc - optional Matrix downloader resolving a room-workspace `mxc://`
+ *   first-frame reference (a dataflow storyboard frame). DashScope's cloud can
+ *   never reach an `mxc://` uri, so the frame is downloaded server-side and
+ *   inlined as a base64 `data:` URI — the same seam the Bailian image leg uses —
+ *   which lets image-to-video ride `wan3.0-video` instead of ComfyUI.
  * @returns a {@link MediaProvider} whose `generate` renders one clip.
  */
-export function createVideoProvider(config: VideoModelConfig, logger: VideoProviderLogger): MediaProvider {
+export function createVideoProvider(config: VideoModelConfig, logger: VideoProviderLogger, mxc?: MxcDownloader): MediaProvider {
   const headers = {
     'Authorization': `Bearer ${config.apiKey}`,
     'Content-Type': 'application/json',
@@ -196,7 +203,6 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
   return {
     async generate(classType: string, inputs: Record<string, unknown>): Promise<MediaGeneration> {
       const prompt = promptOf(inputs)
-      const imgUrl = text(inputs['image'])
       // Supply-driven routing: the node editor's configured model pin is
       // authoritative for WHICH DashScope video model renders this clip
       // (e.g. `wan3.0-video`); pin-less nodes ride the config default (the
@@ -224,9 +230,27 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
         const duration = Number(inputs['duration'])
         if (Number.isFinite(duration)) parameters.duration = Math.min(30, Math.max(2, Math.round(duration)))
       }
+      // i2v first-frame conditioning. DashScope's cloud can only read a PUBLIC
+      // url or an inlined base64 `data:` URI, but a dataflow storyboard frame
+      // arrives as a room-workspace `mxc://` (or server-local) ref the cloud
+      // cannot reach — so resolve it server-side (the same seam the Bailian
+      // image leg uses). wan3.x / wan2.7 carry the frame in the multimodal
+      // `input.media[{type:first_frame,url}]` array; legacy wan2.6- use
+      // `input.img_url`. Inlining the frame here (instead of diverting i2v to
+      // ComfyUI) is what makes the registry default `wan3.0-video` actually
+      // render storyboard-driven clips.
+      const frameRef = imageRefs(inputs['image'])[0]
+      const firstFrameUrl = frameRef === undefined
+        ? undefined
+        : (/^(https?:|data:)/i.test(frameRef) ? frameRef : await refToDataUri(frameRef, mxc))
+      const input: Record<string, unknown> = { prompt }
+      if (firstFrameUrl !== undefined) {
+        if (MODERN_WAN.test(model)) input.media = [{ type: 'first_frame', url: firstFrameUrl }]
+        else input.img_url = firstFrameUrl
+      }
       const body = {
         model,
-        input: { prompt, ...(imgUrl === undefined ? {} : { img_url: imgUrl }) },
+        input,
         parameters,
       }
       const createUrl = `${config.baseUrl}/services/aigc/video-generation/video-synthesis`

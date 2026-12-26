@@ -344,15 +344,22 @@ export function apply(ctx: Context, config: Config): void {
     const videoConfig = videoConfigRaw === undefined
       ? videoConfigRaw
       : { ...videoConfigRaw, model: refineDefault('video', videoConfigRaw.model) }
-    const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger)
-    // Server-side `mxc://` media resolver (the reference-image seam). The Studio
-    // client submits a canvas upload / chat pick as a Matrix `mxc://` content URI
-    // (a browser `blob:` URL is unreachable from any generation leg), so the
-    // image legs download it here through the matrix-chat bot's authenticated
-    // media endpoint. Late-bound per call (matrix-chat may activate after us);
-    // absent -> mxc refs are rejected and the leg degrades honestly.
+    // Server-side `mxc://` media resolver (the reference-image / first-frame
+    // seam). The Studio client submits a canvas upload / chat pick — and the
+    // dataflow hands a storyboard frame downstream — as a Matrix `mxc://`
+    // content URI (a browser `blob:` URL is unreachable from any generation
+    // leg), so the Bailian image AND video legs download it here through the
+    // matrix-chat bot's authenticated media endpoint and inline it as a base64
+    // data URI the DashScope cloud can actually read. Late-bound per call
+    // (matrix-chat may activate after us); absent -> mxc refs are rejected and
+    // the leg degrades honestly.
     const mxcDownloader = (mxcUri: string): Promise<{ bytes: Uint8Array; mime: string } | undefined> =>
       ctx.get('matrixChat')?.downloadMedia(mxcUri) ?? Promise.resolve(undefined)
+    // The Bailian video leg resolves a room-local first frame server-side
+    // (mxc:// -> base64 data URI), so image-to-video rides the registry default
+    // `wan3.0-video` instead of being diverted to ComfyUI; it needs the same mxc
+    // seam the image leg uses (hence created AFTER mxcDownloader).
+    const videoProvider = videoConfig === undefined ? undefined : createVideoProvider(videoConfig, ctx.logger, mxcDownloader)
     // Phase 8 (D2/D13): the local-first ComfyUI backend, config-gated on
     // DSH_COMFY_BASE_URL (loopback by default). Without it, image stays unbacked
     // and video keeps the Happyhorse-only behavior — a settings/env change, not

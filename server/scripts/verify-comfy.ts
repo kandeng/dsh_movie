@@ -288,20 +288,21 @@ async function main(): Promise<void> {
   check('routing: VideoGenerator → video route', (await routing.generate('VideoGenerator', {})).media === 'vid')
   check('routing: legacy step → canned fallback', (await routing.generate('MovieTextToImage', {})).media === 'canned')
 
-  /* --- M2: i2v capability policy — the Bailian cloud seam can only fetch a
-   * PUBLIC img_url, so a video pin resolving to bailian-video with room-local
-   * (mxc:// / path) frame references must ride the ComfyUI leg (which uploads
-   * the frame server-side) instead of silently losing the conditioning. --- */
+  /* --- M2: i2v rides Bailian — the video leg now resolves a room-local first
+   * frame (mxc:// / server-local path) server-side into a base64 data URI the
+   * DashScope cloud can read, so a bailian-video pin renders storyboard-driven
+   * clips on the registry default (wan3.0-video) instead of being diverted to
+   * the ComfyUI VACE leg. The router no longer inspects frame fetchability. --- */
   const i2vRouting = createRoutingMediaProvider({
     video: tag('vid'),
     bailianVideo: tag('bailian-vid'),
     fallback: cannedMediaProvider,
     resolve: () => 'bailian-video',
   })
-  check('routing: a bailian-video pin with an mxc:// frame reference rides the ComfyUI i2v leg',
-    (await i2vRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'vid')
-  check('routing: a bailian-video pin with a server-local frame path rides the ComfyUI i2v leg',
-    (await i2vRouting.generate('VideoGenerator', { image: '/home/robot/.dsh/workspaces/room-x/artifacts/4-1.png' })).media === 'vid')
+  check('routing: a bailian-video pin with an mxc:// frame reference rides the Bailian i2v leg',
+    (await i2vRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'bailian-vid')
+  check('routing: a bailian-video pin with a server-local frame path rides the Bailian i2v leg',
+    (await i2vRouting.generate('VideoGenerator', { image: '/home/robot/.dsh/workspaces/room-x/artifacts/4-1.png' })).media === 'bailian-vid')
   check('routing: a bailian-video pin with a public https frame reference keeps the Bailian leg',
     (await i2vRouting.generate('VideoGenerator', { image: ['https://x/frame.png'] })).media === 'bailian-vid')
   check('routing: a bailian-video pin with no image reference (t2v) keeps the Bailian leg',
@@ -311,7 +312,7 @@ async function main(): Promise<void> {
     fallback: cannedMediaProvider,
     resolve: () => 'bailian-video',
   })
-  check('routing: without a ComfyUI leg an mxc:// i2v run stays on Bailian (prompt-only degradation, no fail)',
+  check('routing: without a ComfyUI leg an mxc:// i2v run stays on Bailian (frame resolved server-side)',
     (await bailianOnlyRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'bailian-vid')
 
   /* --- M2: Supply-driven pin routing (bailian-image leg + fix B fallback) --- */

@@ -66,24 +66,6 @@ export interface MediaProvider {
 export type RoutingResolve = (pin: string | undefined, modality: RoutableModality) => BackendFamily | undefined
 
 /**
- * Whether every reference in a VideoGenerator's resolved `image` input is
- * PUBLICLY fetchable (http(s)/data). Room-workspace frames ride `mxc://` uris
- * or server-local paths, which a cloud video seam (DashScope `img_url`)
- * cannot fetch — it silently drops the conditioning and renders a generic
- * clip, so the router must detect that shape and prefer a leg that reads the
- * bytes server-side (ComfyUI VACE uploads the frame itself).
- * @param value - the resolved `image` input (a ref, an array of refs, or absent).
- * @returns true when at least one reference exists and all are public.
- */
-function imageRefsPubliclyFetchable(value: unknown): boolean {
-  const refs = (Array.isArray(value) ? value : [value])
-    .map((entry): string => (typeof entry === 'string' ? entry.trim() : ''))
-    .filter((entry): boolean => entry !== '')
-  if (refs.length === 0) return false
-  return refs.every((ref): boolean => /^(https?:|data:)/i.test(ref))
-}
-
-/**
  * The shipped placeholder provider: no GPU/model inference runs on the DSH host,
  * so media steps emit an honest canned artifact and paint `success` truthfully
  * as a placeholder rather than pretending to render real media.
@@ -140,16 +122,13 @@ export function createRoutingMediaProvider(routes: {
           if (routes.bailianVideo === undefined) {
             throw new Error('video model pin routes to Bailian but no Bailian video endpoint is configured (BAILIAN_API_KEY missing); refusing to silently substitute the ComfyUI backend')
           }
-          // i2v capability policy: the Bailian cloud seam can only condition
-          // on a PUBLICLY fetchable img_url. Storyboard frames from the room
-          // workspace (mxc:// or server-local paths) are unfetchable for it —
-          // the conditioning would be silently lost and the clip generic — so
-          // when a ComfyUI video leg is configured (its VACE i2v template
-          // downloads the frame server-side and uploads it) prefer that leg.
-          const hasImageInput = inputs['image'] !== undefined
-          if (hasImageInput && !imageRefsPubliclyFetchable(inputs['image']) && routes.video !== undefined) {
-            return routes.video.generate(step, inputs, hooks)
-          }
+          // i2v rides Bailian too: the video leg resolves a room-workspace first
+          // frame (mxc:// / server-local) server-side into a base64 data URI the
+          // DashScope cloud can read, so the registry default `wan3.0-video`
+          // renders storyboard-driven clips instead of being diverted to the
+          // ComfyUI VACE leg (which timed out at 97 frames). Fail-loud stays in
+          // the leg: an unresolvable frame throws rather than silently dropping
+          // the conditioning.
           return routes.bailianVideo.generate(step, inputs, hooks)
         }
         if (family === 'comfy' && routes.video !== undefined) return routes.video.generate(step, inputs, hooks)
