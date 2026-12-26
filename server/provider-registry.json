@@ -116,11 +116,53 @@
           },
           "video": {
             "_note": "Operator-curated best-first order (manually re-organized): head = the operative pin-less default (the video/image/tts legs fall back to it when the node has no model pin and no env override). `wan3.0-video` is the head/default and the id server/test/bailian_video_check.py proves; `happywan` is the platform-published alternate Wan brand behind it; wan2.7/wan2.6 are older fallbacks. VIDEO_MODEL in server/.env remains an OPTIONAL override (unset in the shipped deployment). Ids MUST match the live platform listing (Supply page).",
+            "_descriptors_note": "Per-model WIRE PROTOCOL as DATA (no code change to add a model on this transport). `descriptorDefaults` is the family template every model inherits (the MODERN DashScope shape: input.media[{type:first_frame,url}] + ratio/resolution/duration). A model's entry under `descriptors` layers over it: scalar fields and `params` REPLACE the inherited value when present (`params: {}` clears all — the legacy wan2.6 shape); `i2v`/`roles` deep-merge per key. An UNKNOWN id inherits descriptorDefaults (no name-guess). A genuinely different transport is the `transport` escape hatch (a one-time adapter in code). Editing here needs only a gateway restart.",
             "family": "bailian-video",
             "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
             "baseUrlEnv": "VIDEO_BASE_URL",
             "apiKeyEnv": "VIDEO_API_KEY",
-            "models": ["wan3.0-video", "happywan", "wan2.7-video", "wan2.6-t2v"]
+            "models": ["wan3.0-video", "happywan", "wan2.7-video", "wan2.6-t2v"],
+            "descriptorDefaults": {
+              "transport": "dashscope-async-video",
+              "endpoint": "/services/aigc/video-generation/video-synthesis",
+              "i2v": { "imageField": "media", "roles": { "first": "first_frame" } },
+              "params": {
+                "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] },
+                "resolution": { "field": "resolution", "values": ["480P", "720P"] },
+                "duration": { "field": "duration", "min": 2, "max": 30 }
+              },
+              "result": { "videoUrl": "output.video_url" }
+            },
+            "descriptors": {
+              "happywan": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "happywan-prime": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P", "4K"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "happywan-prime-us": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P", "4K"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "wan2.6-t2v": { "i2v": { "imageField": "img_url" }, "params": {} }
+            }
           }
         }
       },

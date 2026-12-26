@@ -40,7 +40,7 @@
 
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
 import { preferredModelFor } from './model-defaults.ts'
-import { resolveProviderConnection } from './provider-registry.ts'
+import { resolveProviderConnection, resolveModelDescriptor, type ModelDescriptor } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface TtsProviderLogger {
@@ -58,7 +58,8 @@ export interface TtsModelConfig {
   apiKey: string
   /** Default synthesis model id when the node carries no pin. */
   defaultModel: string
-  /** System voice id (must belong to the selected model). */
+  /** The `TTS_VOICE` env override (empty when unset); a model's per-model default
+   *  voice then comes from its registry descriptor, else {@link DEFAULT_TTS_VOICE}. */
   voice: string
   /** Audio encoding handed back to the Save Output node. */
   format: 'mp3' | 'wav' | 'pcm' | 'opus'
@@ -106,7 +107,7 @@ export function ttsConfigFromEnv(env: NodeJS.ProcessEnv = process.env): TtsModel
     baseUrl,
     apiKey,
     defaultModel: (env['TTS_MODEL'] ?? '').trim() || preferredModelFor('audio') || DEFAULT_TTS_MODEL,
-    voice: (env['TTS_VOICE'] ?? DEFAULT_TTS_VOICE).trim() || DEFAULT_TTS_VOICE,
+    voice: (env['TTS_VOICE'] ?? '').trim(),
     format: (['mp3', 'wav', 'pcm', 'opus'] as const).includes(format as TtsModelConfig['format'])
       ? (format as TtsModelConfig['format'])
       : 'mp3',
@@ -184,9 +185,11 @@ export interface TtsRequest {
  * Pure (no I/O) so the mapping is unit-checkable without a network.
  * @param inputs - the resolved node inputs (widgets + linked slots).
  * @param config - the resolved TTS config (env defaults).
+ * @param descriptor - the resolved per-model wire-protocol descriptor (supplies
+ *   the per-model default voice below the node widget + `TTS_VOICE` env override).
  * @returns the request body; `text` is added by the caller.
  */
-export function buildTtsBody(inputs: Record<string, unknown>, config: TtsModelConfig): TtsRequest {
+export function buildTtsBody(inputs: Record<string, unknown>, config: TtsModelConfig, descriptor: ModelDescriptor = {}): TtsRequest {
   const model = text(inputs['model']) ?? config.defaultModel
   const language = text(inputs['language']) ?? 'auto'
   const hint = LANGUAGE_HINT_BY_ID[language]
@@ -212,7 +215,7 @@ export function buildTtsBody(inputs: Record<string, unknown>, config: TtsModelCo
   return {
     model,
     input: {
-      voice: text(inputs['voice']) ?? config.voice,
+      voice: text(inputs['voice']) ?? (config.voice !== '' ? config.voice : descriptor.voice ?? DEFAULT_TTS_VOICE),
       format,
       sample_rate: config.sampleRate,
       rate: clamp(Number(inputs['rate'] ?? 1), 0.5, 2, 1),
@@ -256,6 +259,8 @@ export interface TtsSynthesisResult {
  * @param logger - diagnostics sink.
  * @param label - caller label for the log lines (e.g. the node class type).
  * @param signal - optional abort signal.
+ * @param endpoint - optional endpoint path override (the model descriptor's
+ *   `endpoint`); defaults to {@link TTS_PATH}.
  * @returns the audio bytes plus their mime/format.
  */
 export async function synthesizeSpeech(
@@ -264,8 +269,9 @@ export async function synthesizeSpeech(
   logger: TtsProviderLogger,
   label: string,
   signal?: AbortSignal,
+  endpoint?: string,
 ): Promise<TtsSynthesisResult> {
-  const url = `${config.baseUrl}${TTS_PATH}`
+  const url = `${config.baseUrl}${endpoint ?? TTS_PATH}`
   const format = String(body.input['format'] ?? config.format)
   let envelope: TtsEnvelope
   try {
@@ -332,9 +338,11 @@ export async function synthesizeAudition(
   signal?: AbortSignal,
 ): Promise<TtsSynthesisResult> {
   const language = text(inputs['language']) ?? 'auto'
-  const body = buildTtsBody(inputs, config)
+  const model = text(inputs['model']) ?? config.defaultModel
+  const descriptor = resolveModelDescriptor('bailian', 'audio', model)
+  const body = buildTtsBody(inputs, config, descriptor)
   body.input['text'] = language === 'en-gb' || language === 'en-us' ? AUDITION_TEXT_EN : AUDITION_TEXT_ZH
-  return synthesizeSpeech(config, body, logger, 'audition', signal)
+  return synthesizeSpeech(config, body, logger, 'audition', signal, descriptor.endpoint)
 }
 
 /**
@@ -360,9 +368,10 @@ export function createTtsProvider(config: TtsModelConfig, logger: TtsProviderLog
       }
       const spoken = spokenTextOf(inputs)
       if (spoken === '') throw new Error(`${classType}: no text input linked — nothing to synthesize`)
-      const body = buildTtsBody(inputs, config)
+      const descriptor = resolveModelDescriptor('bailian', 'audio', model)
+      const body = buildTtsBody(inputs, config, descriptor)
       body.input['text'] = spoken
-      const { bytes, mime, format } = await synthesizeSpeech(config, body, logger, classType, hooks?.signal)
+      const { bytes, mime, format } = await synthesizeSpeech(config, body, logger, classType, hooks?.signal, descriptor.endpoint)
       const filename = `dsh-movie-tts-${Date.now()}.${format}`
       return {
         artifact: filename,

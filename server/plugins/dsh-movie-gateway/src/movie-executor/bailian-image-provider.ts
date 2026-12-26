@@ -41,7 +41,7 @@ import { imageDimsFromFormat, imageRefs } from './comfy-provider.ts'
 import { refToDataUri, type MxcDownloader } from './media-refs.ts'
 import type { MediaGeneration, MediaHooks, MediaProvider } from './media-provider.ts'
 import { preferredModelFor } from './model-defaults.ts'
-import { resolveProviderConnection } from './provider-registry.ts'
+import { resolveProviderConnection, resolveModelDescriptor } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface ImageProviderLogger {
@@ -198,7 +198,11 @@ export function createBailianImageProvider(config: ImageModelConfig, logger: Ima
         input: { messages: [{ role: 'user', content }] },
         parameters,
       }
-      const createUrl = `${config.baseUrl}/services/aigc/multimodal-generation/generation`
+      // The endpoint is DATA (the model's registry descriptor), so a future
+      // DashScope image model on a different path is a config-only addition —
+      // the same descriptor seam the video/TTS legs consult.
+      const descriptor = resolveModelDescriptor('bailian', 'image', model)
+      const createUrl = `${config.baseUrl}${descriptor.endpoint ?? '/services/aigc/multimodal-generation/generation'}`
       let envelope: ImageEnvelope
       try {
         const response = await fetch(createUrl, {

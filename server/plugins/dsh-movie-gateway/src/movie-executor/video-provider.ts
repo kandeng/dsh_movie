@@ -42,7 +42,7 @@ import type { MediaGeneration, MediaProvider } from './media-provider.ts'
 import { imageRefs } from './comfy-provider.ts'
 import { refToDataUri, type MxcDownloader } from './media-refs.ts'
 import { preferredModelFor } from './model-defaults.ts'
-import { resolveProviderConnection } from './provider-registry.ts'
+import { resolveProviderConnection, resolveModelDescriptor, type ModelDescriptor } from './provider-registry.ts'
 
 /** Minimal diagnostics sink (matches `ctx.logger`). */
 export interface VideoProviderLogger {
@@ -170,17 +170,117 @@ interface TaskEnvelope {
   message?: string
 }
 
+/** The resolved (public-url / data-URI) i2v reference slots, keyed by role. */
+export interface ResolvedVideoRefs {
+  /** The first-frame reference (today's only wired Studio slot). */
+  first?: string
+  /** The last-frame reference (honored when a descriptor declares `roles.last`). */
+  last?: string
+  /** A reference-image (honored when a descriptor declares `roles.reference`). */
+  reference?: string
+}
+
+/** True when `v` is a plain record (for the dotted-path result getter). */
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v)
+}
+
 /**
- * wan models whose video-synthesis seam accepts `parameters.resolution` +
- * `parameters.ratio` + `parameters.duration` (wan3.x / wan2.7+). wan2.6 and
- * older take a per-model `size` enum we cannot enumerate safely, so they keep
- * the model-decided defaults (exactly the pre-Phase-9 behavior).
+ * Read a dotted path (with optional `[n]` array indices) out of a response
+ * envelope, so the finished-media URL location is DATA (`descriptor.result`)
+ * rather than a hardcoded `output.video_url`. Returns `undefined` on any miss.
  */
-const MODERN_WAN = /^wan(?:3|2\.7)/
-/** The ratio enum the modern seam and the Studio picker share. */
-const WAN_RATIOS = new Set(['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
-/** The resolution tiers the Studio picker offers (upper-cased on the wire). */
-const WAN_RESOLUTIONS = new Set(['480P', '720P'])
+function readPath(source: unknown, path: string): unknown {
+  let current: unknown = source
+  for (const rawSegment of path.split('.')) {
+    if (current === undefined || current === null) return undefined
+    const match = /^([^[]+)(.*)$/.exec(rawSegment)
+    if (match === null) return undefined
+    const key = match[1]
+    if (key === undefined) return undefined
+    const indices = match[2] ?? ''
+    current = isRecord(current) ? current[key] : undefined
+    if (indices !== '') {
+      for (const indexMatch of indices.matchAll(/\[(\d+)\]/g)) {
+        const index = indexMatch[1]
+        current = Array.isArray(current) && index !== undefined ? current[Number(index)] : undefined
+      }
+    }
+  }
+  return current
+}
+
+/**
+ * Build the DashScope video-synthesis request body from a node's resolved inputs
+ * and the model's wire-protocol {@link ModelDescriptor}. PURE (no I/O): the
+ * caller resolves the reference frames first, so this mapping is unit-checkable
+ * without a network (mirrors the TTS leg's `buildTtsBody`). This is the generic
+ * interpreter that replaces the former name-based `MODERN_WAN` branch: the i2v
+ * field + media roles, the parameter enums/ranges, and prompt_extend are all read
+ * from the descriptor, so a new model on this transport needs only a registry
+ * entry (e.g. happywan) — no code change, no name-guess.
+ * @param model - the resolved model id (the body's `model`).
+ * @param inputs - the resolved node inputs (widgets + linked slots).
+ * @param config - the resolved video config (the deployment audio default).
+ * @param descriptor - the resolved per-model wire-protocol descriptor.
+ * @param refs - the already-resolved (public/data-URI) reference frames.
+ * @returns the request body `{ model, input, parameters }`.
+ */
+export function buildVideoRequestBody(
+  model: string,
+  inputs: Record<string, unknown>,
+  config: VideoModelConfig,
+  descriptor: ModelDescriptor,
+  refs: ResolvedVideoRefs,
+): Record<string, unknown> {
+  const input: Record<string, unknown> = { prompt: promptOf(inputs) }
+  // i2v conditioning: the modern `media` array (typed per role) or the legacy
+  // scalar `img_url`. Only the slots the caller actually resolved are sent.
+  const imageField = descriptor.i2v?.imageField
+  if (imageField === 'media') {
+    const roles = descriptor.i2v?.roles ?? {}
+    const media: Array<{ type: string; url: string }> = []
+    if (refs.first !== undefined) media.push({ type: roles.first ?? 'first_frame', url: refs.first })
+    if (refs.last !== undefined) media.push({ type: roles.last ?? 'last_frame', url: refs.last })
+    if (refs.reference !== undefined) media.push({ type: roles.reference ?? 'reference_image', url: refs.reference })
+    if (media.length > 0) input.media = media
+  } else if (imageField === 'img_url' && refs.first !== undefined) {
+    input.img_url = refs.first
+  }
+  // Parameters: `audio` is always sent (the per-node widget overrides the
+  // deployment default); every other parameter is DECLARED by the descriptor and
+  // validated against its enum `values` (string) or clamped to `min`/`max`
+  // (number). A model that declares no params (legacy wan2.6) sends only audio.
+  const audioWidget = text(inputs['audio'])
+  const parameters: Record<string, unknown> = {
+    audio: audioWidget === undefined ? config.audio : audioWidget !== 'no',
+  }
+  if (descriptor.promptExtend === true) parameters.prompt_extend = true
+  for (const [key, spec] of Object.entries(descriptor.params ?? {})) {
+    const field = spec.field ?? key
+    const rawValue = inputs[key]
+    if (spec.min !== undefined || spec.max !== undefined) {
+      const value = Number(rawValue)
+      if (Number.isFinite(value)) {
+        const min = spec.min ?? Number.NEGATIVE_INFINITY
+        const max = spec.max ?? Number.POSITIVE_INFINITY
+        parameters[field] = Math.min(max, Math.max(min, Math.round(value)))
+      }
+      continue
+    }
+    if (spec.values !== undefined) {
+      const value = text(rawValue)
+      if (value !== undefined) {
+        // An all-upper-case enum (e.g. resolution `480P`) is upper-cased on the
+        // wire exactly as the pre-descriptor code did; a mixed-case enum (e.g.
+        // ratio `16:9`, dynamic_range `sdr`) is sent verbatim.
+        const candidate = spec.values.every((v): boolean => v === v.toUpperCase()) ? value.toUpperCase() : value
+        if (spec.values.includes(candidate)) parameters[field] = candidate
+      }
+    }
+  }
+  return { model, input, parameters }
+}
 
 /**
  * Create the Bailian "Happyhorse" video provider.
@@ -202,58 +302,39 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
 
   return {
     async generate(classType: string, inputs: Record<string, unknown>): Promise<MediaGeneration> {
-      const prompt = promptOf(inputs)
-      // Supply-driven routing: the node editor's configured model pin is
-      // authoritative for WHICH DashScope video model renders this clip
-      // (e.g. `wan3.0-video`); pin-less nodes ride the config default (the
-      // VIDEO_MODEL override, else the registry video models head).
-      // Mirrors `server/test/bailian_video_check.py`.
       const pinned = text(inputs['model'])
       const model = pinned ?? config.model
       if (model === '') {
         throw new Error('video generation failed: no video model — the node carries no model pin and neither VIDEO_MODEL nor the registry video models head resolves one')
       }
-      // Phase-9 format trio (Studio "Model & Format"): the per-node audio
-      // widget overrides the deployment default; ratio/resolution/duration
-      // ride only on the modern wan seam that accepts them.
-      const audioWidget = text(inputs['audio'])
-      const parameters: Record<string, unknown> = {
-        audio: audioWidget === undefined ? config.audio : audioWidget !== 'no',
+      // The per-model wire protocol is DATA (a registry descriptor), not a
+      // name-guess: resolve it, then let the generic builder interpret it. This
+      // is what makes happywan (and any future model on this transport) render
+      // i2v + format params correctly with NO code change.
+      const descriptor = resolveModelDescriptor('bailian', 'video', model)
+      // i2v conditioning. DashScope's cloud can only read a PUBLIC url or an
+      // inlined base64 `data:` URI, but a dataflow storyboard frame arrives as a
+      // room-workspace `mxc://` (or server-local) ref the cloud cannot reach — so
+      // resolve each present reference slot server-side (the same seam the Bailian
+      // image leg uses). The descriptor's `i2v.roles` decides the media `type`
+      // each slot rides as, and `i2v.imageField` the modern `media` array vs the
+      // legacy scalar `img_url`. Inlining the frame here (instead of diverting i2v
+      // to ComfyUI) is what makes the registry default render storyboard clips.
+      const resolveRef = async (value: unknown): Promise<string | undefined> => {
+        const ref = imageRefs(value)[0]
+        if (ref === undefined) return undefined
+        return /^(https?:|data:)/i.test(ref) ? ref : refToDataUri(ref, mxc)
       }
-      if (MODERN_WAN.test(model)) {
-        const ratio = text(inputs['ratio'])
-        if (ratio !== undefined && WAN_RATIOS.has(ratio)) parameters.ratio = ratio
-        const resolution = text(inputs['resolution'])
-        if (resolution !== undefined && WAN_RESOLUTIONS.has(resolution.toUpperCase())) {
-          parameters.resolution = resolution.toUpperCase()
-        }
-        const duration = Number(inputs['duration'])
-        if (Number.isFinite(duration)) parameters.duration = Math.min(30, Math.max(2, Math.round(duration)))
-      }
-      // i2v first-frame conditioning. DashScope's cloud can only read a PUBLIC
-      // url or an inlined base64 `data:` URI, but a dataflow storyboard frame
-      // arrives as a room-workspace `mxc://` (or server-local) ref the cloud
-      // cannot reach — so resolve it server-side (the same seam the Bailian
-      // image leg uses). wan3.x / wan2.7 carry the frame in the multimodal
-      // `input.media[{type:first_frame,url}]` array; legacy wan2.6- use
-      // `input.img_url`. Inlining the frame here (instead of diverting i2v to
-      // ComfyUI) is what makes the registry default `wan3.0-video` actually
-      // render storyboard-driven clips.
-      const frameRef = imageRefs(inputs['image'])[0]
-      const firstFrameUrl = frameRef === undefined
-        ? undefined
-        : (/^(https?:|data:)/i.test(frameRef) ? frameRef : await refToDataUri(frameRef, mxc))
-      const input: Record<string, unknown> = { prompt }
-      if (firstFrameUrl !== undefined) {
-        if (MODERN_WAN.test(model)) input.media = [{ type: 'first_frame', url: firstFrameUrl }]
-        else input.img_url = firstFrameUrl
-      }
-      const body = {
-        model,
-        input,
-        parameters,
-      }
-      const createUrl = `${config.baseUrl}/services/aigc/video-generation/video-synthesis`
+      const refs: ResolvedVideoRefs = {}
+      const firstFrame = await resolveRef(inputs['image'])
+      if (firstFrame !== undefined) refs.first = firstFrame
+      const lastFrame = await resolveRef(inputs['lastImage'])
+      if (lastFrame !== undefined) refs.last = lastFrame
+      const referenceFrame = await resolveRef(inputs['referenceImage'])
+      if (referenceFrame !== undefined) refs.reference = referenceFrame
+      const body = buildVideoRequestBody(model, inputs, config, descriptor, refs)
+      const endpoint = descriptor.endpoint ?? '/services/aigc/video-generation/video-synthesis'
+      const createUrl = `${config.baseUrl}${endpoint}`
       let taskId: string
       try {
         const response = await fetch(createUrl, { method: 'POST', headers, body: JSON.stringify(body) })
@@ -284,7 +365,8 @@ export function createVideoProvider(config: VideoModelConfig, logger: VideoProvi
         }
         const status = envelope.output?.task_status ?? ''
         if (status === 'SUCCEEDED') {
-          const videoUrl = envelope.output?.video_url ?? ''
+          const resolvedUrl = readPath(envelope, descriptor.result?.videoUrl ?? 'output.video_url')
+          const videoUrl = typeof resolvedUrl === 'string' ? resolvedUrl : ''
           if (videoUrl === '') {
             throw new Error(`video generation failed: task ${taskId} succeeded without a video_url`)
           }

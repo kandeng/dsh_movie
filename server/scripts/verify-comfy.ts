@@ -36,8 +36,8 @@ import {
 } from '../plugins/dsh-movie-gateway/src/movie-executor/comfy-templates.ts'
 import { cannedMediaProvider, createRoutingMediaProvider, type MediaGeneration } from '../plugins/dsh-movie-gateway/src/movie-executor/media-provider.ts'
 import { backendForModel, setSupplyInventory } from '../plugins/dsh-movie-gateway/src/movie-executor/model-routing.ts'
-import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, preferredTextProvider, resolveProviderConnection, resolveTextRoute } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
-import { videoConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/video-provider.ts'
+import { DEFAULT_PROVIDER_REGISTRY, PROVIDER_REGISTRY_PATH, familyFor, preferredTextProvider, resolveProviderConnection, resolveTextRoute, resolveModelDescriptor, type ModelDescriptor } from '../plugins/dsh-movie-gateway/src/movie-executor/provider-registry.ts'
+import { videoConfigFromEnv, buildVideoRequestBody, type ResolvedVideoRefs } from '../plugins/dsh-movie-gateway/src/movie-executor/video-provider.ts'
 import { imageConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/bailian-image-provider.ts'
 import { classifyLivenessStatus } from '../plugins/dsh-movie-gateway/src/movie-executor/media-liveness.ts'
 import { ttsConfigFromEnv } from '../plugins/dsh-movie-gateway/src/movie-executor/tts-provider.ts'
@@ -314,6 +314,66 @@ async function main(): Promise<void> {
   })
   check('routing: without a ComfyUI leg an mxc:// i2v run stays on Bailian (frame resolved server-side)',
     (await bailianOnlyRouting.generate('VideoGenerator', { image: ['mxc://localhost/frame'] })).media === 'bailian-vid')
+
+  /* --- Descriptor-driven video body (replaces the name-based MODERN_WAN guess).
+   * The per-model wire protocol is DATA in provider-registry.json, interpreted by
+   * the generic builder. These lock BYTE-PARITY for the existing models and prove
+   * happywan's modern i2v + widened params now resolve correctly (no code change,
+   * no name-guess), plus the multi-role/legacy/unknown-id resolution rules. --- */
+  const vidCfg = videoConfigFromEnv({ BAILIAN_API_KEY: 'k' })
+  if (vidCfg === undefined) throw new Error('videoConfigFromEnv returned undefined for a keyed env')
+  const descOf = (id: string): ModelDescriptor => resolveModelDescriptor('bailian', 'video', id)
+  const bodyFor = (id: string, inputs: Record<string, unknown>, refs: ResolvedVideoRefs = {}): Record<string, unknown> =>
+    buildVideoRequestBody(id, inputs, vidCfg, descOf(id), refs)
+  const inputOf = (b: Record<string, unknown>): Record<string, unknown> => (b['input'] ?? {}) as Record<string, unknown>
+  const paramsOf = (b: Record<string, unknown>): Record<string, unknown> => (b['parameters'] ?? {}) as Record<string, unknown>
+
+  // Byte-parity: wan3.0-video (family modern default) — media[first_frame] + params.
+  const wanBody = bodyFor('wan3.0-video', { prompt: 'a scene', ratio: '16:9', resolution: '720p', duration: 8 }, { first: 'https://x/f.png' })
+  check('descriptor: wan3.0-video i2v rides input.media[{type:first_frame}] (byte-parity)',
+    JSON.stringify(inputOf(wanBody)['media']) === JSON.stringify([{ type: 'first_frame', url: 'https://x/f.png' }]))
+  check('descriptor: wan3.0-video applies ratio/resolution(upper-cased)/duration + audio',
+    JSON.stringify(paramsOf(wanBody)) === JSON.stringify({ audio: true, ratio: '16:9', resolution: '720P', duration: 8 }))
+  check('descriptor: wan3.0-video clamps duration to the family max 30',
+    paramsOf(bodyFor('wan3.0-video', { prompt: 'x', duration: 999 }))['duration'] === 30)
+
+  // happywan (the fix): modern media/first_frame + widened enums/ranges.
+  const happyI2v = bodyFor('happywan', { prompt: 'a scene', resolution: '1080p', duration: 40, ratio: 'adaptive' }, { first: 'data:image/png;base64,AA' })
+  check('descriptor: happywan i2v rides input.media[{type:first_frame}] (NOT legacy img_url)',
+    JSON.stringify(inputOf(happyI2v)['media']) === JSON.stringify([{ type: 'first_frame', url: 'data:image/png;base64,AA' }])
+    && inputOf(happyI2v)['img_url'] === undefined)
+  check('descriptor: happywan accepts 1080P + adaptive and keeps duration 40',
+    JSON.stringify(paramsOf(happyI2v)) === JSON.stringify({ audio: true, ratio: 'adaptive', resolution: '1080P', duration: 40 }))
+  check('descriptor: happywan widens the duration clamp to 45',
+    paramsOf(bodyFor('happywan', { prompt: 'x', duration: 999 }))['duration'] === 45)
+
+  // happywan multi-role media (schema generality for last/reference frames).
+  const happyRoles = bodyFor('happywan', { prompt: 'x' }, { first: 'u1', last: 'u2', reference: 'u3' })
+  check('descriptor: happywan maps last/reference slots to their media types',
+    JSON.stringify(inputOf(happyRoles)['media']) === JSON.stringify([
+      { type: 'first_frame', url: 'u1' }, { type: 'last_frame', url: 'u2' }, { type: 'reference_image', url: 'u3' }]))
+
+  // happywan t2v (no refs): prompt only, no media / img_url.
+  const happyT2v = bodyFor('happywan', { prompt: 'a scene' })
+  check('descriptor: happywan t2v sends prompt only (no media / img_url)',
+    inputOf(happyT2v)['media'] === undefined && inputOf(happyT2v)['img_url'] === undefined
+    && inputOf(happyT2v)['prompt'] === 'a scene')
+
+  // Legacy parity: wan2.6-t2v rides scalar img_url and NO format params.
+  const legacy = bodyFor('wan2.6-t2v', { prompt: 'x', ratio: '16:9', resolution: '720p', duration: 8 }, { first: 'https://x/f.png' })
+  check('descriptor: wan2.6-t2v keeps the legacy img_url field (no media array)',
+    inputOf(legacy)['img_url'] === 'https://x/f.png' && inputOf(legacy)['media'] === undefined)
+  check('descriptor: wan2.6-t2v declares no ratio/resolution/duration params',
+    JSON.stringify(paramsOf(legacy)) === JSON.stringify({ audio: true }))
+
+  // Resolver rules: unknown id inherits the family default; JSON overrides layer.
+  check('descriptor: an unknown video id inherits the family modern default (no name-guess)',
+    descOf('some-future-wan').i2v?.imageField === 'media'
+    && JSON.stringify(inputOf(bodyFor('some-future-wan', { prompt: 'x' }, { first: 'u' }))['media']) === JSON.stringify([{ type: 'first_frame', url: 'u' }]))
+  check('descriptor: happywan-prime widens resolution to include 4K',
+    ((descOf('happywan-prime').params?.['resolution']?.values ?? []) as readonly string[]).includes('4K'))
+  check('descriptor: JSON override layers over the compiled family default (duration max)',
+    descOf('happywan').params?.['duration']?.max === 45 && descOf('wan3.0-video').params?.['duration']?.max === 30)
 
   /* --- M2: Supply-driven pin routing (bailian-image leg + fix B fallback) --- */
   setSupplyInventory([{ providerType: 'bailian', modelIds: ['qwen-image-3.0-pro'] }])

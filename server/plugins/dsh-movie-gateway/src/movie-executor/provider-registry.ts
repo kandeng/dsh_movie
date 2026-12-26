@@ -70,6 +70,77 @@ export interface TextCatalogModel {
   readonly maxTokens?: number
 }
 
+/**
+ * Input-slot -> DashScope media `type` string, for image-to-video conditioning.
+ * A model declares which media `type` each resolved reference slot maps to
+ * (e.g. happywan: first->`first_frame`, last->`last_frame`,
+ * reference->`reference_image`); legacy models leave this absent and ride the
+ * scalar `img_url` field instead.
+ */
+export interface MediaRoleMap {
+  /** The media `type` for the first-frame reference slot. */
+  readonly first?: string
+  /** The media `type` for the last-frame reference slot. */
+  readonly last?: string
+  /** The media `type` for a reference-image slot. */
+  readonly reference?: string
+}
+
+/**
+ * One declared generation parameter's wire mapping + validation. A string param
+ * carries `values` (an allow-list; a value outside it is dropped); a numeric
+ * param carries `min`/`max` (clamped). `field` overrides the `parameters` key
+ * (defaults to the descriptor map key, e.g. `duration` -> `parameters.duration`).
+ */
+export interface ParamSpec {
+  /** The `parameters` key to write (defaults to the descriptor map key). */
+  readonly field?: string
+  /** Allowed enum values (string params); a value outside the list is dropped. */
+  readonly values?: readonly string[]
+  /** Inclusive lower bound (numeric params). */
+  readonly min?: number
+  /** Inclusive upper bound (numeric params). */
+  readonly max?: number
+}
+
+/**
+ * A per-model wire-protocol descriptor — the Level-1 variation (request-body
+ * shape, parameter enums/ranges, endpoint, result-extraction path) within a
+ * shared transport. This is what makes a new model on an existing transport a
+ * DATA-only addition (edit `provider-registry.json`, restart) instead of a code
+ * change: the generic family adapter in the media legs INTERPRETS this rather
+ * than branching on the model NAME. A genuinely different transport (Level 2) is
+ * the `transport` escape hatch — a one-time adapter keyed by that string.
+ *
+ * Every field is OPTIONAL: {@link resolveModelDescriptor} layers a model's
+ * descriptor over its binding's `descriptorDefaults` over the compiled family
+ * default, so a model declares only what differs from its family. Merge
+ * semantics: scalar fields and `params` REPLACE the inherited value when present
+ * (`params: {}` clears every inherited parameter — the legacy wan2.6 shape);
+ * `i2v` and its `roles` deep-merge per key.
+ */
+export interface ModelDescriptor {
+  /** The transport interpreter key (Level-2 escape hatch); absent = the family default. */
+  readonly transport?: string
+  /** The create-request endpoint path override (absent = the family default path). */
+  readonly endpoint?: string
+  /** Whether to request `parameters.prompt_extend`. */
+  readonly promptExtend?: boolean
+  /** Image-to-video conditioning mapping (absent = t2v only / no frame field). */
+  readonly i2v?: {
+    /** Where the first frame rides: the typed `media` array or the legacy scalar `img_url`. */
+    readonly imageField?: 'media' | 'img_url'
+    /** Input-slot -> media `type` string (used when `imageField` is `media`). */
+    readonly roles?: MediaRoleMap
+  }
+  /** Declared generation parameters (enum/range validated by the interpreter). */
+  readonly params?: Readonly<Record<string, ParamSpec>>
+  /** Result-extraction: the dotted path of the finished media URL in the response. */
+  readonly result?: { readonly videoUrl?: string }
+  /** Per-model default voice (TTS) — the fallback below the node widget + env override. */
+  readonly voice?: string
+}
+
 /** The per-modality connection + routing binding for one provider. */
 export interface ModalityBinding {
   /**
@@ -99,6 +170,14 @@ export interface ModalityBinding {
    * is only the best-first PREFERENCE whose head is the default agent model.
    */
   readonly catalog?: readonly TextCatalogModel[]
+  /**
+   * The shared wire-protocol descriptor template for every model on this
+   * provider+modality; a model's own `descriptors[id]` layers over it. Merged
+   * over the compiled family default in {@link DEFAULT_PROVIDER_REGISTRY}.
+   */
+  readonly descriptorDefaults?: ModelDescriptor
+  /** Per-model wire-protocol descriptor overrides, keyed by model id. */
+  readonly descriptors?: Readonly<Record<string, ModelDescriptor>>
 }
 
 /** One provider's connection contract (provider-wide env vars + per-modality bindings). */
@@ -121,6 +200,48 @@ const MODALITIES: readonly ConfigModality[] = ['text', 'image', 'audio', 'video'
 const FAMILIES: readonly string[] = ['comfy', 'bailian-video', 'bailian-tts', 'bailian-image']
 
 /**
+ * Compiled family-default VIDEO descriptor — the MODERN DashScope shape
+ * (`input.media[{type:first_frame,url}]` + ratio/resolution/duration params).
+ * Reproduces the previous `MODERN_WAN` branch byte-for-byte, and unknown video
+ * model ids inherit it (the correct bet for new Wan/DashScope models) instead of
+ * a name-guess. `duration.max` is 30 here (the pre-descriptor clamp); happywan
+ * widens it to 45 in the JSON. `wan2.6-t2v` overrides to the legacy scalar shape.
+ */
+const DEFAULT_VIDEO_DESCRIPTOR: ModelDescriptor = {
+  transport: 'dashscope-async-video',
+  endpoint: '/services/aigc/video-generation/video-synthesis',
+  i2v: { imageField: 'media', roles: { first: 'first_frame' } },
+  params: {
+    ratio: { field: 'ratio', values: ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'] },
+    resolution: { field: 'resolution', values: ['480P', '720P'] },
+    duration: { field: 'duration', min: 2, max: 30 },
+  },
+  result: { videoUrl: 'output.video_url' },
+}
+
+/**
+ * Compiled per-model VIDEO descriptor overrides (the legacy shapes). wan2.6 and
+ * older take the scalar `input.img_url` and a per-model `size` enum we cannot
+ * enumerate safely, so `params: {}` CLEARS the inherited ratio/resolution/
+ * duration (exactly the pre-descriptor legacy behavior).
+ */
+const DEFAULT_VIDEO_DESCRIPTORS: Readonly<Record<string, ModelDescriptor>> = {
+  'wan2.6-t2v': { i2v: { imageField: 'img_url' }, params: {} },
+}
+
+/** Compiled family-default IMAGE descriptor (DashScope multimodal generation). */
+const DEFAULT_IMAGE_DESCRIPTOR: ModelDescriptor = {
+  transport: 'dashscope-multimodal',
+  endpoint: '/services/aigc/multimodal-generation/generation',
+}
+
+/** Compiled family-default AUDIO descriptor (DashScope non-realtime TTS). */
+const DEFAULT_AUDIO_DESCRIPTOR: ModelDescriptor = {
+  transport: 'dashscope-tts',
+  endpoint: '/api/v1/services/audio/tts/SpeechSynthesizer',
+}
+
+/**
  * Compiled-in fallback registry. Used ONLY when `provider-registry.json` is
  * absent/malformed or omits a field; keep these in sync with the JSON's shipped
  * values. These mirror the previous hardcoded constants EXACTLY, so the resolved
@@ -138,9 +259,9 @@ export const DEFAULT_PROVIDER_REGISTRY: ProviderRegistry = {
       // them as launch-control), so a neutral name lets an operator set them in
       // `.env`. They win over the provider-wide brand `BAILIAN_*` names (kept as the
       // compat fallback): neutral-first, brand-fallback, compiled-default-last.
-      video: { family: 'bailian-video', baseUrl: 'https://dashscope.aliyuncs.com/api/v1', baseUrlEnv: 'VIDEO_BASE_URL', apiKeyEnv: 'VIDEO_API_KEY' },
-      image: { family: 'bailian-image', baseUrl: 'https://dashscope.aliyuncs.com/api/v1', baseUrlEnv: 'IMAGE_BASE_URL', apiKeyEnv: 'IMAGE_API_KEY' },
-      audio: { family: 'bailian-tts', baseUrl: 'https://dashscope.aliyuncs.com', baseUrlEnv: 'TTS_BASE_URL', apiKeyEnv: 'TTS_API_KEY' },
+      video: { family: 'bailian-video', baseUrl: 'https://dashscope.aliyuncs.com/api/v1', baseUrlEnv: 'VIDEO_BASE_URL', apiKeyEnv: 'VIDEO_API_KEY', descriptorDefaults: DEFAULT_VIDEO_DESCRIPTOR, descriptors: DEFAULT_VIDEO_DESCRIPTORS },
+      image: { family: 'bailian-image', baseUrl: 'https://dashscope.aliyuncs.com/api/v1', baseUrlEnv: 'IMAGE_BASE_URL', apiKeyEnv: 'IMAGE_API_KEY', descriptorDefaults: DEFAULT_IMAGE_DESCRIPTOR },
+      audio: { family: 'bailian-tts', baseUrl: 'https://dashscope.aliyuncs.com', baseUrlEnv: 'TTS_BASE_URL', apiKeyEnv: 'TTS_API_KEY', descriptorDefaults: DEFAULT_AUDIO_DESCRIPTOR },
       // `text` (the conversational LLM) is the pi-ai route the `dsh-llm-registry`
       // home plugin mounts at boot. This binding is the SINGLE source of that
       // route: `api` (wire protocol — any pi-ai KnownApi, so a provider swap is
@@ -220,6 +341,181 @@ function posInt(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.trunc(v) : undefined
 }
 
+/** Coerce a JSON value to a finite number, else `undefined`. */
+function num(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+
+/** Coerce a JSON value to a boolean, else `undefined`. */
+function bool(v: unknown): boolean | undefined {
+  return typeof v === 'boolean' ? v : undefined
+}
+
+/** Coerce a JSON value to a valid i2v `imageField`, else `undefined`. */
+function asImageField(v: unknown): 'media' | 'img_url' | undefined {
+  return v === 'media' || v === 'img_url' ? v : undefined
+}
+
+/** Parse one JSON parameter spec (an object; constraints optional). */
+function parseParamSpec(raw: unknown): ParamSpec {
+  const obj = isObject(raw) ? raw : {}
+  const field = str(obj['field'])
+  const values = stringList(obj['values'])
+  const min = num(obj['min'])
+  const max = num(obj['max'])
+  return {
+    ...(field === undefined ? {} : { field }),
+    ...(values === undefined ? {} : { values }),
+    ...(min === undefined ? {} : { min }),
+    ...(max === undefined ? {} : { max }),
+  }
+}
+
+/**
+ * Parse the JSON `params` map. An empty object is MEANINGFUL (it clears every
+ * inherited parameter — the legacy wan2.6 shape), so `{}` is returned as-is
+ * rather than `undefined`; only a non-object yields `undefined` (keep inherited).
+ */
+function parseParams(raw: unknown): Readonly<Record<string, ParamSpec>> | undefined {
+  if (!isObject(raw)) return undefined
+  const out: Record<string, ParamSpec> = {}
+  for (const [key, specRaw] of Object.entries(raw)) {
+    if (!isObject(specRaw)) continue
+    out[key] = parseParamSpec(specRaw)
+  }
+  return out
+}
+
+/** Parse the JSON i2v `roles` slot->type map. */
+function parseRoles(raw: unknown): MediaRoleMap | undefined {
+  if (!isObject(raw)) return undefined
+  const first = str(raw['first'])
+  const last = str(raw['last'])
+  const reference = str(raw['reference'])
+  if (first === undefined && last === undefined && reference === undefined) return undefined
+  return {
+    ...(first === undefined ? {} : { first }),
+    ...(last === undefined ? {} : { last }),
+    ...(reference === undefined ? {} : { reference }),
+  }
+}
+
+/** Parse the JSON `i2v` block. */
+function parseI2v(raw: unknown): ModelDescriptor['i2v'] {
+  if (!isObject(raw)) return undefined
+  const imageField = asImageField(raw['imageField'])
+  const roles = parseRoles(raw['roles'])
+  if (imageField === undefined && roles === undefined) return undefined
+  return {
+    ...(imageField === undefined ? {} : { imageField }),
+    ...(roles === undefined ? {} : { roles }),
+  }
+}
+
+/**
+ * Parse + validate one JSON model descriptor. A malformed/empty block yields
+ * `undefined` so the compiled value survives (a bad edit can never break boot).
+ */
+function parseDescriptor(raw: unknown): ModelDescriptor | undefined {
+  if (!isObject(raw)) return undefined
+  const transport = str(raw['transport'])
+  const endpoint = str(raw['endpoint'])
+  const promptExtend = bool(raw['promptExtend'])
+  const voice = str(raw['voice'])
+  const i2v = parseI2v(raw['i2v'])
+  const params = parseParams(raw['params'])
+  const resultRaw = isObject(raw['result']) ? raw['result'] : undefined
+  const videoUrl = resultRaw === undefined ? undefined : str(resultRaw['videoUrl'])
+  if (transport === undefined && endpoint === undefined && promptExtend === undefined
+    && voice === undefined && i2v === undefined && params === undefined && videoUrl === undefined) {
+    return undefined
+  }
+  return {
+    ...(transport === undefined ? {} : { transport }),
+    ...(endpoint === undefined ? {} : { endpoint }),
+    ...(promptExtend === undefined ? {} : { promptExtend }),
+    ...(voice === undefined ? {} : { voice }),
+    ...(i2v === undefined ? {} : { i2v }),
+    ...(params === undefined ? {} : { params }),
+    ...(videoUrl === undefined ? {} : { result: { videoUrl } }),
+  }
+}
+
+/** Deep-merge two i2v `roles` maps (override wins per key). */
+function mergeRoles(base: MediaRoleMap | undefined, override: MediaRoleMap | undefined): MediaRoleMap | undefined {
+  if (override === undefined) return base
+  if (base === undefined) return override
+  const first = override.first ?? base.first
+  const last = override.last ?? base.last
+  const reference = override.reference ?? base.reference
+  return {
+    ...(first === undefined ? {} : { first }),
+    ...(last === undefined ? {} : { last }),
+    ...(reference === undefined ? {} : { reference }),
+  }
+}
+
+/** Deep-merge two i2v blocks (imageField replaced; roles merged per key). */
+function mergeI2v(base: ModelDescriptor['i2v'], override: ModelDescriptor['i2v']): ModelDescriptor['i2v'] {
+  if (override === undefined) return base
+  if (base === undefined) return override
+  const imageField = override.imageField ?? base.imageField
+  const roles = mergeRoles(base.roles, override.roles)
+  return {
+    ...(imageField === undefined ? {} : { imageField }),
+    ...(roles === undefined ? {} : { roles }),
+  }
+}
+
+/**
+ * Layer one descriptor over another: scalars + `params` REPLACE when present in
+ * `override`; `i2v`/`roles` deep-merge. `params: {}` in the override therefore
+ * clears every inherited parameter (the legacy wan2.6 shape).
+ */
+function mergeDescriptor(base: ModelDescriptor | undefined, override: ModelDescriptor | undefined): ModelDescriptor {
+  if (override === undefined) return base ?? {}
+  if (base === undefined) return override
+  const transport = override.transport ?? base.transport
+  const endpoint = override.endpoint ?? base.endpoint
+  const promptExtend = override.promptExtend ?? base.promptExtend
+  const voice = override.voice ?? base.voice
+  const i2v = mergeI2v(base.i2v, override.i2v)
+  const params = override.params ?? base.params
+  const videoUrl = override.result?.videoUrl ?? base.result?.videoUrl
+  return {
+    ...(transport === undefined ? {} : { transport }),
+    ...(endpoint === undefined ? {} : { endpoint }),
+    ...(promptExtend === undefined ? {} : { promptExtend }),
+    ...(voice === undefined ? {} : { voice }),
+    ...(i2v === undefined ? {} : { i2v }),
+    ...(params === undefined ? {} : { params }),
+    ...(videoUrl === undefined ? {} : { result: { videoUrl } }),
+  }
+}
+
+/**
+ * Layer a JSON `descriptors` map over the compiled per-model overrides (each id
+ * merged independently), so a JSON override refines — never has to restate — the
+ * compiled default for that id.
+ */
+function mergeDescriptorMap(
+  compiled: Readonly<Record<string, ModelDescriptor>> | undefined,
+  raw: unknown,
+): Readonly<Record<string, ModelDescriptor>> | undefined {
+  const out: Record<string, ModelDescriptor> = {}
+  if (compiled !== undefined) {
+    for (const [id, descriptor] of Object.entries(compiled)) out[id] = descriptor
+  }
+  if (isObject(raw)) {
+    for (const [id, rawDescriptor] of Object.entries(raw)) {
+      const parsed = parseDescriptor(rawDescriptor)
+      if (parsed === undefined) continue
+      out[id] = mergeDescriptor(out[id], parsed)
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 /**
  * Coerce a JSON value to a {@link TextCatalogModel} list (the pi-ai `text` route's
  * serviceable catalog). Entries without a non-empty `id` are dropped; the token
@@ -258,6 +554,8 @@ function mergeBinding(compiled: ModalityBinding | undefined, raw: unknown): Moda
   const api = str(raw['api']) ?? base.api
   const displayName = str(raw['displayName']) ?? base.displayName
   const catalog = catalogList(raw['catalog']) ?? base.catalog
+  const descriptorDefaults = mergeDescriptor(base.descriptorDefaults, parseDescriptor(raw['descriptorDefaults']))
+  const descriptors = mergeDescriptorMap(base.descriptors, raw['descriptors'])
   return {
     ...(family === undefined ? {} : { family }),
     ...(baseUrl === undefined ? {} : { baseUrl }),
@@ -267,6 +565,8 @@ function mergeBinding(compiled: ModalityBinding | undefined, raw: unknown): Moda
     ...(api === undefined ? {} : { api }),
     ...(displayName === undefined ? {} : { displayName }),
     ...(catalog === undefined ? {} : { catalog }),
+    ...(descriptorDefaults === undefined || Object.keys(descriptorDefaults).length === 0 ? {} : { descriptorDefaults }),
+    ...(descriptors === undefined ? {} : { descriptors }),
   }
 }
 
@@ -383,6 +683,27 @@ export function preferredTextProvider(env: NodeJS.ProcessEnv = process.env): str
  */
 export function familyFor(provider: string, modality: RoutableModality): BackendFamily | undefined {
   return loadProviderRegistry()[provider]?.modalities[modality]?.family
+}
+
+/**
+ * Resolve the effective wire-protocol descriptor for one model: the binding's
+ * `descriptorDefaults` (the family template, already merged over the compiled
+ * default) layered with that model's own `descriptors[modelId]` override. An
+ * unknown model id inherits the family default — there is NO name-based guess,
+ * which is what makes a new shared-transport model a data-only addition. Never
+ * throws; an unknown provider/modality yields an empty descriptor.
+ * @param provider - the registry provider name (e.g. `bailian`).
+ * @param modality - the generator modality (`video` | `image` | `audio`).
+ * @param modelId - the resolved model id (node pin, env override, or head).
+ * @returns the layered descriptor (family default at minimum).
+ */
+export function resolveModelDescriptor(
+  provider: string,
+  modality: ConfigModality,
+  modelId: string,
+): ModelDescriptor {
+  const bind = loadProviderRegistry()[provider]?.modalities[modality]
+  return mergeDescriptor(bind?.descriptorDefaults, bind?.descriptors?.[modelId.trim()])
 }
 
 /** The resolved connection for one provider+modality leg. */
