@@ -242,6 +242,20 @@ export interface NodeHandlerContext {
    * merged-output node's real width comes from this list, never the schema.
    */
   outputBranches?: readonly number[] | undefined
+  /**
+   * Progressive fan-out echo: room-post ONE generated fan-out item the moment
+   * it is produced, so the chatroom watches frames land one by one instead of
+   * waiting for the whole batch to finish. The runner binds this to the room
+   * notifier (absent when the run has no room/notifier — offline verification).
+   * A handler that uses it marks the item `echoed` and swaps in the posted uri
+   * so the dataflow core does NOT post the same frame a second time.
+   * @param item - the produced bytes plus naming for one fan-out item.
+   * @param index - the 0-based fan-out position (drives the frame anchor stamp).
+   * @returns the posted uri/path, or undefined when persistence failed.
+   */
+  echoFanoutItem?:
+    | ((item: { bytes: Uint8Array; filename: string; mime: string }, index: number) => Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>)
+    | undefined
 }
 
 /** One node execution result: the ordered output slot artifacts. */
@@ -312,6 +326,12 @@ export interface NodeFanoutItem {
    * ride their tokens downstream and post NOTHING to the chatroom.
    */
   silent?: boolean | undefined
+  /**
+   * This item's bytes were ALREADY room-posted by the handler through
+   * `ctx.echoFanoutItem` (progressive one-by-one display); `artifact` is the
+   * posted uri and the dataflow core must NOT echo it again.
+   */
+  echoed?: boolean | undefined
   /**
    * The item's own source text (the shot line / view prompt). Rides the
    * executed frame as `bundleTexts` so the Studio Preview can caption each

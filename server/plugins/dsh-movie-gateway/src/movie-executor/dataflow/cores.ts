@@ -548,6 +548,19 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           },
           ...(seams.progress === undefined ? {} : { progress: seams.progress }),
           signal: binding.signal,
+          // Progressive fan-out echo: let a batch generator room-post each frame
+          // the moment it is produced (one-by-one display) instead of the core
+          // posting the whole batch after generation finishes.
+          ...(roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== ''
+            ? {
+                echoFanoutItem: async (
+                  item: { bytes: Uint8Array; filename: string; mime: string },
+                  index: number,
+                ): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined> => {
+                  return await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename, item.mime, index + 1)
+                },
+              }
+            : {}),
           // df14: the control node's boolean condition seam. Bound to THIS node's
           // spec so the Switch/Loop handler just supplies the incoming token text;
           // the lifecycle note (default/blocked/consent) goes to the job log.
@@ -634,7 +647,11 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             const item = result.fanout[index]!
             let piece = item.artifact
             if (piece === '') continue
-            if (item.silent !== true && item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
+            if (item.echoed === true) {
+              // df21: the handler already room-posted this frame the moment it
+              // was generated (progressive one-by-one display); `piece` is the
+              // posted uri, so the core must NOT echo it a second time.
+            } else if (item.silent !== true && item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
               // df20: pass the 1-based fanout index so the notifier can anchor the
               // posted frame's Matrix event_id -> render index (quote resolution).
               const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream', index + 1)

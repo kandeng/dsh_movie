@@ -278,6 +278,20 @@ async function runImageFanout(
       ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
     })
     mediaTag = generation.media ?? mediaTag
+    // Progressive one-by-one display: post THIS frame the moment it is produced
+    // so the chatroom watches frames land as they are generated, instead of
+    // waiting for the whole batch. The core skips re-echoing `echoed` items.
+    if (generation.bytes !== undefined && ctx.echoFanoutItem !== undefined) {
+      const posted = await ctx.echoFanoutItem(
+        { bytes: generation.bytes, filename: generation.filename ?? `frame-${index + 1}.bin`, mime: generation.mime ?? 'application/octet-stream' },
+        index,
+      )
+      if (posted === undefined || posted.path === undefined) {
+        throw new Error(`${schema.classType}: frame ${index + 1} was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
+      }
+      fanout.push({ artifact: posted.uri ?? posted.path, echoed: true, text: items[index] })
+      continue
+    }
     fanout.push({
       artifact: generation.artifact ?? '',
       ...(generation.bytes === undefined ? {} : { bytes: generation.bytes }),

@@ -311,6 +311,16 @@ function wanFrames(seconds: number): number {
 }
 
 /**
+ * The largest Wan2.1-VACE i2v frame count proven to finish INSIDE the ComfyUI
+ * deadline on the H20 pool: 65 frames completes in ~561-573 s, while 97 frames
+ * (a 6 s clip) scales super-linearly and has NEVER completed within the 900 s
+ * budget — the gateway deadline interrupts it at the KSampler and the whole
+ * run fails. Requests above this budget are capped to a shorter clip rather
+ * than allowed to burn the full deadline and fail.
+ */
+const MAX_WAN_FRAMES = 65
+
+/**
  * Phase-9 format pair (Studio "Model & Format") pixel grid for the image leg:
  * the ratio COMBO at each resolution tier (the tier names the 16:9 height).
  * Every entry is a multiple of 8 so the VAE downsamples cleanly. Legacy graphs
@@ -853,7 +863,16 @@ export function createComfyProvider(
         const seconds = num(inputs['seconds']) ?? num(inputs['duration'])
         if (seconds !== undefined) params.seconds = seconds
         if (template.meta.modality === 'video' && params.length === undefined && seconds !== undefined) {
-          params.length = wanFrames(seconds)
+          const wanted = wanFrames(seconds)
+          params.length = Math.min(wanted, MAX_WAN_FRAMES)
+          if (wanted > MAX_WAN_FRAMES) {
+            logger.warn(
+              '[movie-executor] capping video length %d -> %d frames: over the %d ms ComfyUI budget (a longer clip never completes)',
+              wanted,
+              MAX_WAN_FRAMES,
+              config.timeoutMs,
+            )
+          }
         }
         const models = modelsOf(inputs['models'])
         if (models !== undefined) params.models = models
