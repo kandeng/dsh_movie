@@ -206,5 +206,18 @@
   "video: warming up": "video: прогрев",
   "video: unreachable": "video: недоступно",
   "speech: warming up": "speech: прогрев",
-  "speech: unreachable": "speech: недоступно"
+  "speech: unreachable": "speech: недоступно",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "С возвращением — ваш запуск остановился на шаге {0} ({1}). План приостановлен на этом месте; ответьте \"retry\" (или /resume), и я продолжу, повторно используя уже кэшированное.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Найдено {0} кэшированных кадров и {1} кэшированных клипов из прерванного запуска. Ответьте \"reuse\", чтобы создать только недостающие части, или \"regenerate\", чтобы начать заново. (Этот запрос истекает через 6 часов.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "Повторно использую кэшированные кадры и клипы — создаю только недостающее.",
+  "Regenerating the run from scratch.": "Пересоздаю запуск с нуля.",
+  "Detecting the failure point ...": "Определяю точку сбоя…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "Точка сбоя: шаг {0} ({1}) — остановился на кадре раскадровки {2} из {3}.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "Точка сбоя: шаг {0} ({1}) — остановился на видеоклипе {2} из {3}.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "Точка сбоя: шаг {0} ({1}) — остановился во время финальной сборки (все кадры и клипы уже созданы).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "Точка сбоя: шаг {0} ({1}) — остановился до создания каких-либо материалов.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Уже создано {0} из {1} кадров раскадровки. Возобновить, создав оставшиеся {2} кадров, чтобы завершить задачу? Ответьте \"reuse\", чтобы продолжить, или \"regenerate\", чтобы начать заново. (Этот запрос истекает через 6 часов.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Уже создано {0} из {1} видеоклипов. Возобновить, создав оставшиеся {2} клипов, чтобы завершить задачу? Ответьте \"reuse\", чтобы продолжить, или \"regenerate\", чтобы начать заново. (Этот запрос истекает через 6 часов.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Все кадры раскадровки и видеоклипы уже созданы. Возобновить, завершив финальную сборку? Ответьте \"reuse\", чтобы продолжить, или \"regenerate\", чтобы начать заново. (Этот запрос истекает через 6 часов.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "До сбоя не было создано ни одного кадра раскадровки или видеоклипа. Возобновить запуск с самого начала? Ответьте \"reuse\", чтобы продолжить, или \"regenerate\", чтобы начать заново. (Этот запрос истекает через 6 часов.)"
 }

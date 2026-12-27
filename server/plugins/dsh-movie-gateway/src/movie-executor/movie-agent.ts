@@ -294,7 +294,7 @@ export type AgentDecision =
   | { action: 'silent' }
   | { action: 'answer-question'; body: string }
   | { action: 'retry-plan' }
-  | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step'; restAuto?: boolean }
+  | { action: 'gate'; approve: boolean; choice?: 'auto' | 'step'; restAuto?: boolean; reuse?: boolean }
   | { action: 'gate-preempt'; update: BeliefUpdate }
   | { action: 'card-info'; topic: string }
   | { action: 'confirm-brief' }
@@ -492,6 +492,16 @@ export function evaluateAgent(input: EvaluateAgentInput): AgentEvaluation {
     // Rule 1: a plan `ask` step awaits ANY member's answer — delegate verbatim.
     if (gate === 'awaiting-answer') {
       return { decision: { action: 'answer-question', body: event.body }, card }
+    }
+    // Rule 1a-reuse: an interrupted-run reuse checkpoint absorbs a
+    // deterministic reuse/regenerate token (host authority is enforced in
+    // onGateDecision). Like the mode gate, the token rides its OWN vocabulary,
+    // never the classifier; anything else leaves the gate open (TTL expires it).
+    if (gate === 'awaiting-reuse') {
+      const token = event.body.trim().toLowerCase()
+      if (token === 'reuse') return { decision: { action: 'gate', approve: true, reuse: true }, card }
+      if (token === 'regenerate') return { decision: { action: 'gate', approve: true, reuse: false }, card }
+      return { decision: { action: 'silent' }, card }
     }
     // Rule 1a: a host mode/step gate absorbs an approve/reject; a veto reopens
     // the card so the host can steer the clarification again (D6 authority).
@@ -893,7 +903,12 @@ export class MovieAgent {
     // Bind the message to the room's ACTIVE film; sweep that film's gate first.
     let filmId = this.deps.films.activeFilm(roomId)
     let card = filmId === null ? null : this.deps.store.load(roomId, filmId)
-    if (filmId !== null) this.deps.executor.sweepExpired(roomId, filmId)
+    if (filmId !== null) {
+      this.deps.executor.sweepExpired(roomId, filmId)
+      // Park a crash-interrupted plan as resumable so a returning user's FIRST
+      // message is met with the welcome-back notice (proactive resume UX).
+      this.deps.executor.sweepInterrupted(roomId, filmId)
+    }
     const gate = filmId === null ? null : this.deps.executor.pendingGate(roomId, filmId)
 
     // A plan `ask` gate absorbs the message verbatim (no classification needed).
@@ -1209,6 +1224,7 @@ export class MovieAgent {
               action: 'approve',
               ...(decision.choice !== undefined ? { choice: decision.choice } : {}),
               ...(decision.restAuto === true ? { restAuto: true } : {}),
+              ...(decision.reuse !== undefined ? { reuse: decision.reuse } : {}),
             }
             : { action: 'veto' },
         )

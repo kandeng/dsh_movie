@@ -206,5 +206,18 @@
   "video: warming up": "video: ウォームアップ中",
   "video: unreachable": "video: 接続できません",
   "speech: warming up": "speech: ウォームアップ中",
-  "speech: unreachable": "speech: 接続できません"
+  "speech: unreachable": "speech: 接続できません",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "おかえりなさい——実行はステップ {0}（{1}）で停止しました。プランはそこで一時停止中です。「retry」（または /resume）と返信すれば、キャッシュ済みの内容を再利用して続行します。",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "中断された実行から、キャッシュ済みのフレーム {0} 枚とクリップ {1} 件が見つかりました。「reuse」で不足分だけ生成するか、「regenerate」で最初からやり直してください。（このリクエストは 6 時間で期限切れになります。）",
+  "Reusing the cached frames and clips — generating only what is missing.": "キャッシュ済みのフレームとクリップを再利用し、不足分だけを生成します。",
+  "Regenerating the run from scratch.": "最初から再生成します。",
+  "Detecting the failure point ...": "失敗箇所を検出しています…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "失敗箇所：ステップ {0}（{1}）— ストーリーボードのフレーム {2}/{3} で停止しました。",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "失敗箇所：ステップ {0}（{1}）— 動画クリップ {2}/{3} で停止しました。",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "失敗箇所：ステップ {0}（{1}）— 最終組み立て中に停止しました（すべてのフレームとクリップは生成済み）。",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "失敗箇所：ステップ {0}（{1}）— メディアが1つも生成される前に停止しました。",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "ストーリーボードのフレーム {1} 枚中 {0} 枚をすでに生成しました。残り {2} 枚のフレームを生成してタスクを完了するよう再開しますか？「reuse」で続行、「regenerate」で最初からやり直してください。（このリクエストは 6 時間で期限切れになります。）",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "動画クリップ {1} 件中 {0} 件をすでに生成しました。残り {2} 件のクリップを生成してタスクを完了するよう再開しますか？「reuse」で続行、「regenerate」で最初からやり直してください。（このリクエストは 6 時間で期限切れになります。）",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "すべてのストーリーボードフレームと動画クリップがすでに生成されています。最終合成を仕上げて再開しますか？「reuse」で続行、「regenerate」で最初からやり直してください。（このリクエストは 6 時間で期限切れになります。）",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "失敗までにストーリーボードフレームや動画クリップは生成されていません。最初から実行を再開しますか？「reuse」で続行、「regenerate」で最初からやり直してください。（このリクエストは 6 時間で期限切れになります。）"
 }

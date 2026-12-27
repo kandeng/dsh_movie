@@ -206,5 +206,18 @@
   "video: warming up": "video: वार्म अप हो रहा है",
   "video: unreachable": "video: पहुँच से बाहर",
   "speech: warming up": "speech: वार्म अप हो रहा है",
-  "speech: unreachable": "speech: पहुँच से बाहर"
+  "speech: unreachable": "speech: पहुँच से बाहर",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "वापसी पर स्वागत है — आपका रन चरण {0} ({1}) पर रुक गया था। योजना वहीं रोकी गई है; \"retry\" (या /resume) का उत्तर दें और मैं जारी रखूँगा, पहले से सहेजी गई सामग्री का पुनः उपयोग करते हुए।",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "रुके हुए रन से {0} सहेजे गए फ़्रेम और {1} सहेजी गई क्लिप मिलीं। केवल बचे हुए हिस्से बनाने के लिए \"reuse\" का उत्तर दें, या रन को शुरू से फिर से चलाने के लिए \"regenerate\" का उत्तर दें। (यह अनुरोध 6 घंटे में समाप्त हो जाएगा।)",
+  "Reusing the cached frames and clips — generating only what is missing.": "सहेजे गए फ़्रेम और क्लिप का पुनः उपयोग करते हुए — केवल बचे हुए हिस्से बना रहे हैं।",
+  "Regenerating the run from scratch.": "शुरू से फिर से बना रहे हैं।",
+  "Detecting the failure point ...": "विफलता बिंदु का पता लगाया जा रहा है…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "विफलता बिंदु: चरण {0} ({1}) — स्टोरीबोर्ड फ़्रेम {2}/{3} पर रुका।",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "विफलता बिंदु: चरण {0} ({1}) — वीडियो क्लिप {2}/{3} पर रुका।",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "विफलता बिंदु: चरण {0} ({1}) — अंतिम संयोजन के दौरान रुका (सभी फ़्रेम और क्लिप पहले ही बन चुके हैं)।",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "विफलता बिंदु: चरण {0} ({1}) — कोई भी मीडिया बनने से पहले रुका।",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "पहले से {1} में से {0} स्टोरीबोर्ड फ़्रेम बनाए गए हैं। क्या मैं कार्य पूरा करने के लिए शेष {2} फ़्रेम बनाकर फिर से शुरू करूँ? जारी रखने के लिए \"reuse\" का उत्तर दें, या रन को शुरू से फिर से चलाने के लिए \"regenerate\" का उत्तर दें। (यह अनुरोध 6 घंटे में समाप्त हो जाएगा।)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "पहले से {1} में से {0} वीडियो क्लिप बनाई गई हैं। क्या मैं कार्य पूरा करने के लिए शेष {2} क्लिप बनाकर फिर से शुरू करूँ? जारी रखने के लिए \"reuse\" का उत्तर दें, या रन को शुरू से फिर से चलाने के लिए \"regenerate\" का उत्तर दें। (यह अनुरोध 6 घंटे में समाप्त हो जाएगा।)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "सभी स्टोरीबोर्ड फ़्रेम और वीडियो क्लिप पहले से बनाई गई हैं। क्या मैं अंतिम असेंबली पूरा करके फिर से शुरू करूँ? जारी रखने के लिए \"reuse\" का उत्तर दें, या रन को शुरू से फिर से चलाने के लिए \"regenerate\" का उत्तर दें। (यह अनुरोध 6 घंटे में समाप्त हो जाएगा।)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "विफलता से पहले कोई स्टोरीबोर्ड फ़्रेम या वीडियो क्लिप नहीं बनाई गई थी। क्या मैं रन शुरू से फिर से शुरू करूँ? जारी रखने के लिए \"reuse\" का उत्तर दें, या रन को शुरू से फिर से चलाने के लिए \"regenerate\" का उत्तर दें। (यह अनुरोध 6 घंटे में समाप्त हो जाएगा।)"
 }

@@ -40,12 +40,12 @@ import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/d
 import { parseClearCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-clear.ts'
 import { buildHelpText, parseHelpCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-help.ts'
 import { parseStatusCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-status.ts'
-import { PlanExecutor, workflowStages } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import { PlanExecutor, residualGraph, workflowStages } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import { TEMPLATES } from '../plugins/dsh-movie-gateway/src/movie-executor/template.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import { createWorkspaceStore, type WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
 import { aiVoiceEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
-import type { WorkflowGraph } from '@dsh-movie/protocol'
+import type { CacheCard, PromptGraph, WorkflowGraph } from '@dsh-movie/protocol'
 
 let failures = 0
 function check(label: string, ok: boolean, detail = ''): void {
@@ -446,6 +446,27 @@ async function run(): Promise<void> {
       }
     }
 
+    process.stdout.write('\n— appendCacheCards: idempotent (reuse-safe) dedup —\n')
+    {
+      const dedupRoot = mkdtempSync(join(tmpdir(), 'dsh-verify-dedup-'))
+      try {
+        const dedupStore: WorkspaceStore = createWorkspaceStore(dedupRoot)
+        const dedupRoom = '!verify-dedup:localhost'
+        const clipNode = '6'
+        dedupStore.appendCacheCards(dedupRoom, clipNode, [{ sourceName: 'Video Generator', pieces: [{ artifact: 'artifacts/clip-1.mp4', sourceType: 'VIDEO' }] }])
+        dedupStore.appendCacheCards(dedupRoom, clipNode, [{ sourceName: 'Video Generator', pieces: [{ artifact: 'artifacts/clip-1.mp4', sourceType: 'VIDEO' }] }])
+        check('a reused arrival (same source + piece multiset) is NOT appended again', dedupStore.getCacheCards(dedupRoom, clipNode).length === 1, `count ${dedupStore.getCacheCards(dedupRoom, clipNode).length}`)
+        dedupStore.appendCacheCards(dedupRoom, clipNode, [{ sourceName: 'Video Generator', pieces: [{ artifact: 'artifacts/clip-2.mp4', sourceType: 'VIDEO' }] }])
+        check('a genuinely new clip IS appended', dedupStore.getCacheCards(dedupRoom, clipNode).length === 2)
+        dedupStore.appendCacheCards(dedupRoom, clipNode, [{ sourceName: 'Other Source', pieces: [{ artifact: 'artifacts/clip-2.mp4', sourceType: 'VIDEO' }] }])
+        check('dedup is source-scoped (same artifact, different source appends)', dedupStore.getCacheCards(dedupRoom, clipNode).length === 3)
+        const seqs = dedupStore.getCacheCards(dedupRoom, clipNode).map((card): number => card.seq)
+        check('seq stays contiguous (no gaps from skipped duplicates)', JSON.stringify(seqs) === JSON.stringify([1, 2, 3]), JSON.stringify(seqs))
+      } finally {
+        rmSync(dedupRoot, { recursive: true, force: true })
+      }
+    }
+
     process.stdout.write('\n— planner output validators —\n')
     const directOut = validatePlannerOutput({ mode: 'direct', ops: [{ op: 'view.fit', payload: {} }] })
     check('validates a direct op-script', directOut.ok && directOut.output.mode === 'direct', JSON.stringify(directOut).slice(0, 80))
@@ -647,6 +668,201 @@ async function run(): Promise<void> {
     const wfEditBody = wfPosts.find((p): boolean => p.body.includes('Plan (rev'))?.body ?? ''
     check('an edit-first plan falls back to the step list', wfEditBody.includes('Steps:') && wfEditBody.includes('1. edit: add a node'), wfEditBody.slice(0, 120))
     wfExecutor.dispose()
+
+    // Interrupted-run resume: the residual-graph stage skip (pure helper).
+    process.stdout.write('\n— residualGraph: cache-aware stage skip —\n')
+    const mvNode = (id: number, type: string): Record<string, unknown> => ({ id, type, pos: [0, 0], size: [10, 10], flags: 0, order: 0, mode: 0 })
+    const mvLink = (id: number, from: number, to: number): unknown[] => [id, from, 0, to, 0]
+    const nodeIds = (g: WorkflowGraph): number[] => g.nodes.map((n): number => n.id).sort((a, b): number => a - b)
+    const pipeline = {
+      nodes: [mvNode(1, 'Script'), mvNode(2, 'ShotPlan'), mvNode(3, 'Storyboard'), mvNode(4, 'Cache'), mvNode(5, 'VideoGenerator'), mvNode(6, 'Cache'), mvNode(7, 'MediaConcat'), mvNode(8, 'SaveOutput')],
+      links: [mvLink(1, 1, 2), mvLink(2, 2, 3), mvLink(3, 3, 4), mvLink(4, 4, 5), mvLink(5, 5, 6), mvLink(6, 6, 7), mvLink(7, 7, 8)],
+    } as unknown as WorkflowGraph
+    check('an empty cache set returns the SAME graph object', residualGraph(pipeline, new Set<string>()) === pipeline)
+    const framesCached = residualGraph(pipeline, new Set<string>(['4']))
+    check('a populated Frames cache drops Script/ShotPlan/Storyboard', JSON.stringify(nodeIds(framesCached)) === JSON.stringify([4, 5, 6, 7, 8]), JSON.stringify(nodeIds(framesCached)))
+    check('the VideoGenerator is PROTECTED (kept so a partial clip cache tops up)', framesCached.nodes.some((n): boolean => n.type === 'VideoGenerator'))
+    check('dropped nodes lose their links too', (framesCached.links ?? []).every((l): boolean => l[1] !== 3 && l[3] !== 3 && l[1] !== 2 && l[1] !== 1))
+    const clipsOnly = residualGraph(pipeline, new Set<string>(['6']))
+    check('a Clips-only cache keeps the whole frame pipeline (VideoGenerator protected)', JSON.stringify(nodeIds(clipsOnly)) === JSON.stringify([1, 2, 3, 4, 5, 6, 7, 8]), JSON.stringify(nodeIds(clipsOnly)))
+    const diaSafe = {
+      nodes: [mvNode(1, 'Script'), mvNode(2, 'Storyboard'), mvNode(3, 'TextGenerator'), mvNode(4, 'Cache'), mvNode(5, 'SaveOutput')],
+      links: [mvLink(1, 1, 2), mvLink(2, 1, 3), mvLink(3, 2, 4), mvLink(4, 3, 5)],
+    } as unknown as WorkflowGraph
+    const diaResidual = residualGraph(diaSafe, new Set<string>(['4']))
+    check('a shared ancestor with a live branch survives (diamond-safe)', diaResidual.nodes.some((n): boolean => n.id === 1) && diaResidual.nodes.some((n): boolean => n.id === 3) && !diaResidual.nodes.some((n): boolean => n.id === 2), JSON.stringify(nodeIds(diaResidual)))
+
+    // Frame top-up: a PARTIAL Frames cache (a persisted shot plan is injected)
+    // keeps the Storyboard alive and rewires its input to a synthetic source.
+    process.stdout.write('\n— residualGraph: partial-frame top-up (synthetic shot-plan source) —\n')
+    const partial = residualGraph(pipeline, new Set<string>(['4']), 'shot A\nshot B\nshot C')
+    check('a PARTIAL cache KEEPS the Storyboard (protected for top-up)', partial.nodes.some((n): boolean => n.id === 3 && n.type === 'Storyboard'), JSON.stringify(nodeIds(partial)))
+    check('a PARTIAL cache still drops the Script/ShotPlan text legs', !partial.nodes.some((n): boolean => n.id === 1) && !partial.nodes.some((n): boolean => n.id === 2), JSON.stringify(nodeIds(partial)))
+    const synth = partial.nodes.find((n): boolean => n.type === 'TextInput')
+    check('a synthetic TextInput carries the persisted shot plan', synth !== undefined && synth.widgets_values?.[0] === 'shot A\nshot B\nshot C', JSON.stringify(synth?.widgets_values))
+    check('the synthetic source is wired into the kept Storyboard input slot', synth !== undefined && (partial.links ?? []).some((l): boolean => Number(l[1]) === Number(synth.id) && Number(l[3]) === 3), JSON.stringify(partial.links))
+    check('the COMPLETE cache (no shot plan injected) still drops the Storyboard', !framesCached.nodes.some((n): boolean => n.id === 3), JSON.stringify(nodeIds(framesCached)))
+
+    // Interrupted-run resume: the zombie sweep parks a crash-interrupted plan.
+    process.stdout.write('\n— interrupted-run resume: zombie sweep —\n')
+    const zombieRoom = '!verify-zombie:localhost'
+    memory.writePlan(zombieRoom, film, makeRecord({ goal: 'crashed run', mode: 'auto', state: 'active', gateState: null, stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'running' }] }))
+    posts.length = 0
+    check('a crashed run has no live in-memory waiter', executor.hasLiveRun(zombieRoom, film) === false)
+    executor.sweepInterrupted(zombieRoom, film)
+    const zombie = memory.readPlan(zombieRoom, film)
+    check('the zombie plan is parked as failed', zombie !== null && zombie.state === 'failed' && zombie.steps[0]?.status === 'failed', JSON.stringify(zombie === null ? null : zombie.state))
+    check('the failed step is annotated as interrupted', zombie?.steps[0]?.note?.includes('interrupted') === true)
+    check('exactly one welcome-back notice is posted', posts.filter((p): boolean => p.body.includes('Welcome back')).length === 1, JSON.stringify(posts.map((p): string => p.body)))
+    posts.length = 0
+    executor.sweepInterrupted(zombieRoom, film)
+    check('the sweep is once-only (a second pass posts nothing)', posts.filter((p): boolean => p.body.includes('Welcome back')).length === 0)
+    const liveRoom = '!verify-notzombie:localhost'
+    memory.writePlan(liveRoom, film, makeRecord({ goal: 'suspended ok', mode: 'auto', state: 'suspended', gateState: 'awaiting-step', stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'pending' }] }))
+    posts.length = 0
+    executor.sweepInterrupted(liveRoom, film)
+    check('a plan that is NOT mid-run is left untouched', memory.readPlan(liveRoom, film)?.state === 'suspended' && posts.length === 0)
+
+    // Interrupted-run resume: the reuse checkpoint gate + its decision threading.
+    process.stdout.write('\n— interrupted-run resume: reuse checkpoint gate —\n')
+    const reusePosts: { body: string; mentions: string[] }[] = []
+    const admittedOptions: { reuseCache?: boolean }[] = []
+    const admittedPrompts: PromptGraph[] = []
+    const frameCard = (i: number): CacheCard => ({ seq: i, sourceName: 'Storyboard', arrivedAt: 0, pieces: [{ artifact: `artifacts/frame-${i}.png`, sourceType: 'IMAGE', role: 'FIRST' }, { artifact: `shot ${i}`, sourceType: 'TEXT', role: 'PROMPT' }] })
+    const clipCard = (i: number): CacheCard => ({ seq: i, sourceName: 'Video Generator', arrivedAt: 0, pieces: [{ artifact: `artifacts/clip-${i}.mp4`, sourceType: 'VIDEO' }] })
+    const frameCards = [frameCard(1), frameCard(2)]
+    const clipCards = [clipCard(1), clipCard(2)]
+    const emptyCacheRoom = '!verify-reuse-empty:localhost'
+    const reuseExecutor = new PlanExecutor({
+      memory,
+      notifier: {
+        notifyModelUnavailable: async () => {},
+        echoArtifact: async () => {},
+        echoHuman: async () => {},
+        echoMediaFile: async () => undefined,
+        flushMediaEcho: async () => {},
+        narrateTxn: async () => {},
+        postText: async (_roomId, body) => { reusePosts.push({ body, mentions: [] }) },
+        postThinking: async (_roomId, compact) => { reusePosts.push({ body: compact, mentions: [] }) },
+        postMention: async (_roomId, body, mxids) => { reusePosts.push({ body, mentions: [...mxids] }) },
+      },
+      store: {
+        getHead: () => ({ rev: 1, graph: pipeline }),
+        getCacheCards: (room: string, nodeId: string): CacheCard[] => (room === emptyCacheRoom ? [] : nodeId === '4' ? frameCards : nodeId === '6' ? clipCards : []),
+        // Two cached frames against a two-shot plan => COMPLETE cache, so the
+        // Storyboard is dropped (no synthetic top-up source injected).
+        getShotPlan: (): string[] => ['shot 1', 'shot 2'],
+      } as unknown as WorkspaceStore,
+      canvasAgent: undefined,
+      logger: { info: () => {}, warn: () => {} },
+      roomHost: async () => HOST,
+      editCanvas: async () => ({ committed: true, rev: 2 }),
+      // ok:false short-circuits runRunStep BEFORE awaitTerminal (which would
+      // otherwise block offline), while still capturing the admitted flag/prompt.
+      admitRun: async (prompt, _room, _film, options) => { admittedPrompts.push(prompt); admittedOptions.push(options ?? {}); return { ok: false, message: 'offline' } },
+    })
+    const reuseRoom = '!verify-reuse:localhost'
+    const reuseFilm = 'f-reuse-film'
+    memory.writePlan(reuseRoom, reuseFilm, makeRecord({ goal: 'reuse the run', mode: 'auto', state: 'failed', gateState: null, stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'failed' }] }))
+    reusePosts.length = 0
+    await reuseExecutor.retryFailed(reuseRoom, reuseFilm)
+    check('reviving a run step with cached outputs opens the reuse gate', reuseExecutor.pendingGate(reuseRoom, reuseFilm) === 'awaiting-reuse', JSON.stringify(reuseExecutor.pendingGate(reuseRoom, reuseFilm)))
+    check('the reuse checkpoint reports the cached counts + @-mentions the host', reusePosts.some((p): boolean => p.mentions.includes(HOST) && p.body.includes('Found 2 cached frame(s) and 2 cached clip(s)')), JSON.stringify(reusePosts.map((p): string => p.body)))
+    check('the reuse gate suspends the plan', memory.readPlan(reuseRoom, reuseFilm)?.state === 'suspended')
+    reusePosts.length = 0; admittedOptions.length = 0; admittedPrompts.length = 0
+    await reuseExecutor.onGateDecision(reuseRoom, reuseFilm, HOST, { action: 'approve', reuse: true })
+    check('the reuse acknowledgement is posted', reusePosts.some((p): boolean => p.body.includes('Reusing the cached frames and clips')))
+    check('reuse admits WITH the reuseCache flag', admittedOptions[0]?.reuseCache === true, JSON.stringify(admittedOptions))
+    check('reuse admits the RESIDUAL graph (Storyboard dropped, VideoGenerator kept)', admittedPrompts[0]?.['3'] === undefined && admittedPrompts[0]?.['5'] !== undefined, JSON.stringify(Object.keys(admittedPrompts[0] ?? {})))
+    check('the reuse verdict persists on the record', memory.readPlan(reuseRoom, reuseFilm)?.reuseCache === true)
+    const regenRoom = '!verify-regen:localhost'
+    const regenFilm = 'f-regen-film'
+    memory.writePlan(regenRoom, regenFilm, makeRecord({ goal: 'regen the run', mode: 'auto', state: 'failed', gateState: null, stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'failed' }] }))
+    reusePosts.length = 0
+    await reuseExecutor.retryFailed(regenRoom, regenFilm)
+    check('a cached run revived for regenerate also opens the reuse gate', reuseExecutor.pendingGate(regenRoom, regenFilm) === 'awaiting-reuse')
+    reusePosts.length = 0; admittedOptions.length = 0; admittedPrompts.length = 0
+    await reuseExecutor.onGateDecision(regenRoom, regenFilm, HOST, { action: 'approve', reuse: false })
+    check('the regenerate acknowledgement is posted', reusePosts.some((p): boolean => p.body.includes('Regenerating the run from scratch')))
+    check('regenerate admits WITHOUT the reuseCache flag', admittedOptions[0]?.reuseCache === false, JSON.stringify(admittedOptions))
+    check('regenerate admits the FULL graph (Storyboard kept)', admittedPrompts[0]?.['3'] !== undefined, JSON.stringify(Object.keys(admittedPrompts[0] ?? {})))
+    reusePosts.length = 0; admittedOptions.length = 0
+    memory.writePlan(emptyCacheRoom, reuseFilm, makeRecord({ goal: 'no cache run', mode: 'auto', state: 'failed', gateState: null, stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'failed' }] }))
+    await reuseExecutor.retryFailed(emptyCacheRoom, reuseFilm)
+    check('a revived run with EMPTY caches opens NO reuse gate', reuseExecutor.pendingGate(emptyCacheRoom, reuseFilm) === null)
+    check('no reuse checkpoint is posted when nothing is cached', !reusePosts.some((p): boolean => p.body.includes('cached frame(s)')))
+    check('the empty-cache run admits without the reuse flag', admittedOptions[0]?.reuseCache === false, JSON.stringify(admittedOptions))
+    reuseExecutor.dispose()
+
+    // Interrupted-run resume: the failure-point diagnosis (stage + item index).
+    process.stdout.write('\n— interrupted-run resume: failure-point diagnosis —\n')
+    const diagPosts: { body: string; mentions: string[] }[] = []
+    const diagFrameRoom = '!verify-diag-frame:localhost'
+    const diagClipRoom = '!verify-diag-clip:localhost'
+    const diagClipLegacyRoom = '!verify-diag-clip-legacy:localhost'
+    const diagAsmRoom = '!verify-diag-asm:localhost'
+    const diagPreRoom = '!verify-diag-pre:localhost'
+    const diagNoneRoom = '!verify-diag-none:localhost'
+    const diagFilm = 'f-diag-film'
+    const diagExecutor = new PlanExecutor({
+      memory,
+      notifier: {
+        notifyModelUnavailable: async () => {},
+        echoArtifact: async () => {},
+        echoHuman: async () => {},
+        echoMediaFile: async () => undefined,
+        flushMediaEcho: async () => {},
+        narrateTxn: async () => {},
+        postText: async (_roomId, body) => { diagPosts.push({ body, mentions: [] }) },
+        postThinking: async (_roomId, compact) => { diagPosts.push({ body: compact, mentions: [] }) },
+        postMention: async (_roomId, body, mxids) => { diagPosts.push({ body, mentions: [...mxids] }) },
+      },
+      store: {
+        getHead: () => ({ rev: 1, graph: pipeline }),
+        getCacheCards: (room: string, nodeId: string): CacheCard[] => {
+          if (nodeId === '4') {
+            if (room === diagPreRoom) return []
+            if (room === diagFrameRoom) return [frameCard(1)]
+            return [frameCard(1), frameCard(2), frameCard(3)]
+          }
+          if (nodeId === '6') {
+            if (room === diagClipRoom || room === diagClipLegacyRoom) return [clipCard(1)]
+            if (room === diagAsmRoom) return [clipCard(1), clipCard(2), clipCard(3)]
+            return []
+          }
+          return []
+        },
+        getShotPlan: (room: string): string[] => (room === diagPreRoom || room === diagClipLegacyRoom ? [] : ['shot A', 'shot B', 'shot C']),
+      } as unknown as WorkspaceStore,
+      canvasAgent: undefined,
+      logger: { info: () => {}, warn: () => {} },
+      roomHost: async () => HOST,
+      editCanvas: async () => ({ committed: true, rev: 2 }),
+      admitRun: async () => ({ ok: false, message: 'offline' }),
+    })
+    const parkRunning = (room: string): void => { memory.writePlan(room, diagFilm, makeRecord({ goal: 'crashed run', mode: 'auto', state: 'active', gateState: null, stepIndex: 0, steps: [{ kind: 'run', param: 'Render', status: 'running' }] })) }
+    parkRunning(diagFrameRoom)
+    const dFrame = diagExecutor.diagnoseInterrupted(diagFrameRoom, diagFilm)
+    check('a mid-storyboard crash is diagnosed as the frame stage (index 2 of 3)', dFrame?.stage === 'frame' && dFrame.failedIndex === 2 && dFrame.total === 3, JSON.stringify(dFrame))
+    check('the diagnosis parks the zombie as failed WITHOUT a welcome-back notice', memory.readPlan(diagFrameRoom, diagFilm)?.state === 'failed' && diagPosts.every((p): boolean => !p.body.includes('Welcome back')), JSON.stringify(diagPosts.map((p): string => p.body)))
+    parkRunning(diagClipRoom)
+    const dClip = diagExecutor.diagnoseInterrupted(diagClipRoom, diagFilm)
+    check('a mid-reel crash (all frames, partial clips) is the clip stage (index 2 of 3)', dClip?.stage === 'clip' && dClip.failedIndex === 2 && dClip.total === 3, JSON.stringify(dClip))
+    parkRunning(diagClipLegacyRoom)
+    const dClipLegacy = diagExecutor.diagnoseInterrupted(diagClipLegacyRoom, diagFilm)
+    check('a clip-stage crash with an EMPTY shot plan still reports the frame count as the total', dClipLegacy?.stage === 'clip' && dClipLegacy.total === 3 && dClipLegacy.failedIndex === 2, JSON.stringify(dClipLegacy))
+    parkRunning(diagAsmRoom)
+    const dAsm = diagExecutor.diagnoseInterrupted(diagAsmRoom, diagFilm)
+    check('a crash with all frames + clips is the assembly stage', dAsm?.stage === 'assembly', JSON.stringify(dAsm))
+    parkRunning(diagPreRoom)
+    const dPre = diagExecutor.diagnoseInterrupted(diagPreRoom, diagFilm)
+    check('a crash before any media is the pre stage (no failed index)', dPre?.stage === 'pre' && dPre.failedIndex === 0, JSON.stringify(dPre))
+    const question = diagExecutor.prepareReuseGate(diagFrameRoom, diagFilm, 'RESUME?')
+    check('prepareReuseGate returns the question and opens the awaiting-reuse gate', question === 'RESUME?' && diagExecutor.pendingGate(diagFrameRoom, diagFilm) === 'awaiting-reuse', JSON.stringify(question))
+    check('prepareReuseGate resets the failed run step to pending', memory.readPlan(diagFrameRoom, diagFilm)?.steps[0]?.status === 'pending')
+    memory.writePlan(diagNoneRoom, diagFilm, makeRecord({ goal: 'no run', mode: 'auto', state: 'active', gateState: null, stepIndex: 0, steps: [{ kind: 'edit', param: 'x', status: 'pending' }] }))
+    check('a plan with no interrupted run step diagnoses as null', diagExecutor.diagnoseInterrupted(diagNoneRoom, diagFilm) === null)
+    diagExecutor.dispose()
 
     executor.dispose()
   } finally {

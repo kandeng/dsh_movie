@@ -128,6 +128,108 @@ export function workflowStages(graph: WorkflowGraph): string[][] {
 }
 
 /**
+ * Reduce a committed graph to the RESIDUAL work a REUSED run still owes
+ * (interrupted-run resume). Drop every node that is a strict ancestor of a
+ * Cache node already holding cards AND whose downstream consumers are all
+ * either dropped or such a Cache (fixpoint). A dropped node's inbound links go
+ * with it, so a populated Frames cache becomes a replay SOURCE (df19): the run
+ * skips Script / Shot-plan / Storyboard entirely and replays the stored frames
+ * instead of regenerating (billable) them.
+ *
+ * Media generators that must be able to TOP-UP a PARTIAL cache (`VideoGenerator`,
+ * which produces the clips) are PROTECTED from the drop, so their per-item memo
+ * can reuse the cached clips while generating only the missing ones — dropping
+ * them would silently truncate a partially-rendered reel to the cached prefix.
+ * Diamond-safe: a node with any consumer outside the dropped/cached set stays.
+ *
+ * @param graph - the committed HEAD workflow graph.
+ * @param cachedNodeIds - prompt ids of the Cache nodes that already hold cards.
+ * @returns a NEW graph with the droppable ancestors removed (the input unchanged
+ *   when nothing is cached or nothing drops).
+ */
+export function residualGraph(graph: WorkflowGraph, cachedNodeIds: ReadonlySet<string>, injectShotPlan?: string): WorkflowGraph {
+  if (cachedNodeIds.size === 0) return graph
+  const PROTECTED = new Set<string>(['VideoGenerator'])
+  const storyboardId = injectShotPlan === undefined
+    ? undefined
+    : (() => {
+        const node = graph.nodes.find((entry): boolean => entry.type === 'Storyboard')
+        return node === undefined ? undefined : String(node.id)
+      })()
+  // A PARTIAL Frames cache keeps the Storyboard ALIVE (its per-item frame memo
+  // reuses the cached frames and generates only the missing ones); only a
+  // COMPLETE cache may drop it and replay the Frames cache as a source.
+  if (storyboardId !== undefined) PROTECTED.add('Storyboard')
+  const consumers = new Map<string, Set<string>>()
+  const producers = new Map<string, Set<string>>()
+  for (const link of graph.links ?? []) {
+    const from = String(link[1])
+    const to = String(link[3])
+    if (from === to) continue
+    const cons = consumers.get(from)
+    if (cons === undefined) consumers.set(from, new Set<string>([to]))
+    else cons.add(to)
+    const prod = producers.get(to)
+    if (prod === undefined) producers.set(to, new Set<string>([from]))
+    else prod.add(from)
+  }
+  const drop = new Set<string>()
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const node of graph.nodes) {
+      const id = String(node.id)
+      if (drop.has(id) || cachedNodeIds.has(id) || PROTECTED.has(node.type)) continue
+      const cons = consumers.get(id)
+      // A sink (no consumers) is never a strict ancestor of a Cache → keep it
+      // (MediaConcat / SaveOutput re-run locally to re-cut the reused media).
+      if (cons === undefined || cons.size === 0) continue
+      let droppable = true
+      for (const consumer of cons) {
+        if (!drop.has(consumer) && !cachedNodeIds.has(consumer)) { droppable = false; break }
+      }
+      if (droppable) { drop.add(id); changed = true }
+    }
+  }
+  // Frame top-up: drop the kept-Storyboard's text legs (Script / Shot-plan) —
+  // their output is superseded by the persisted shot plan injected below.
+  let shotPlanSlot: number | string = 0
+  let haveShotPlanLink = false
+  if (storyboardId !== undefined) {
+    const stack = [storyboardId]
+    while (stack.length > 0) {
+      const current = stack.pop() as string
+      for (const producer of producers.get(current) ?? []) {
+        if (producer === storyboardId || cachedNodeIds.has(producer) || drop.has(producer)) continue
+        const producerNode = graph.nodes.find((entry): boolean => String(entry.id) === producer)
+        if (producerNode === undefined || producerNode.type === 'Cache') continue
+        drop.add(producer)
+        stack.push(producer)
+      }
+    }
+    for (const link of graph.links ?? []) {
+      if (String(link[3]) === storyboardId && drop.has(String(link[1]))) {
+        shotPlanSlot = link[4]
+        haveShotPlanLink = true
+      }
+    }
+  }
+  if (drop.size === 0) return graph
+  let nodes = graph.nodes.filter((node): boolean => !drop.has(String(node.id)))
+  let links = (graph.links ?? []).filter((link): boolean => !drop.has(String(link[1])) && !drop.has(String(link[3])))
+  // Rewire the kept Storyboard's input to a synthetic TextInput carrying the
+  // persisted shot plan, so the frame memo sees the EXACT original lines.
+  if (storyboardId !== undefined && injectShotPlan !== undefined && haveShotPlanLink) {
+    const maxNode = nodes.reduce((max, node): number => Math.max(max, Number(node.id) || 0), 0)
+    const maxLink = links.reduce((max, link): number => Math.max(max, Number(link[0]) || 0), 0)
+    const synthId = maxNode + 1
+    nodes = [...nodes, { id: synthId, type: 'TextInput', pos: [0, 0], size: [220, 90], flags: 0, order: 0, mode: 0, title: 'Resume shot plan', widgets_values: [injectShotPlan] }]
+    links = [...links, [maxLink + 1, synthId, 0, Number(storyboardId), shotPlanSlot]]
+  }
+  return { ...graph, nodes, links }
+}
+
+/**
  * Deterministic retry/continue intent signature (multi-locale). Only consulted
  * when the film's plan is in `failed`, so a free-text "you can retry now"
  * re-drives the pipeline from the failed step instead of being read as
@@ -196,7 +298,7 @@ export interface PlanExecutorDeps {
    * registry scope the run so a host `/stop` can kill exactly this film's jobs.
    * @returns the admitted prompt id, or a rejection message.
    */
-  admitRun(prompt: PromptGraph, roomId: string, filmId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }>
+  admitRun(prompt: PromptGraph, roomId: string, filmId: string, options?: { reuseCache?: boolean }): Promise<{ ok: true; promptId: string } | { ok: false; message: string }>
 }
 
 /** A validated planner `plan` output handed to {@link PlanExecutor.startPlan}. */
@@ -208,6 +310,39 @@ export interface PlanBlueprint {
 }
 
 /**
+ * The failure-point report {@link PlanExecutor.diagnoseInterrupted} produces for
+ * an interrupted `run` step: WHICH step died and, when it died mid-fan-out, the
+ * exact storyboard frame / video clip index it stopped at, so `/resume` can
+ * report the failure point and top up only the missing items.
+ */
+export interface InterruptDiagnosis {
+  /** The 0-based index of the interrupted `run` step. */
+  stepIndex: number
+  /** The interrupted step's kind (always `run` for a diagnosed interruption). */
+  kind: PlanStep['kind']
+  /** The one-line plan goal (the report's step label). */
+  goal: string
+  /**
+   * Where in the run the failure landed: `pre` (no media yet), `frame` (died
+   * mid storyboard fan-out), `clip` (died mid video fan-out), or `assembly`
+   * (all frames + clips generated; died during the final cut/concat).
+   */
+  stage: 'pre' | 'frame' | 'clip' | 'assembly'
+  /** The 1-based item that failed within `stage` (0 for `pre`/`assembly`). */
+  failedIndex: number
+  /**
+   * The total items in the failing fan-out: the persisted shot-plan length for
+   * the `frame` stage, or the frame count for the `clip` stage (one clip per
+   * storyboard frame — the shot plan may be empty for a legacy run).
+   */
+  total: number
+  /** The cached storyboard-frame count already generated. */
+  frames: number
+  /** The cached clip count already generated. */
+  clips: number
+}
+
+/**
  * The plan/todo execution engine. One instance is created per gateway; it
  * serializes work per FILM and persists every transition to `plan.json`.
  */
@@ -216,6 +351,14 @@ export class PlanExecutor {
   /** Per-FILM serialization queues, keyed by the composite `${roomId}#${filmId}`. */
   private readonly queues = new Map<string, Promise<void>>()
   private readonly runWaits = new Map<string, RunWait>()
+  /**
+   * In-memory registry of run steps this executor CURRENTLY awaits, keyed by
+   * the composite `${roomId}#${filmId}`. Empty after a gateway restart, which
+   * is exactly the probe {@link sweepInterrupted} needs: a plan record left
+   * `active` on a `running` step with no entry here is a zombie (its backend
+   * job died with the old process) rather than a legitimately in-flight step.
+   */
+  private readonly liveRuns = new Map<string, string>()
   private closed = false
 
   /**
@@ -269,6 +412,108 @@ export class PlanExecutor {
     this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" expired at its gate (rev ${record.rev}).`)
     void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'The pending plan "{0}" expired before a decision was made. Ask me again to restart it.', record.goal))
     this.deps.memory.clearPlan(roomId, filmId)
+  }
+
+  /**
+   * Whether this executor is CURRENTLY awaiting a run step for the film (an
+   * in-memory registration that never survives a restart).
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose run step is probed.
+   * @returns true while a run step of this film is in flight in THIS process.
+   */
+  hasLiveRun(roomId: string, filmId: string): boolean {
+    return this.liveRuns.has(this.key(roomId, filmId))
+  }
+
+  /**
+   * Park a crash-interrupted plan as resumable (called beside
+   * {@link sweepExpired} on room activity, so a returning user is met with the
+   * notice on their first message). A record left `active` on a `running` step
+   * with NO in-memory run registration is a zombie: the gateway died mid-step
+   * (restart or lost connection), so the step can never settle. Fail it exactly
+   * like {@link runStep} would (`state='failed'`, step `failed` + note), which
+   * routes it into the existing `/resume` / "retry" recovery path, and post ONE
+   * welcome-back notice (the state flip is the once-only guard).
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is swept.
+   */
+  sweepInterrupted(roomId: string, filmId: string): void {
+    if (!this.parkInterrupted(roomId, filmId)) return
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null) return
+    void this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply "retry" (or /resume) and I will continue, reusing what is already cached.', record.stepIndex + 1, record.goal))
+  }
+
+  /**
+   * Park a crash-interrupted zombie (state `active` + step `running` + no live
+   * run) as `failed` WITHOUT posting the welcome-back notice. Factored out of
+   * {@link sweepInterrupted} so {@link diagnoseInterrupted} can flip the same
+   * zombie silently (the `/resume` flow posts its own detect→report→ask trio
+   * instead of the generic welcome-back line). The state flip is the once guard.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is swept.
+   * @returns true when a zombie was parked as `failed`.
+   */
+  private parkInterrupted(roomId: string, filmId: string): boolean {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null || record.state !== 'active') return false
+    const step = record.steps[record.stepIndex]
+    if (step === undefined || step.status !== 'running') return false
+    if (this.hasLiveRun(roomId, filmId)) return false
+    step.status = 'failed'
+    step.note = 'interrupted (gateway restart or lost connection)'
+    record.state = 'failed'
+    record.gateState = null
+    record.gateExpiresAt = 0
+    record.updatedAt = Date.now()
+    this.deps.memory.writePlan(roomId, filmId, record)
+    this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" was interrupted mid-step ${record.stepIndex + 1} (rev ${record.rev}); parked as resumable.`)
+    return true
+  }
+
+  /**
+   * Diagnose an interrupted run for the `/resume` failure-point report: silently
+   * park a crash zombie (no welcome-back notice), then locate WHERE the run died
+   * — which step, and (when it died mid-fan-out) the exact storyboard frame or
+   * video clip index — by comparing the room's cached frames/clips against the
+   * persisted shot plan. Returns null when there is no resumable interrupted
+   * `run` step (so `/resume` falls back to its plain acknowledgement).
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose interrupted run is diagnosed.
+   * @returns the failure-point diagnosis, or null when nothing is resumable.
+   */
+  diagnoseInterrupted(roomId: string, filmId: string): InterruptDiagnosis | null {
+    this.parkInterrupted(roomId, filmId)
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null || record.state !== 'failed') return null
+    const step = record.steps[record.stepIndex]
+    if (step === undefined || step.kind !== 'run') return null
+    const head = this.deps.store.getHead(roomId)
+    if (head === null) return null
+    const cached = this.cachedRunOutputs(roomId, head.graph)
+    const frames = cached.frames
+    const clips = cached.clips
+    const shotTotal = this.deps.store.getShotPlan(roomId).length
+    let stage: InterruptDiagnosis['stage']
+    let failedIndex = 0
+    let total = shotTotal
+    if (frames === 0) {
+      stage = 'pre'
+    } else if (shotTotal > 0 && frames < shotTotal) {
+      stage = 'frame'
+      failedIndex = frames + 1
+      total = shotTotal
+    } else if (clips < frames) {
+      // One clip per storyboard frame, so the clip fan-out's total is the frame
+      // count — not the shot plan (which can be empty for a legacy run).
+      stage = 'clip'
+      failedIndex = clips + 1
+      total = frames
+    } else {
+      stage = 'assembly'
+      total = frames
+    }
+    return { stepIndex: record.stepIndex, kind: step.kind, goal: record.goal, stage, failedIndex, total, frames, clips }
   }
 
   /**
@@ -409,6 +654,21 @@ export class PlanExecutor {
       step.status = 'pending'
       step.note = ''
     }
+    // Interrupted-run resume (reuse checkpoint): a `run` step revived while the
+    // room caches already hold frames/clips asks the host whether to REUSE them
+    // (generate only the missing parts) or REGENERATE the whole run, instead of
+    // silently re-firing the full graph (billable). No cached outputs → no gate.
+    if (step !== undefined && step.kind === 'run') {
+      const head = this.deps.store.getHead(roomId)
+      if (head !== null) {
+        const cached = this.cachedRunOutputs(roomId, head.graph)
+        if (cached.frames > 0 || cached.clips > 0) {
+          this.deps.memory.appendConclusion(roomId, `Plan "${record.goal}" resumed at run step ${record.stepIndex + 1} (rev ${record.rev}); reuse checkpoint opened (${cached.frames} frame(s), ${cached.clips} clip(s) cached).`)
+          await this.openReuseGate(roomId, filmId, record, cached.frames, cached.clips)
+          return
+        }
+      }
+    }
     record.state = 'active'
     record.gateState = null
     record.gateExpiresAt = 0
@@ -475,7 +735,7 @@ export class PlanExecutor {
     roomId: string,
     filmId: string,
     senderId: MatrixUserId,
-    decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' },
+    decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean; reuse?: boolean } | { action: 'veto' },
   ): Promise<void> {
     return this.enqueue(roomId, filmId, async (): Promise<void> => {
       const record = this.deps.memory.readPlan(roomId, filmId)
@@ -511,6 +771,23 @@ export class PlanExecutor {
         await this.deps.notifier.postText(roomId, record.mode === 'auto'
           ? t(this.roomLocale(roomId), 'Approved — running all {0} step(s) automatically.', record.steps.length)
           : t(this.roomLocale(roomId), 'Approved — I will ask before each step.'))
+        await this.advance(roomId, filmId)
+        return
+      }
+
+      // awaiting-reuse: the host chose reuse-vs-regenerate for a revived `run`
+      // step. Store the verdict on the record (the run-admit seam reads it to
+      // skip cached stages/items) and re-enter the loop at the same stepIndex.
+      if (record.gateState === 'awaiting-reuse') {
+        record.reuseCache = decision.reuse === true
+        record.gateState = null
+        record.gateExpiresAt = 0
+        record.state = 'active'
+        record.updatedAt = Date.now()
+        this.deps.memory.writePlan(roomId, filmId, record)
+        await this.deps.notifier.postText(roomId, record.reuseCache
+          ? t(this.roomLocale(roomId), 'Reusing the cached frames and clips — generating only what is missing.')
+          : t(this.roomLocale(roomId), 'Regenerating the run from scratch.'))
         await this.advance(roomId, filmId)
         return
       }
@@ -702,6 +979,87 @@ export class PlanExecutor {
   }
 
   /**
+   * Count the room's ALREADY-GENERATED run outputs for a graph: storyboard
+   * frames (Frames-cache cards carrying an image) and clips (Clips-cache cards
+   * carrying a video). Drives the interrupted-run reuse checkpoint: a non-zero
+   * count means the interrupted run left reusable media behind.
+   * @param roomId - the room whose cache cards are read.
+   * @param graph - the committed HEAD graph the caches belong to.
+   * @returns the cached frame + clip counts.
+   */
+  private cachedRunOutputs(roomId: string, graph: WorkflowGraph): { frames: number; clips: number } {
+    const frameNode = findCacheNode(graph, 'Storyboard')
+    const clipNode = findCacheNode(graph, 'VideoGenerator')
+    const frames = frameNode === undefined
+      ? 0
+      : this.deps.store.getCacheCards(roomId, frameNode).filter((card): boolean => cardImageRef(card) !== '').length
+    const clips = clipNode === undefined
+      ? 0
+      : this.deps.store.getCacheCards(roomId, clipNode).filter((card): boolean => card.pieces.some((piece): boolean => {
+          const kind = (piece.sourceType ?? '').toUpperCase()
+          return kind === 'VIDEO' || kind === 'CLIP'
+        })).length
+    return { frames, clips }
+  }
+
+  /**
+   * Prepare the `awaiting-reuse` gate for a diagnosed interrupted `run` step and
+   * RETURN the caller's question text WITHOUT posting it. The `/resume` flow
+   * posts its own detect→report trio, then delivers this question as the slash
+   * reply (so the three messages land in order). Resets the failed step to
+   * `pending` so the host's `reuse`/`regenerate` verdict re-drives it in place.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose interrupted plan is gated.
+   * @param question - the localized permission question to hand back.
+   * @returns the question text, or null when there is no resumable `run` plan.
+   */
+  prepareReuseGate(roomId: string, filmId: string, question: string): string | null {
+    const record = this.deps.memory.readPlan(roomId, filmId)
+    if (record === null || record.state !== 'failed') return null
+    const step = record.steps[record.stepIndex]
+    if (step === undefined || step.kind !== 'run') return null
+    step.status = 'pending'
+    step.note = ''
+    this.setReuseGate(roomId, filmId, record)
+    return question
+  }
+
+  /**
+   * Set the `awaiting-reuse` gate state on a record (TTL + suspend + persist).
+   * Shared by {@link openReuseGate} (revive, posts @host) and
+   * {@link prepareReuseGate} (`/resume`, returns the question for the caller to
+   * deliver) so both open an identical gate.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is gated.
+   * @param record - the plan record to suspend on the reuse gate.
+   */
+  private setReuseGate(roomId: string, filmId: string, record: PlanRecord): void {
+    record.gateState = 'awaiting-reuse'
+    record.gateExpiresAt = Date.now() + GATE_TTL_MS
+    record.state = 'suspended'
+    record.updatedAt = Date.now()
+    this.deps.memory.writePlan(roomId, filmId, record)
+  }
+
+  /**
+   * Open the `awaiting-reuse` host gate for a revived `run` step whose room
+   * caches already hold outputs. Mirrors {@link openStepGate} (gate state, TTL,
+   * suspend, @host) but asks reuse-vs-regenerate instead of approve/veto.
+   * @param roomId - the room the film lives in.
+   * @param filmId - the film whose plan is gated.
+   * @param record - the plan record (its failed run step already reset to pending).
+   * @param frames - the cached storyboard-frame count.
+   * @param clips - the cached clip count.
+   */
+  private async openReuseGate(roomId: string, filmId: string, record: PlanRecord, frames: number, clips: number): Promise<void> {
+    const host = await this.deps.roomHost(roomId)
+    this.setReuseGate(roomId, filmId, record)
+    const locale = this.roomLocale(roomId)
+    const body = t(locale, 'Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply "reuse" to generate only the missing parts, or "regenerate" to start the run fresh. (This request expires in 6 hours.)', frames, clips)
+    await this.deps.notifier.postMention(roomId, body, host === null ? [] : [host])
+  }
+
+  /**
    * The execution loop: run steps according to the record's mode, opening gates
    * and suspending as needed. Assumes the record is `active` with no open gate.
    * @param roomId - the room the film lives in.
@@ -777,7 +1135,7 @@ export class PlanExecutor {
         ({ ok, note } = this.runCommitStep(roomId))
         break
       case 'run':
-        ({ ok, note } = await this.runRunStep(roomId, filmId, step.param))
+        ({ ok, note } = await this.runRunStep(roomId, filmId, step.param, record.reuseCache === true))
         break
       case 'regen':
         ({ ok, note } = await this.runRegenStep(roomId, filmId, step.param))
@@ -859,16 +1217,61 @@ export class PlanExecutor {
   }
 
   /** Run a `run` step: convert HEAD → prompt, admit, await the terminal frame. */
-  private async runRunStep(roomId: string, filmId: string, param: string): Promise<{ ok: boolean; note: string }> {
+  private async runRunStep(roomId: string, filmId: string, param: string, reuseCache: boolean): Promise<{ ok: boolean; note: string }> {
     const head = this.deps.store.getHead(roomId)
     if (head === null) return { ok: false, note: 'no committed HEAD to run' }
-    const prompt = workflowToPrompt(head.graph)
-    const admitted = await this.deps.admitRun(prompt, roomId, filmId)
+    // Interrupted-run resume: a reused run admits the RESIDUAL graph (cached
+    // upstream stages dropped, their Cache nodes replayed as sources) so cached
+    // frames/clips are never regenerated (billable). A regenerate verdict — or a
+    // room with no cached outputs — admits the full HEAD graph as before.
+    let graph = head.graph
+    if (reuseCache) {
+      const cachedNodeIds = this.cachedCacheNodeIds(roomId, graph)
+      if (cachedNodeIds.size > 0) {
+        // Frame top-up: when the Frames cache is PARTIAL against the persisted
+        // shot plan, hand residualGraph the plan so it keeps the Storyboard and
+        // injects it as a synthetic source (generate only the missing frames).
+        let inject: string | undefined
+        const stored = this.deps.store.getShotPlan(roomId)
+        if (stored.length > 0) {
+          const frameNode = findCacheNode(graph, 'Storyboard')
+          const frames = frameNode === undefined ? 0 : this.deps.store.getCacheCards(roomId, frameNode).length
+          if (frames > 0 && frames < stored.length) inject = stored.join('\n')
+        }
+        graph = residualGraph(graph, cachedNodeIds, inject)
+      }
+    }
+    const prompt = workflowToPrompt(graph)
+    const admitted = await this.deps.admitRun(prompt, roomId, filmId, { reuseCache })
     if (!admitted.ok) return { ok: false, note: `run rejected: ${admitted.message}` }
     await this.deps.notifier.postText(roomId, t(this.roomLocale(roomId), 'Running the committed workflow ({0}).', param))
-    const terminal = await this.awaitTerminal(admitted.promptId)
-    if (terminal.outcome === 'success') return { ok: true, note: 'run complete' }
-    return { ok: false, note: `run ${terminal.outcome}` }
+    // Register the in-flight run so sweepInterrupted never mistakes THIS step
+    // for a crash zombie; the entry dies with the process (by design).
+    this.liveRuns.set(this.key(roomId, filmId), admitted.promptId)
+    try {
+      const terminal = await this.awaitTerminal(admitted.promptId)
+      if (terminal.outcome === 'success') return { ok: true, note: 'run complete' }
+      return { ok: false, note: `run ${terminal.outcome}` }
+    } finally {
+      this.liveRuns.delete(this.key(roomId, filmId))
+    }
+  }
+
+  /**
+   * The prompt ids of the HEAD graph's Cache nodes that ALREADY hold cards (the
+   * Frames cache and the Clips cache). Feeds {@link residualGraph}: a populated
+   * cache is a replay source, so its upstream generators can be dropped.
+   * @param roomId - the room whose cache cards are read.
+   * @param graph - the committed HEAD graph.
+   * @returns the set of card-holding Cache node ids (empty when none).
+   */
+  private cachedCacheNodeIds(roomId: string, graph: WorkflowGraph): Set<string> {
+    const ids = new Set<string>()
+    const frameNode = findCacheNode(graph, 'Storyboard')
+    if (frameNode !== undefined && this.deps.store.getCacheCards(roomId, frameNode).length > 0) ids.add(frameNode)
+    const clipNode = findCacheNode(graph, 'VideoGenerator')
+    if (clipNode !== undefined && this.deps.store.getCacheCards(roomId, clipNode).length > 0) ids.add(clipNode)
+    return ids
   }
 
   /**

@@ -95,11 +95,12 @@ class FakeExecutor implements ControllerExecutor {
   gate: PlanGateState = null
   readonly starts: { roomId: string; filmId: string; author: MatrixUserId; blueprint: PlanBlueprint; policy: ActPolicy }[] = []
   readonly answers: { roomId: string; filmId: string; senderId: MatrixUserId; body: string }[] = []
-  readonly gateDecisions: { filmId: string; senderId: MatrixUserId; decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' } }[] = []
+  readonly gateDecisions: { filmId: string; senderId: MatrixUserId; decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean; reuse?: boolean } | { action: 'veto' } }[] = []
   readonly supersedes: string[] = []
   readonly pauses: string[] = []
   readonly unpauses: string[] = []
   sweeps = 0
+  interruptedSweeps = 0
   pendingGate(_roomId: string, _filmId: string): PlanGateState {
     return this.gate
   }
@@ -109,7 +110,7 @@ class FakeExecutor implements ControllerExecutor {
   async answerQuestion(roomId: string, filmId: string, senderId: MatrixUserId, body: string): Promise<void> {
     this.answers.push({ roomId, filmId, senderId, body })
   }
-  async onGateDecision(_roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void> {
+  async onGateDecision(_roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean; reuse?: boolean } | { action: 'veto' }): Promise<void> {
     this.gateDecisions.push({ filmId, senderId, decision })
   }
   supersede(_roomId: string, _filmId: string, reason: string): void {
@@ -117,6 +118,9 @@ class FakeExecutor implements ControllerExecutor {
   }
   sweepExpired(_roomId: string, _filmId: string): void {
     this.sweeps += 1
+  }
+  sweepInterrupted(_roomId: string, _filmId: string): void {
+    this.interruptedSweeps += 1
   }
   pause(_roomId: string, filmId: string): void {
     this.pauses.push(filmId)

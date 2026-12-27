@@ -111,7 +111,7 @@ export interface PlanStep {
 export type PlanMode = 'auto' | 'step'
 
 /** The suspend point a plan record is currently waiting on, if any. */
-export type PlanGateState = 'awaiting-mode' | 'awaiting-step' | 'awaiting-answer' | null
+export type PlanGateState = 'awaiting-mode' | 'awaiting-step' | 'awaiting-answer' | 'awaiting-reuse' | null
 
 /** The whole-plan lifecycle state of one plan record. */
 export type PlanState = 'active' | 'suspended' | 'done' | 'failed' | 'cancelled' | 'expired'
@@ -140,6 +140,14 @@ export interface PlanRecord {
   stepIndex: number
   /** Whole-plan lifecycle state. */
   state: PlanState
+  /**
+   * Interrupted-run resume (reuse checkpoint): when a `failed`/interrupted `run`
+   * step is revived while the room caches already hold frames/clips, the host is
+   * asked whether to REUSE them (`true` → the re-admitted run skips cached
+   * stages/items) or REGENERATE everything (`false`). Absent = not decided yet
+   * (a fresh plan never carries it), read as `false` by the run-admit seam.
+   */
+  reuseCache?: boolean | undefined
   /** Epoch millis when the record was created. */
   createdAt: number
   /** Epoch millis of the last status transition. */

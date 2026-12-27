@@ -130,6 +130,13 @@ export interface CacheCardStore {
    * `NodeHandlerContext.resolveLocalFile` for the ffmpeg concat assembler.
    */
   artifactPath?(roomId: string, relPath: string): string | null
+  /**
+   * Interrupted-run resume: persist the ordered shot-plan line list a
+   * Storyboard run derived, so a later resume can top-up only the missing
+   * frames. OPTIONAL: offline test stores omit it and the shot plan is simply
+   * not persisted (frame top-up then degrades to full regeneration).
+   */
+  setShotPlan?(roomId: string, lines: readonly string[]): void
 }
 
 /** Everything the runner needs to schedule and drive one prompt job. */

@@ -206,5 +206,18 @@
   "video: warming up": "video: قيد التهيئة",
   "video: unreachable": "video: لا يمكن الوصول إليه",
   "speech: warming up": "speech: قيد التهيئة",
-  "speech: unreachable": "speech: لا يمكن الوصول إليه"
+  "speech: unreachable": "speech: لا يمكن الوصول إليه",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "مرحبًا بعودتك — توقف التنفيذ عند الخطوة {0} ({1}). الخطة متوقفة مؤقتًا هناك؛ رد بـ \"retry\" (أو /resume) وسأتابع، مع إعادة استخدام ما تم تخزينه بالفعل.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "عُثر على {0} إطارًا و{1} مقطعًا مخزّنة من التنفيذ الذي توقّف. رد بـ \"reuse\" لإنشاء الأجزاء الناقصة فقط، أو \"regenerate\" لبدء التنفيذ من جديد. (تنتهي صلاحية هذا الطلب بعد 6 ساعات.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "جارٍ إعادة استخدام الإطارات والمقاطع المخزّنة — إنشاء الأجزاء الناقصة فقط.",
+  "Regenerating the run from scratch.": "جارٍ إعادة إنشاء التنفيذ من الصفر.",
+  "Detecting the failure point ...": "جارٍ اكتشاف نقطة الفشل…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "نقطة الفشل: الخطوة {0} ({1}) — توقفت عند لقطة القصة المصورة {2} من {3}.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "نقطة الفشل: الخطوة {0} ({1}) — توقفت عند مقطع الفيديو {2} من {3}.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "نقطة الفشل: الخطوة {0} ({1}) — توقفت أثناء التجميع النهائي (جميع اللقطات والمقاطع تم إنشاؤها).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "نقطة الفشل: الخطوة {0} ({1}) — توقفت قبل إنشاء أي وسائط.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "تم إنشاء {0} من {1} إطارًا من لوحة القصة بالفعل. هل أستأنف بإنشاء الإطارات الـ{2} المتبقية لإكمال المهمة؟ رد بـ \"reuse\" للمتابعة، أو \"regenerate\" لبدء التنفيذ من جديد. (تنتهي صلاحية هذا الطلب بعد 6 ساعات.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "تم إنشاء {0} من {1} مقطعًا فيديو بالفعل. هل أستأنف بإنشاء المقاطع الـ{2} المتبقية لإكمال المهمة؟ رد بـ \"reuse\" للمتابعة، أو \"regenerate\" لبدء التنفيذ من جديد. (تنتهي صلاحية هذا الطلب بعد 6 ساعات.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "تم إنشاء جميع إطارات لوحة القصة ومقاطع الفيديو بالفعل. هل أستأنف بإكمال التوليف النهائي؟ رد بـ \"reuse\" للمتابعة، أو \"regenerate\" لبدء التنفيذ من جديد. (تنتهي صلاحية هذا الطلب بعد 6 ساعات.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "لم يتم إنشاء أي إطار من لوحة القصة أو مقطع فيديو قبل العطل. هل أستأنف التنفيذ من البداية؟ رد بـ \"reuse\" للمتابعة، أو \"regenerate\" لبدء التنفيذ من جديد. (تنتهي صلاحية هذا الطلب بعد 6 ساعات.)"
 }

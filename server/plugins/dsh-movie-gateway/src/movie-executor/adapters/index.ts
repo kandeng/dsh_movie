@@ -260,9 +260,21 @@ async function runImageFanout(
   styleWarnings: readonly string[] | undefined,
 ): Promise<NodeHandlerOutput> {
   const items = fanoutItems(schema, inputs)
+  // Interrupted-run resume: persist the derived shot lines so a later resume
+  // can top-up only the missing frames (the Frames cache stores successes only).
+  if (schema.classType === 'Storyboard') ctx.noteShotPlan?.(items)
   const fanout: NodeFanoutItem[] = []
   let mediaTag = 'canned'
   for (let index = 0; index < items.length; index++) {
+    const shotLine = items[index]!
+    // Interrupted-run resume (REUSED run): a shot line whose storyboard frame is
+    // already cached replays that frame verbatim — no model call, no re-post —
+    // so a partial Frames cache tops up instead of regenerating every frame.
+    const reusedFrame = ctx.reuseFrame?.(shotLine)
+    if (reusedFrame !== undefined) {
+      fanout.push({ artifact: reusedFrame, text: shotLine })
+      continue
+    }
     if (ctx.media === undefined) {
       fanout.push({ artifact: cannedText(schema.classType, `frame ${index + 1}/${items.length}: ${items[index]!.slice(0, 80)}`), text: items[index] })
       continue

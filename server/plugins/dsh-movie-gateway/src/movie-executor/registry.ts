@@ -266,6 +266,23 @@ export interface NodeHandlerContext {
    * verification), so `MediaConcat` degrades to its placeholder.
    */
   resolveLocalFile?: ((artifact: string) => string | null) | undefined
+  /**
+   * Interrupted-run resume: persist the ordered shot-plan line list this
+   * Storyboard firing derived, so a later interrupted run can be resumed from
+   * the exact missing frame. Bound by the dataflow core to the room store's
+   * shot-plan sidecar; absent without a room/store (offline verification).
+   * @param lines - the marker-stripped shot lines, in fan-out order.
+   */
+  noteShotPlan?: ((lines: readonly string[]) => void) | undefined
+  /**
+   * Interrupted-run resume (REUSED run only): the already-cached storyboard
+   * frame uri for one shot line, or `undefined` when that shot has no cached
+   * frame yet. The Storyboard fan-out consults this PER ITEM before calling the
+   * media seam so a partial Frames cache tops up instead of regenerating.
+   * @param shotText - one marker-stripped shot line.
+   * @returns the cached frame artifact ref, or undefined to generate.
+   */
+  reuseFrame?: ((shotText: string) => string | undefined) | undefined
 }
 
 /** One node execution result: the ordered output slot artifacts. */

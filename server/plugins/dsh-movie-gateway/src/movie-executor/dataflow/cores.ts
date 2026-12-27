@@ -29,7 +29,7 @@
  * @module dsh-movie-gateway/movie-executor/dataflow/cores
  */
 
-import { isStoryboardBundleToken, stampBundleRoles, validateI2vBundle, type CacheCard, type CachePiece, type ExecToken, type PromptGraph, type PromptGraphNode, type TokenPiece } from '@dsh-movie/protocol'
+import { isStoryboardBundleToken, PIECE_ROLE, stampBundleRoles, validateI2vBundle, type CacheCard, type CachePiece, type ExecToken, type PromptGraph, type PromptGraphNode, type TokenPiece } from '@dsh-movie/protocol'
 import type { CacheArrival } from '../../workspace-store.ts'
 import { isModelUnavailable } from '../errors.ts'
 import {
@@ -80,6 +80,14 @@ export interface MovieCoreDeps {
   roomId?: string | undefined
   /** The `customer_service` room notifier (D15 notice + D8/P8-M3 echoes). */
   notifier?: RoomNotifier | undefined
+  /**
+   * Interrupted-run resume: a REUSED run. When set (with a bound cache store),
+   * the VideoGenerator core memoizes each clip against its downstream Clips
+   * cache by shot text and replays the cached card instead of a billable
+   * re-generation; `appendCacheCards` dedup keeps the reused card from
+   * duplicating. Absent/false → every clip regenerates (fresh-run semantics).
+   */
+  reuseCache?: boolean | undefined
   /** Job-log sink for skill lifecycle notes. */
   log?: ((line: string) => void) | undefined
 }
@@ -257,6 +265,168 @@ function cacheReplayEmissions(cards: readonly CacheCard[], indices?: readonly nu
 }
 
 /**
+ * Normalize one prompt-graph input value into the link tuples it carries: a
+ * single `[sourceId, slot]` link, a variadic LIST of such links, or nothing
+ * (a widget literal). Mirrors the adapters' `asLink`/`asLinkList` shape gate.
+ * @param value - the raw prompt input value.
+ * @returns the link tuples (empty when the value is not a link / link list).
+ */
+function inputLinks(value: unknown): Array<[string, number]> {
+  const isLink = (entry: unknown): boolean => Array.isArray(entry) && entry.length === 2 && typeof entry[1] === 'number'
+  if (isLink(value)) {
+    const tuple = value as [unknown, number]
+    return [[String(tuple[0]), tuple[1]]]
+  }
+  if (Array.isArray(value) && value.length > 0 && value.every(isLink)) {
+    return (value as Array<[unknown, number]>).map((entry): [string, number] => [String(entry[0]), entry[1]])
+  }
+  return []
+}
+
+/**
+ * The Cache node fed BY `nodeId` (a downstream consumer whose `in` link points
+ * at this node) — the Clips cache sits downstream of its VideoGenerator.
+ * @param graph - the flattened prompt graph.
+ * @param nodeId - the producer node id.
+ * @returns the downstream Cache node's id, or `undefined` when there is none.
+ */
+function downstreamCacheOf(graph: PromptGraph, nodeId: string): string | undefined {
+  for (const [id, node] of Object.entries(graph)) {
+    if (node.class_type !== 'Cache') continue
+    for (const value of Object.values(node.inputs)) {
+      if (inputLinks(value).some((link): boolean => link[0] === nodeId)) return id
+    }
+  }
+  return undefined
+}
+
+/**
+ * The Cache node feeding `nodeId` (a link in this node's inputs points at a
+ * Cache) — the Frames cache sits upstream of the VideoGenerator it conditions.
+ * @param graph - the flattened prompt graph.
+ * @param nodeId - the consumer node id.
+ * @returns the upstream Cache node's id, or `undefined` when there is none.
+ */
+function upstreamCacheOf(graph: PromptGraph, nodeId: string): string | undefined {
+  const node = graph[nodeId]
+  if (node === undefined) return undefined
+  for (const value of Object.values(node.inputs)) {
+    for (const link of inputLinks(value)) {
+      if (graph[link[0]]?.class_type === 'Cache') return link[0]
+    }
+  }
+  return undefined
+}
+
+/**
+ * The shot line a cache card carries: its `PROMPT`-role piece, else its first
+ * TEXT piece (trimmed). A Frames card stores the storyboard bundle's shot text
+ * as the PROMPT piece, so this is the identity the clip memo matches on.
+ * @param card - the cache card.
+ * @returns the shot text (empty when the card carries none).
+ */
+function cardPromptText(card: CacheCard): string {
+  const prompt = card.pieces.find((piece): boolean => piece.role === PIECE_ROLE.PROMPT)
+  if (prompt !== undefined) return prompt.artifact.trim()
+  const text = card.pieces.find((piece): boolean => (piece.sourceType ?? '').toUpperCase() === 'TEXT')
+  return (text?.artifact ?? '').trim()
+}
+
+/**
+ * The shot line a storyboard bundle token carries: its `PROMPT`-role piece,
+ * else its first TEXT piece (trimmed).
+ * @param token - the incoming bundle token.
+ * @returns the shot text (empty when the token carries none).
+ */
+function bundleShotText(token: ExecToken): string {
+  const prompt = token.pieces.find((piece): boolean => piece.role === PIECE_ROLE.PROMPT)
+  if (prompt !== undefined) return prompt.artifact.trim()
+  const text = token.pieces.find((piece): boolean => (piece.type ?? '').toUpperCase() === 'TEXT')
+  return (text?.artifact ?? '').trim()
+}
+
+/**
+ * The clip uri a Clips cache card carries: its VIDEO/CLIP/MOVIE piece, else its
+ * first non-empty artifact.
+ * @param card - the Clips cache card.
+ * @returns the clip artifact ref (empty when the card carries none).
+ */
+function cardClipUri(card: CacheCard): string {
+  const clip = card.pieces.find((piece): boolean => ['VIDEO', 'CLIP', 'MOVIE'].includes((piece.sourceType ?? '').toUpperCase()))
+  if (clip !== undefined) return clip.artifact
+  return card.pieces.find((piece): boolean => piece.artifact !== '')?.artifact ?? ''
+}
+
+/**
+ * The storyboard frame uri a Frames cache card carries: its `FIRST`-role piece,
+ * else its first IMAGE piece (empty when the card carries neither). The frame
+ * memo reuses this artifact verbatim for a matched shot line.
+ * @param card - the Frames cache card.
+ * @returns the frame artifact ref (empty when the card carries none).
+ */
+function cardFrameUri(card: CacheCard): string {
+  const first = card.pieces.find((piece): boolean => piece.role === PIECE_ROLE.FIRST)
+  if (first !== undefined && first.artifact !== '') return first.artifact
+  const image = card.pieces.find((piece): boolean => (piece.sourceType ?? '').toUpperCase() === 'IMAGE')
+  return image?.artifact ?? ''
+}
+
+/**
+ * Interrupted-run resume: the per-shot clip memo for a REUSED VideoGenerator
+ * firing. The reused run replays the Frames cache, so this generator fires once
+ * per shot bundle in frame order; each bundle's shot text is looked up in the
+ * upstream Frames cache to recover the shot's index, which is also its position
+ * in the downstream Clips cache (clips are generated in frame order and, after
+ * an interruption, form a PREFIX of the shots). When every bundle token in the
+ * firing maps to an already-cached clip, the matched cards are replayed verbatim
+ * (their exact pieces) with NO model call; any shot without a cached clip yields
+ * `undefined` so the firing regenerates normally (a partial clip cache tops up
+ * rather than truncates).
+ * @param graph - the flattened prompt graph.
+ * @param nodeId - this VideoGenerator node's id.
+ * @param store - the room's cache card store.
+ * @param roomId - the room the run belongs to.
+ * @param tokens - this firing's popped tokens.
+ * @returns the replay emissions + matched cards, or `undefined` when not every
+ *   bundle token has a cached clip (fall through to generation).
+ */
+function reuseClipEmissions(
+  graph: PromptGraph,
+  nodeId: string,
+  store: CacheCardStore,
+  roomId: string,
+  tokens: readonly ExecToken[],
+): { emissions: TokenEmission[]; cards: CacheCard[] } | undefined {
+  const bundles = tokens.filter((token): boolean => isStoryboardBundleToken(token))
+  if (bundles.length === 0) return undefined
+  const clipCacheId = downstreamCacheOf(graph, nodeId)
+  if (clipCacheId === undefined) return undefined
+  const clipCards = store.getCacheCards(roomId, clipCacheId)
+  if (clipCards.length === 0) return undefined
+  const frameCacheId = upstreamCacheOf(graph, nodeId)
+  if (frameCacheId === undefined) return undefined
+  const frameCards = store.getCacheCards(roomId, frameCacheId)
+  const frameIndexByText = new Map<string, number>()
+  frameCards.forEach((card, index): void => {
+    const text = cardPromptText(card)
+    if (text !== '' && !frameIndexByText.has(text)) frameIndexByText.set(text, index)
+  })
+  const matched: CacheCard[] = []
+  const matchedIndices: number[] = []
+  for (const token of bundles) {
+    const shotText = bundleShotText(token)
+    if (shotText === '') return undefined
+    const frameIndex = frameIndexByText.get(shotText)
+    if (frameIndex === undefined) return undefined
+    const card = clipCards[frameIndex]
+    if (card === undefined) return undefined
+    matched.push(card)
+    matchedIndices.push(frameIndex)
+  }
+  return { emissions: cacheReplayEmissions(matched, matchedIndices), cards: matched }
+}
+
+/**
  * Build the dataflow core factory for one run.
  * @param deps - graph + room/cache/skill seams (the batch `RunPromptDeps`
  * subset that lives BELOW the engine; model seams ride `CoreSeams`).
@@ -269,6 +439,9 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
   const roomEchoes = deps.notifier !== undefined && roomId !== undefined && roomId !== ''
   const notifier = deps.notifier
   const controlVerdictDep = deps.controlVerdict
+  // Interrupted-run resume: a REUSED run memoizes each VideoGenerator clip
+  // against the downstream Clips cache (see `reuseClipEmissions`).
+  const reuseCache = deps.reuseCache === true
 
   /**
    * df14b: the Loop node's STATEFUL dataflow core. The factory builds one per
@@ -642,6 +815,33 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                   (cacheStore as CacheCardStore).artifactPath!(roomId as string, artifact),
               }
             : {}),
+          // Interrupted-run resume: persist the shot-plan lines a Storyboard
+          // firing derives so a later resume can top-up the missing frames.
+          ...(cacheEnabled
+            ? {
+                noteShotPlan: (lines: readonly string[]): void => {
+                  ;(cacheStore as CacheCardStore).setShotPlan?.(roomId as string, lines)
+                },
+              }
+            : {}),
+          // Interrupted-run resume (REUSED run): the per-shot frame memo. The
+          // Frames cache sits DOWNSTREAM of the Storyboard it conditions, so a
+          // matched shot line replays its cached frame with no model call.
+          ...(reuseCache && cacheEnabled
+            ? {
+                reuseFrame: (shotText: string): string | undefined => {
+                  if (shotText === '') return undefined
+                  const frameCacheId = downstreamCacheOf(deps.graph, nodeId)
+                  if (frameCacheId === undefined) return undefined
+                  const match = (cacheStore as CacheCardStore)
+                    .getCacheCards(roomId as string, frameCacheId)
+                    .find((card): boolean => cardPromptText(card) === shotText)
+                  if (match === undefined) return undefined
+                  const uri = cardFrameUri(match)
+                  return uri === '' ? undefined : uri
+                },
+              }
+            : {}),
           nodeTitle: (sourceId: string): string => {
             const sourceNode = deps.graph[sourceId]
             const title = sourceNode?._meta?.title
@@ -693,6 +893,27 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
               throw new Error(
                 `i2v bundle from node ${token.srcNode} failed shape validation: ${shape.problems.join('; ')}`,
               )
+            }
+          }
+        }
+
+        /* -- Interrupted-run resume: per-shot clip memo (reuseCache only). A
+           reused run replays the Frames cache, so this VideoGenerator fires once
+           per shot bundle in frame order. When the shot already has a clip card
+           in the downstream Clips cache, replay that card verbatim instead of a
+           billable re-generation — the Clips cache's idempotent append no-ops
+           the duplicate, and the clip is NOT re-posted to the room (it was
+           already shown during the interrupted run). A shot without a cached
+           clip falls through to normal generation, so a partial clip cache tops
+           up rather than truncates. ------------------------------------- */
+        if (classType === 'VideoGenerator' && reuseCache && cacheEnabled) {
+          const reused = reuseClipEmissions(deps.graph, nodeId, cacheStore as CacheCardStore, roomId as string, input.tokens)
+          if (reused !== undefined) {
+            return {
+              emissions: reused.emissions,
+              artifact: `[VideoGenerator] reused ${String(reused.cards.length)} cached clip(s)`,
+              media: false,
+              outputs: [reused.cards.map((card): string => cardClipUri(card))],
             }
           }
         }

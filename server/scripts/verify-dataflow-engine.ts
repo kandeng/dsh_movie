@@ -896,6 +896,145 @@ async function main(): Promise<void> {
     check('T20 the model was never called', seamCalls === 0 && recorder.failed.length === 1, `seamCalls=${String(seamCalls)}`)
   }
 
+  // Interrupted-run resume (Task 3) — the VideoGenerator per-shot clip memo. A
+  // REUSED run replays the pre-seeded Frames cache as bundle tokens; a shot
+  // whose frame index already has a clip card in the downstream Clips cache is
+  // replayed verbatim with ZERO model calls, while a shot with no cached clip
+  // falls through to generation (a partial clip cache tops up, never truncates).
+  // NOTE: this local store mirrors the REAL workspace-store append dedup
+  // (source-scoped piece-artifact multiset equality — verified separately in
+  // verify-director). Without it the reused clip would re-land in the Clips
+  // cache and falsely satisfy the missing shot's index lookup; with it the
+  // reused clip-1 is skipped, so only the genuinely-missing shot 2 generates.
+  {
+    const room = '!room:reuse-memo'
+    const base = makeCardStore()
+    const multiset = (pieces: ReadonlyArray<{ artifact: string }>): string =>
+      pieces.map((piece): string => piece.artifact).filter((artifact): boolean => artifact !== '').sort().join('\u0000')
+    const store: TestCardStore = {
+      ...base,
+      appendCacheCards(roomId: string, nodeId: string, arrivals: Array<{ sourceName: string; pieces: CacheCard['pieces'] }>): CacheCard[] {
+        const existing = base.getCacheCards(roomId, nodeId)
+        const fresh = arrivals.filter((arrival): boolean => {
+          const key = multiset(arrival.pieces)
+          return key === '' || !existing.some((card): boolean => card.sourceName === arrival.sourceName && multiset(card.pieces) === key)
+        })
+        return base.appendCacheCards(roomId, nodeId, fresh)
+      },
+    }
+    // Frames cache (a SOURCE cache: no inbound link) holds BOTH shots; the Clips
+    // cache holds ONLY shot 1's clip (the run was interrupted mid shot 2).
+    store.appendCacheCards(room, 'FC', [
+      { sourceName: 'Storyboard', pieces: [{ artifact: 'shot 1', sourceType: 'TEXT', role: 'PROMPT', bundle: 0 }, { artifact: 'https://img/f1.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 0 }] },
+      { sourceName: 'Storyboard', pieces: [{ artifact: 'shot 2', sourceType: 'TEXT', role: 'PROMPT', bundle: 1 }, { artifact: 'https://img/f2.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 1 }] },
+    ])
+    store.appendCacheCards(room, 'CC', [
+      { sourceName: 'Video Generator', pieces: [{ artifact: 'https://v/clip-1.mp4', sourceType: 'VIDEO' }] },
+    ])
+    const graph = graphOf({
+      FC: { classType: 'Cache', inputs: {} },
+      V: { classType: 'VideoGenerator', inputs: { in: ['FC', 0] } },
+      CC: { classType: 'Cache', inputs: { in: ['V', 0] } },
+      S: { classType: 'SaveOutput', inputs: { media: ['CC', 0] } },
+    })
+    let seamCalls = 0
+    const vResults: CoreResult[] = []
+    const recorder = makeRecorder()
+    const sink: DataflowEventSink = {
+      ...recorder,
+      tokenExecuted(nodeId: string, token: ExecToken, result: CoreResult): void {
+        recorder.tokenExecuted(nodeId, token, result)
+        if (nodeId === 'V') vResults.push(result)
+      },
+    }
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-reuse-memo',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: store, roomId: room, reuseCache: true }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://v/clip-2.mp4', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink,
+      concurrency: 1,
+    })
+    check('reuse-memo run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check('reuse-memo: the VideoGenerator fired once per shot bundle', vResults.length === 2, `firings=${String(vResults.length)}`)
+    check('reuse-memo: exactly ONE model call (the missing shot 2 only; shot 1 = ZERO)', seamCalls === 1, `seamCalls=${String(seamCalls)}`)
+    const reused = vResults.find((r): boolean => (r.artifact ?? '').includes('reused'))
+    check(
+      'reuse-memo: shot 1 replayed its cached clip uri with no re-generation',
+      reused !== undefined && reused.emissions[0]?.pieces.some((p): boolean => p.artifact === 'https://v/clip-1.mp4') === true,
+      JSON.stringify(vResults.map((r): string => r.artifact ?? '')),
+    )
+  }
+
+  // Frame-memo top-up (interrupted-run resume, REUSED run): a Storyboard whose
+  // downstream Frames cache already holds frame 1 of 2 replays that frame
+  // verbatim (ZERO model calls) and generates ONLY the missing frame 2 — a
+  // partial Frames cache tops up instead of regenerating every storyboard frame.
+  {
+    const room = '!room:frame-memo'
+    const store = makeCardStore()
+    // The Frames cache holds ONLY shot A's frame (the run was interrupted mid
+    // shot B). Its PROMPT piece is the shot line the memo matches on; its FIRST
+    // image piece is the artifact reused verbatim.
+    store.appendCacheCards(room, 'FC', [
+      { sourceName: 'Storyboard', pieces: [{ artifact: 'shot A', sourceType: 'TEXT', role: 'PROMPT', bundle: 0 }, { artifact: 'https://img/fA.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 0 }] },
+    ])
+    const graph = graphOf({
+      T: { classType: 'TextInput', inputs: { text: 'shot A\nshot B' } },
+      SB: { classType: 'Storyboard', inputs: { prompt: ['T', 0] } },
+      FC: { classType: 'Cache', inputs: { in: ['SB', 0] } },
+      S: { classType: 'SaveOutput', inputs: { media: ['FC', 0] } },
+    })
+    let seamCalls = 0
+    const sbResults: CoreResult[] = []
+    const recorder = makeRecorder()
+    const sink: DataflowEventSink = {
+      ...recorder,
+      tokenExecuted(nodeId: string, token: ExecToken, result: CoreResult): void {
+        recorder.tokenExecuted(nodeId, token, result)
+        if (nodeId === 'SB') sbResults.push(result)
+      },
+    }
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-frame-memo',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: store, roomId: room, reuseCache: true }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://img/fB.png', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink,
+      concurrency: 1,
+    })
+    check('frame-memo run completes', outcome.status === 'completed', JSON.stringify(outcome))
+    check('frame-memo: the Storyboard fired once and emitted both frames', sbResults.length === 1 && (sbResults[0]?.emissions.length ?? 0) === 2, `firings=${String(sbResults.length)} emissions=${String(sbResults[0]?.emissions.length ?? 0)}`)
+    check('frame-memo: exactly ONE model call (the missing frame 2 only; frame 1 = ZERO)', seamCalls === 1, `seamCalls=${String(seamCalls)}`)
+    const emissions = sbResults[0]?.emissions ?? []
+    check(
+      'frame-memo: shot A replayed its cached frame uri verbatim (frame order preserved)',
+      emissions[0]?.pieces.some((p): boolean => p.artifact === 'https://img/fA.png') === true &&
+        emissions[1]?.pieces.some((p): boolean => p.artifact === 'https://img/fB.png') === true,
+      JSON.stringify(emissions.map((e): string[] => e.pieces.map((p): string => p.artifact))),
+    )
+  }
+
   // T25 — df14a N-way Switch (first-true-wins): with a constant-true condition
   // skill the router polls branch 0 first, selects it, and forwards the token
   // down ONLY output slot 0. Branch 1 never receives a token, so its sink stays

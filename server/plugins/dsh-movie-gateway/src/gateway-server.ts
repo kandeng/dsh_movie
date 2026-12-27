@@ -700,8 +700,8 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
         logger,
         roomHost: (roomId: string): Promise<MatrixUserId | null> => identity.roomHost(roomId),
         editCanvas: (roomId: string, author: MatrixUserId, intent: string, label: string): Promise<{ committed: boolean; rev: number | undefined }> => runActForRoom(roomId, author, intent, label),
-        admitRun: async (prompt: PromptGraph, roomId: string, filmId: string): Promise<{ ok: true; promptId: string } | { ok: false; message: string }> => {
-          const result = await admitPromptRun(prompt, roomId, '', filmId)
+        admitRun: async (prompt: PromptGraph, roomId: string, filmId: string, options?: { reuseCache?: boolean }): Promise<{ ok: true; promptId: string } | { ok: false; message: string }> => {
+          const result = await admitPromptRun(prompt, roomId, '', filmId, options?.reuseCache === true)
           if (result.ok) return { ok: true, promptId: result.promptId }
           const message = typeof result.body['message'] === 'string' ? result.body['message'] : 'the run was rejected'
           return { ok: false, message }
@@ -1219,6 +1219,41 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (!resumed) return t(locale, 'I could not resume that film — it has no saved state.')
     activeRooms.add(roomId)
     console.log('[movie-gateway] /resume room=%s film=%s', roomId, filmId)
+    // Detect → report → ask: when the run was crash-interrupted mid-step, name
+    // the failure point (down to the exact storyboard frame / video clip) and
+    // ask permission to resume from there reusing cached media, instead of the
+    // vague "picked up where it left off" ack. Three ordered messages: the
+    // detecting notice + the report are posted here; the question is RETURNED so
+    // `deliverSlash` posts it last. No resumable interruption → the plain ack.
+    if (planExecutor !== undefined) {
+      await notifier.postText(roomId, t(locale, 'Detecting the failure point ...'))
+      const diag = planExecutor.diagnoseInterrupted(roomId, filmId)
+      if (diag !== null) {
+        const stepNo = diag.stepIndex + 1
+        const report = diag.stage === 'frame'
+          ? t(locale, 'Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.', stepNo, diag.goal, diag.failedIndex, diag.total)
+          : diag.stage === 'clip'
+            ? t(locale, 'Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.', stepNo, diag.goal, diag.failedIndex, diag.total)
+            : diag.stage === 'assembly'
+              ? t(locale, 'Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).', stepNo, diag.goal)
+              : t(locale, 'Failure point: step {0} ({1}) — stopped before any media was generated.', stepNo, diag.goal)
+        await notifier.postText(roomId, report)
+        // Ask with the EXACT failure point (generated / total / remaining) rather
+        // than a vague "resume from the failure point" — so the host sees which
+        // storyboard frames or video clips are still missing before approving.
+        const generated = diag.stage === 'clip' ? diag.clips : diag.stage === 'frame' ? diag.frames : 0
+        const remaining = Math.max(0, diag.total - generated)
+        const question = diag.stage === 'frame'
+          ? t(locale, 'Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply "reuse" to continue, or "regenerate" to start the run fresh. (This request expires in 6 hours.)', diag.frames, diag.total, remaining)
+          : diag.stage === 'clip'
+            ? t(locale, 'Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply "reuse" to continue, or "regenerate" to start the run fresh. (This request expires in 6 hours.)', diag.clips, diag.total, remaining)
+            : diag.stage === 'assembly'
+              ? t(locale, 'All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply "reuse" to continue, or "regenerate" to start the run fresh. (This request expires in 6 hours.)')
+              : t(locale, 'No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply "reuse" to continue, or "regenerate" to start the run fresh. (This request expires in 6 hours.)')
+        const prepared = planExecutor.prepareReuseGate(roomId, filmId, question)
+        if (prepared !== null) return prepared
+      }
+    }
     return t(locale, 'Film resumed — picking up where it left off.')
   }
 
@@ -1397,7 +1432,13 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     // controller also sweeps inside its turn). Gates are FILM-scoped, so sweep
     // the room's active film.
     const sweepFilmId = filmStore.activeFilm(roomId)
-    if (sweepFilmId !== null) planExecutor?.sweepExpired(roomId, sweepFilmId)
+    if (sweepFilmId !== null) {
+      planExecutor?.sweepExpired(roomId, sweepFilmId)
+      // Park a crash-interrupted plan (gateway restarted mid-run) as resumable
+      // and post the welcome-back notice, so a returning user resumes instead of
+      // regenerating the whole workflow.
+      planExecutor?.sweepInterrupted(roomId, sweepFilmId)
+    }
     const utterance = envelopeUtterance(message, body)
     // The turn is now actually running: flip the out-of-band status to "thinking"
     // and guarantee it is cleared once the reply has been posted (or on error),
@@ -2741,7 +2782,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
    *   the room's ACTIVE film is resolved, and a room with no film registers no
    *   graph routing (its frames drive no belief card).
    */
-  async function admitPromptRun(prompt: PromptGraph, roomId: string, clientId: string, filmId?: string): Promise<AdmitRunResult> {
+  async function admitPromptRun(prompt: PromptGraph, roomId: string, clientId: string, filmId?: string, reuseCache?: boolean): Promise<AdmitRunResult> {
     const validation = validatePromptGraph(prompt)
     if (!validation.ok) {
       return { ok: false, status: 400, body: { error: 'invalid_prompt', message: 'prompt graph failed validation', node_errors: validation.nodeErrors } }
@@ -2842,6 +2883,9 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
           tool: new SpawnToolStep(),
           availability: executorAvailability,
           ...(roomId === '' ? {} : { roomId }),
+          // Interrupted-run resume: a reused run carries the flag so the dataflow
+          // core's per-item clip memo reuses cached clips (no billable re-gen).
+          ...(reuseCache === true ? { reuseCache: true } : {}),
           cache: workflowStore,
           notifier,
           logger,

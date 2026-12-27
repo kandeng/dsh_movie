@@ -206,5 +206,18 @@
   "video: warming up": "video: đang khởi động",
   "video: unreachable": "video: không thể kết nối",
   "speech: warming up": "speech: đang khởi động",
-  "speech: unreachable": "speech: không thể kết nối"
+  "speech: unreachable": "speech: không thể kết nối",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "Chào mừng trở lại — quá trình của bạn đã dừng ở bước {0} ({1}). Kế hoạch đang tạm dừng tại đó; hãy trả lời \"retry\" (hoặc /resume) và tôi sẽ tiếp tục, tái sử dụng những gì đã được lưu trong bộ nhớ đệm.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Đã tìm thấy {0} khung hình và {1} đoạn phim đã lưu trong bộ nhớ đệm từ quá trình bị gián đoạn. Trả lời \"reuse\" để chỉ tạo những phần còn thiếu, hoặc \"regenerate\" để bắt đầu lại từ đầu. (Yêu cầu này sẽ hết hạn sau 6 giờ.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "Đang tái sử dụng các khung hình và đoạn phim đã lưu — chỉ tạo những phần còn thiếu.",
+  "Regenerating the run from scratch.": "Đang tạo lại từ đầu.",
+  "Detecting the failure point ...": "Đang phát hiện điểm lỗi…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "Điểm lỗi: bước {0} ({1}) — dừng ở khung hình phân cảnh thứ {2} trong {3}.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "Điểm lỗi: bước {0} ({1}) — dừng ở đoạn video thứ {2} trong {3}.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "Điểm lỗi: bước {0} ({1}) — dừng trong quá trình lắp ghép cuối (tất cả khung hình và đoạn video đã được tạo).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "Điểm lỗi: bước {0} ({1}) — dừng trước khi bất kỳ phương tiện nào được tạo.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Đã tạo {0} trong tổng số {1} khung hình storyboard. Tôi có nên tiếp tục bằng cách tạo {2} khung hình còn lại để hoàn thành công việc không? Trả lời \"reuse\" để tiếp tục, hoặc \"regenerate\" để bắt đầu lại từ đầu. (Yêu cầu này sẽ hết hạn sau 6 giờ.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Đã tạo {0} trong tổng số {1} đoạn phim. Tôi có nên tiếp tục bằng cách tạo {2} đoạn phim còn lại để hoàn thành công việc không? Trả lời \"reuse\" để tiếp tục, hoặc \"regenerate\" để bắt đầu lại từ đầu. (Yêu cầu này sẽ hết hạn sau 6 giờ.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Tất cả khung hình storyboard và đoạn phim đã được tạo. Tôi có nên tiếp tục bằng cách hoàn tất việc ghép nối cuối cùng không? Trả lời \"reuse\" để tiếp tục, hoặc \"regenerate\" để bắt đầu lại từ đầu. (Yêu cầu này sẽ hết hạn sau 6 giờ.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Chưa có khung hình storyboard hay đoạn phim nào được tạo trước khi xảy ra lỗi. Tôi có nên tiếp tục chạy lại từ đầu không? Trả lời \"reuse\" để tiếp tục, hoặc \"regenerate\" để bắt đầu lại từ đầu. (Yêu cầu này sẽ hết hạn sau 6 giờ.)"
 }

@@ -164,11 +164,13 @@ export interface ControllerExecutor {
   /** Record a member's answer to a film's `ask` step and resume. */
   answerQuestion(roomId: string, filmId: string, senderId: MatrixUserId, body: string): Promise<void>
   /** Handle a host approve/veto gate decision on a film's plan. */
-  onGateDecision(roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean } | { action: 'veto' }): Promise<void>
+  onGateDecision(roomId: string, filmId: string, senderId: MatrixUserId, decision: { action: 'approve'; choice?: 'auto' | 'step'; restAuto?: boolean; reuse?: boolean } | { action: 'veto' }): Promise<void>
   /** Cancel a film's live plan (a new act intent supersedes a pending gate). */
   supersede(roomId: string, filmId: string, reason: string): void
   /** Lazily expire a zombie gate on a film's plan. */
   sweepExpired(roomId: string, filmId: string): void
+  /** Park a crash-interrupted (`active` + `running`, no live job) plan as resumable + notify. */
+  sweepInterrupted(roomId: string, filmId: string): void
   /** Suspend a film's live plan for `/stop` (keep steps + stepIndex for resume). */
   pause(roomId: string, filmId: string): void
   /** Resume a film's `/stop`-suspended plan (re-open its gate or continue). */

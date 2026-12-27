@@ -184,6 +184,18 @@ export interface WorkspaceStore {
    */
   deleteCacheCard(roomId: string, nodeId: string, seq: number): CacheCard[]
 
+  /* --- Interrupted-run resume: the persisted shot-plan line list --- */
+
+  /**
+   * Persist the ordered shot-plan line list a Storyboard run derived, so an
+   * interrupted run can later be resumed from the exact missing frame (the
+   * Frames cache stores only SUCCEEDED frames; the missing shot lines live
+   * only here). Overwrites any prior list for the room.
+   */
+  setShotPlan(roomId: string, lines: readonly string[]): void
+  /** Read the persisted shot-plan lines (empty when none was stored). */
+  getShotPlan(roomId: string): string[]
+
   /* --- df20 posted-frame anchors (`posted-frames.json` sidecar) --- */
 
   /**
@@ -552,11 +564,29 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
       if (arrivals.length === 0) return readCacheEntry(roomId, nodeId).cards
       const entry = readCacheEntry(roomId, nodeId)
       const now = Date.now()
+      // Interrupted-run resume: a REUSED clip/frame emission replays an
+      // already-stored card's exact pieces; appending it again would duplicate
+      // the card (desyncing seq / replay order and re-cutting a doubled montage).
+      // Dedup on the (sourceName, piece-artifact multiset) identity so a reused
+      // arrival is a no-op while genuinely new arrivals still land in order.
+      const multiset = (pieces: readonly CachePiece[]): string =>
+        pieces
+          .map((piece): string => piece.artifact)
+          .filter((artifact): boolean => artifact !== '')
+          .sort()
+          .join('\u0000')
+      let changed = false
       for (const arrival of arrivals) {
+        const key = multiset(arrival.pieces)
+        const duplicate = key !== '' && entry.cards.some(
+          (card): boolean => card.sourceName === arrival.sourceName && multiset(card.pieces) === key,
+        )
+        if (duplicate) continue
         entry.seq += 1
         entry.cards.push({ seq: entry.seq, sourceName: arrival.sourceName, arrivedAt: now, pieces: arrival.pieces })
+        changed = true
       }
-      writeCacheEntry(roomId, nodeId, entry)
+      if (changed) writeCacheEntry(roomId, nodeId, entry)
       return entry.cards
     },
 
@@ -570,6 +600,16 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
       }
       writeCacheEntry(roomId, nodeId, entry)
       return entry.cards
+    },
+
+    setShotPlan(roomId: string, lines: readonly string[]): void {
+      writeJson(join(roomDir(roomId), 'shot-plan.json'), { lines: [...lines] })
+    },
+
+    getShotPlan(roomId: string): string[] {
+      const stored = readJson<{ lines?: unknown }>(join(roomDir(roomId), 'shot-plan.json'))
+      if (stored === null || !Array.isArray(stored.lines)) return []
+      return stored.lines.filter((line): line is string => typeof line === 'string')
     },
 
     reorderCacheCards(roomId: string, nodeId: string, order: number[]): CacheCard[] {

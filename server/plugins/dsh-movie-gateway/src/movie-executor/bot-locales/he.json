@@ -206,5 +206,18 @@
   "video: warming up": "video: מתחמם",
   "video: unreachable": "video: לא זמין",
   "speech: warming up": "speech: מתחמם",
-  "speech: unreachable": "speech: לא זמין"
+  "speech: unreachable": "speech: לא זמין",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "ברוך שובך — ההרצה שלך נעצרה בשלב {0} ({1}). התוכנית מושהית שם; השב \"retry\" (או /resume) ואמשיך, תוך שימוש חוזר במה שכבר נשמר במטמון.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "נמצאו {0} תמונות ו-{1} סרטונים במטמון מההרצה שנקטעה. השב \"reuse\" כדי ליצור רק את החלקים החסרים, או \"regenerate\" כדי להתחיל את ההרצה מחדש. (בקשה זו פגה תוך 6 שעות.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "משתמש מחדש בתמונות ובסרטונים שבמטמון — יוצר רק את החסר.",
+  "Regenerating the run from scratch.": "יוצר את ההרצה מחדש מההתחלה.",
+  "Detecting the failure point ...": "מזהה את נקודת הכשל…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "נקודת הכשל: שלב {0} ({1}) — נעצר בתמונת לוח התכנון {2} מתוך {3}.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "נקודת הכשל: שלב {0} ({1}) — נעצר בקטע הווידאו {2} מתוך {3}.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "נקודת הכשל: שלב {0} ({1}) — נעצר במהלך ההרכבה הסופית (כל התמונות והקטעים כבר נוצרו).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "נקודת הכשל: שלב {0} ({1}) — נעצר לפני שנוצרה כל מדיה.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "כבר נוצרו {0} מתוך {1} תמונות סטוריבורד. האם לחדש על ידי יצירת {2} התמונות הנותרות כדי לסיים את המשימה? השב \"reuse\" כדי להמשיך, או \"regenerate\" כדי להתחיל את ההרצה מחדש. (בקשה זו פגה תוך 6 שעות.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "כבר נוצרו {0} מתוך {1} סרטוני וידאו. האם לחדש על ידי יצירת {2} הסרטונים הנותרים כדי לסיים את המשימה? השב \"reuse\" כדי להמשיך, או \"regenerate\" כדי להתחיל את ההרצה מחדש. (בקשה זו פגה תוך 6 שעות.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "כל תמונות הסטוריבורד וסרטוני הווידאו כבר נוצרו. האם לחדש על ידי סיום ההרכבה הסופית? השב \"reuse\" כדי להמשיך, או \"regenerate\" כדי להתחיל את ההרצה מחדש. (בקשה זו פגה תוך 6 שעות.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "לא נוצרו תמונות סטוריבורד או סרטוני וידאו לפני הכשל. האם לחדש את ההרצה מההתחלה? השב \"reuse\" כדי להמשיך, או \"regenerate\" כדי להתחיל את ההרצה מחדש. (בקשה זו פגה תוך 6 שעות.)"
 }

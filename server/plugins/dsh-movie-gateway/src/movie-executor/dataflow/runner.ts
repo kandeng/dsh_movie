@@ -65,6 +65,12 @@ export interface RunDataflowPromptDeps extends RunPromptDeps {
    * never spawn a child process.
    */
   tool?: ToolStep | undefined
+  /**
+   * Interrupted-run resume: a REUSED run. When set (and a room cache store is
+   * bound), the VideoGenerator core memoizes each clip against the Clips cache
+   * by shot text and reuses the cached uri instead of a billable re-generation.
+   */
+  reuseCache?: boolean | undefined
 }
 
 /** Defaults: enough headroom for real runs, tight enough to never hang a room. */
@@ -247,6 +253,7 @@ export async function runDataflowPrompt(
       ...(deps.roomId === undefined ? {} : { roomId: deps.roomId }),
       ...(deps.notifier === undefined ? {} : { notifier: deps.notifier }),
       ...(deps.resolveSubroutine === undefined ? {} : { resolveSubroutine: deps.resolveSubroutine }),
+      ...(deps.reuseCache === true ? { reuseCache: true } : {}),
       runSubroutine,
       log: (line): void => job.append(line, { channel: 'log' }),
     }),

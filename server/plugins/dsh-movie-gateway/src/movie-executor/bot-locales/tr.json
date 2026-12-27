@@ -206,5 +206,18 @@
   "video: warming up": "video: ısınıyor",
   "video: unreachable": "video: ulaşılamıyor",
   "speech: warming up": "speech: ısınıyor",
-  "speech: unreachable": "speech: ulaşılamıyor"
+  "speech: unreachable": "speech: ulaşılamıyor",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "Tekrar hoş geldiniz — çalışmanız {0}. adımda ({1}) durdu. Plan orada duraklatıldı; \"retry\" (veya /resume) yanıtını verin, önbelleğe alınmış olanları yeniden kullanarak devam edeyim.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Kesintiye uğrayan çalışmadan {0} önbelleğe alınmış kare ve {1} önbelleğe alınmış klip bulundu. Yalnızca eksik bölümleri oluşturmak için \"reuse\", çalışmayı baştan başlatmak için \"regenerate\" yanıtını verin. (Bu istek 6 saat içinde sona erer.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "Önbelleğe alınmış kareler ve klipler yeniden kullanılıyor — yalnızca eksik olanlar oluşturuluyor.",
+  "Regenerating the run from scratch.": "Çalışma baştan oluşturuluyor.",
+  "Detecting the failure point ...": "Hata noktası tespit ediliyor…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "Hata noktası: adım {0} ({1}) — {2}/{3}. storyboard karesinde durdu.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "Hata noktası: adım {0} ({1}) — {2}/{3}. video klibinde durdu.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "Hata noktası: adım {0} ({1}) — son birleştirme sırasında durdu (tüm kareler ve klipler zaten oluşturuldu).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "Hata noktası: adım {0} ({1}) — herhangi bir medya oluşturulmadan önce durdu.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "{1} storyboard karesinden {0} tanesi zaten oluşturuldu. Kalan {2} kareyi oluşturarak görevi bitirmek için sürdürülsün mü? Devam etmek için \"reuse\", çalışmayı baştan başlatmak için \"regenerate\" yanıtını verin. (Bu istek 6 saat içinde sona erer.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "{1} video klipten {0} tanesi zaten oluşturuldu. Kalan {2} klibi oluşturarak görevi bitirmek için sürdürülsün mü? Devam etmek için \"reuse\", çalışmayı baştan başlatmak için \"regenerate\" yanıtını verin. (Bu istek 6 saat içinde sona erer.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Tüm storyboard kareleri ve video klipleri zaten oluşturuldu. Son montajı tamamlayarak sürdürülsün mü? Devam etmek için \"reuse\", çalışmayı baştan başlatmak için \"regenerate\" yanıtını verin. (Bu istek 6 saat içinde sona erer.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Hata oluşmadan önce hiçbir storyboard karesi veya video klibi oluşturulmadı. Çalışmayı baştan sürdürülsün mü? Devam etmek için \"reuse\", çalışmayı baştan başlatmak için \"regenerate\" yanıtını verin. (Bu istek 6 saat içinde sona erer.)"
 }

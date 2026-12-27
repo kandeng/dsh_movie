@@ -206,5 +206,18 @@
   "video: warming up": "video: in fase di avvio",
   "video: unreachable": "video: non raggiungibile",
   "speech: warming up": "speech: in fase di avvio",
-  "speech: unreachable": "speech: non raggiungibile"
+  "speech: unreachable": "speech: non raggiungibile",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "Bentornato — la tua esecuzione si è fermata al passaggio {0} ({1}). Il piano è in pausa lì; rispondi \"retry\" (o /resume) e continuerò, riutilizzando ciò che è già in cache.",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Trovati {0} frame e {1} clip in cache dall'esecuzione interrotta. Rispondi \"reuse\" per generare solo le parti mancanti, o \"regenerate\" per ricominciare da capo. (Questa richiesta scade tra 6 ore.)",
+  "Reusing the cached frames and clips — generating only what is missing.": "Riutilizzo dei frame e delle clip in cache — genero solo ciò che manca.",
+  "Regenerating the run from scratch.": "Rigenerazione dell'esecuzione da zero.",
+  "Detecting the failure point ...": "Rilevamento del punto di errore…",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "Punto di errore: passo {0} ({1}) — interrotto al fotogramma dello storyboard {2} di {3}.",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "Punto di errore: passo {0} ({1}) — interrotto alla clip video {2} di {3}.",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "Punto di errore: passo {0} ({1}) — interrotto durante l'assemblaggio finale (tutti i fotogrammi e le clip già generati).",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "Punto di errore: passo {0} ({1}) — interrotto prima che venisse generato alcun media.",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Ho già generato {0} frame su {1} dello storyboard. Devo riprendere generando i {2} frame rimanenti per completare il lavoro? Rispondi \"reuse\" per continuare, o \"regenerate\" per ricominciare da capo. (Questa richiesta scade tra 6 ore.)",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Ho già generato {0} clip su {1} video. Devo riprendere generando i {2} clip rimanenti per completare il lavoro? Rispondi \"reuse\" per continuare, o \"regenerate\" per ricominciare da capo. (Questa richiesta scade tra 6 ore.)",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Tutti i frame dello storyboard e i clip video sono già stati generati. Devo riprendere completando il montaggio finale? Rispondi \"reuse\" per continuare, o \"regenerate\" per ricominciare da capo. (Questa richiesta scade tra 6 ore.)",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "Nessun frame dello storyboard o clip video è stato generato prima del guasto. Devo riprendere l'esecuzione dall'inizio? Rispondi \"reuse\" per continuare, o \"regenerate\" per ricominciare da capo. (Questa richiesta scade tra 6 ore.)"
 }

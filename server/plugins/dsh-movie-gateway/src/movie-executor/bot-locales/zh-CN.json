@@ -212,5 +212,18 @@
   "Re-cutting the montage…": "正在重新剪辑成片…",
   "Regenerate storyboard frame {0}": "重新生成第 {0} 张分镜画面",
   "Regenerate clip {0}": "重新生成第 {0} 个视频片段",
-  "Noted for {0} #{1} — keep going, or say “apply it” when you are ready.": "已记录关于 {0} #{1} 的修改意见——请继续补充，或在准备好后说“应用”。"
+  "Noted for {0} #{1} — keep going, or say “apply it” when you are ready.": "已记录关于 {0} #{1} 的修改意见——请继续补充，或在准备好后说“应用”。",
+  "Welcome back — your run stopped at step {0} ({1}). The plan is paused there; reply \"retry\" (or /resume) and I will continue, reusing what is already cached.": "欢迎回来——你的生成在第 {0} 步（{1}）停止了。计划已在此暂停；回复\"retry\"（或 /resume），我会继续，并复用已缓存的内容。",
+  "Found {0} cached frame(s) and {1} cached clip(s) from the interrupted run. Reply \"reuse\" to generate only the missing parts, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "从上次中断的运行中找到了 {0} 张已缓存画面和 {1} 个已缓存片段。回复\"reuse\"只生成缺失的部分，或回复\"regenerate\"从头重新开始。（此请求将在 6 小时后过期。）",
+  "Reusing the cached frames and clips — generating only what is missing.": "正在复用已缓存的画面和片段——只生成缺失的部分。",
+  "Regenerating the run from scratch.": "正在从头重新生成。",
+  "Detecting the failure point ...": "正在检测失败点……",
+  "Failure point: step {0} ({1}) — stopped at storyboard frame {2} of {3}.": "失败点：第 {0} 步（{1}）——在第 {2} 张分镜画面（共 {3} 张）处停止。",
+  "Failure point: step {0} ({1}) — stopped at video clip {2} of {3}.": "失败点：第 {0} 步（{1}）——在第 {2} 个视频片段（共 {3} 个）处停止。",
+  "Failure point: step {0} ({1}) — stopped during final assembly (all frames and clips already generated).": "失败点：第 {0} 步（{1}）——在最终合成阶段停止（所有画面和片段均已生成）。",
+  "Failure point: step {0} ({1}) — stopped before any media was generated.": "失败点：第 {0} 步（{1}）——在生成任何媒体之前停止。",
+  "Already generated {0} of {1} storyboard frames. Shall I resume by generating the remaining {2} frames to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "目前已生成 {1} 张分镜画面中的 {0} 张。是否从生成剩余的 {2} 张画面开始，继续完成剩余的任务？回复\"reuse\"继续，或回复\"regenerate\"从头重新开始。（此请求将在 6 小时后过期。）",
+  "Already generated {0} of {1} video clips. Shall I resume by generating the remaining {2} clips to finish the task? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "目前已生成 {1} 段视频片段中的 {0} 段。是否从生成剩余的 {2} 段视频开始，继续完成剩余的任务？回复\"reuse\"继续，或回复\"regenerate\"从头重新开始。（此请求将在 6 小时后过期。）",
+  "All storyboard frames and video clips are already generated. Shall I resume by finishing the final assembly? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "所有分镜画面和视频片段均已生成。是否从完成最终合成开始，继续完成剩余的任务？回复\"reuse\"继续，或回复\"regenerate\"从头重新开始。（此请求将在 6 小时后过期。）",
+  "No storyboard frames or video clips were generated before the failure. Shall I resume the run from the start? Reply \"reuse\" to continue, or \"regenerate\" to start the run fresh. (This request expires in 6 hours.)": "失败前尚未生成任何分镜画面或视频片段。是否从头重新运行？回复\"reuse\"继续，或回复\"regenerate\"从头重新开始。（此请求将在 6 小时后过期。）"
 }
