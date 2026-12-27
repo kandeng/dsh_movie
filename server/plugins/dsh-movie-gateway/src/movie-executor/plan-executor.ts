@@ -73,6 +73,61 @@ export const RUN_STEP_TIMEOUT_MS = 45 * 60 * 1000
 const MAX_EDIT_ATTEMPTS = 2
 
 /**
+ * Describe a workflow graph as topological STAGES for chat presentation.
+ *
+ * A workflow is a DAG, not a list: one node can feed several consumers, so a
+ * flat numbered list of node names would silently invent an order the canvas
+ * does not have. The text form therefore groups nodes by their LONGEST-PATH
+ * level (a node's level = 1 + the maximum level of its predecessors): every
+ * stage lists exactly the nodes that may run once all earlier stages are
+ * done, so parallel branches share ONE stage line, and the stage sequence is
+ * a valid topological order of the graph. A linear pipeline degenerates to
+ * one node per stage, i.e. the familiar numbered chain. Cycles (defensive;
+ * editor graphs are DAGs) degrade a node to level 0 instead of recursing.
+ *
+ * @param graph - the committed HEAD workflow.
+ * @returns one label array per stage, in topological order; a label is the
+ *   node's canvas title (falling back to its class type), in node order.
+ */
+export function workflowStages(graph: WorkflowGraph): string[][] {
+  const preds = new Map<number, number[]>()
+  for (const node of graph.nodes) preds.set(node.id, [])
+  for (const link of graph.links ?? []) {
+    const from = link[1]
+    const to = link[3]
+    if (typeof from !== 'number' || typeof to !== 'number' || from === to) continue
+    const list = preds.get(to)
+    if (list === undefined || !preds.has(from)) continue
+    list.push(from)
+  }
+  const level = new Map<number, number>()
+  const levelOf = (id: number, seen: Set<number>): number => {
+    const cached = level.get(id)
+    if (cached !== undefined) return cached
+    if (seen.has(id)) return 0 // cycle guard
+    seen.add(id)
+    const before = preds.get(id) ?? []
+    const value = before.length === 0 ? 0 : 1 + Math.max(...before.map((pred): number => levelOf(pred, seen)))
+    seen.delete(id)
+    level.set(id, value)
+    return value
+  }
+  const stages: string[][] = []
+  for (const node of graph.nodes) {
+    const at = levelOf(node.id, new Set<number>())
+    while (stages.length <= at) stages.push([])
+    const title = (node.title ?? '').trim()
+    const label = title === '' ? node.type : title
+    const bucket = stages[at]
+    if (bucket === undefined) stages[at] = [label]
+    else bucket.push(label)
+  }
+  // A cycle can leave a low level empty (no true source node); drop empty
+  // stages so the checklist never prints a blank numbered line.
+  return stages.filter((labels): boolean => labels.length > 0)
+}
+
+/**
  * Deterministic retry/continue intent signature (multi-locale). Only consulted
  * when the film's plan is in `failed`, so a free-text "you can retry now"
  * re-drives the pipeline from the failed step instead of being read as
@@ -591,10 +646,27 @@ export class PlanExecutor {
     record.updatedAt = Date.now()
     this.deps.memory.writePlan(roomId, filmId, record)
     const locale = this.roomLocale(roomId)
+    // The checklist describes the WORKFLOW THE CANVAS SHOWS, not the executor's
+    // internal step kinds: when the plan runs what is committed right now (a
+    // `run` step, no canvas `edit` before it that would stale the picture),
+    // render the HEAD graph as topological stages (parallel branches share a
+    // line). Otherwise fall back to the step list.
+    const head = this.deps.store.getHead(roomId)
+    const runsCanvas = record.steps.some((step): boolean => step.kind === 'run') && !record.steps.some((step): boolean => step.kind === 'edit')
+    const stages = head !== null && runsCanvas ? workflowStages(head.graph) : []
     const body = [
       t(locale, 'Plan (rev {0}): {1}', record.rev, record.goal),
-      t(locale, 'Steps:'),
-      ...record.steps.map((step, index): string => t(locale, ' {0}. {1}: {2}', index + 1, step.kind, t(locale, step.param))),
+      ...(stages.length > 0
+        ? [
+            t(locale, 'Workflow on the canvas:'),
+            ...stages.map((labels, index): string => (labels.length > 1
+              ? t(locale, ' {0}. {1} (in parallel)', index + 1, labels.join(' + '))
+              : t(locale, ' {0}. {1}', index + 1, labels[0] ?? ''))),
+          ]
+        : [
+            t(locale, 'Steps:'),
+            ...record.steps.map((step, index): string => t(locale, ' {0}. {1}: {2}', index + 1, step.kind, t(locale, step.param))),
+          ]),
       '',
       playbookLine(
         defaultPlaybook(),

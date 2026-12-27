@@ -40,10 +40,12 @@ import { validatePlannerOutput, validatePlanRunPrecondition } from '../plugins/d
 import { parseClearCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-clear.ts'
 import { buildHelpText, parseHelpCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-help.ts'
 import { parseStatusCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-status.ts'
-import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import { PlanExecutor, workflowStages } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
+import { TEMPLATES } from '../plugins/dsh-movie-gateway/src/movie-executor/template.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import { createWorkspaceStore, type WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
 import { aiVoiceEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
+import type { WorkflowGraph } from '@dsh-movie/protocol'
 
 let failures = 0
 function check(label: string, ok: boolean, detail = ''): void {
@@ -458,6 +460,18 @@ async function run(): Promise<void> {
     check('rejects a bad mode', !validatePlannerOutput({ mode: 'nope' }).ok)
     check('run needs a prior commit (no HEAD)', validatePlanRunPrecondition([{ kind: 'run', param: 'x' }], false) !== null)
     check('run is fine with an existing HEAD', validatePlanRunPrecondition([{ kind: 'run', param: 'x' }], true) === null)
+
+    process.stdout.write('\n— workflowStages: a DAG described as topological stages —\n')
+    const stageNode = (id: number, title: string): Record<string, unknown> => ({ id, type: 'Stub', pos: [0, 0], size: [10, 10], flags: 0, order: 0, mode: 0, title })
+    const link = (id: number, from: number, to: number): unknown[] => [id, from, 0, to, 0]
+    const linearGraph = { nodes: [stageNode(1, 'Story'), stageNode(2, 'Script'), stageNode(3, 'Save')], links: [link(1, 1, 2), link(2, 2, 3)] } as unknown as WorkflowGraph
+    const diamondGraph = { nodes: [stageNode(1, 'A'), stageNode(2, 'B'), stageNode(3, 'C'), stageNode(4, 'D')], links: [link(1, 1, 2), link(2, 1, 3), link(3, 2, 4), link(4, 3, 4)] } as unknown as WorkflowGraph
+    const cycleGraph = { nodes: [stageNode(1, 'X'), stageNode(2, 'Y')], links: [link(1, 1, 2), link(2, 2, 1)] } as unknown as WorkflowGraph
+    check('a linear chain is one stage per node, in order', JSON.stringify(workflowStages(linearGraph)) === JSON.stringify([['Story'], ['Script'], ['Save']]), JSON.stringify(workflowStages(linearGraph)))
+    check('a diamond groups the parallel branch into ONE stage', JSON.stringify(workflowStages(diamondGraph)) === JSON.stringify([['A'], ['B', 'C'], ['D']]), JSON.stringify(workflowStages(diamondGraph)))
+    check('an empty graph has no stages', workflowStages({ nodes: [] } as unknown as WorkflowGraph).length === 0)
+    check('a cycle terminates and prints no empty stage', JSON.stringify(workflowStages(cycleGraph)) === JSON.stringify([['Y'], ['X']]), JSON.stringify(workflowStages(cycleGraph)))
+    check('no template plan carries a report step', TEMPLATES.every((tpl): boolean => tpl.steps.every((step): boolean => step.kind !== 'report')))
     check('run is fine after a commit step', validatePlanRunPrecondition([{ kind: 'commit', param: 'p' }, { kind: 'run', param: 'x' }], false) === null)
 
     process.stdout.write('\n— plan record persistence + assemble —\n')
@@ -595,6 +609,44 @@ async function run(): Promise<void> {
     check('resume ran the remaining step from the stepIndex', posts.some((p): boolean => p.body === 'two'), JSON.stringify(posts.map((p): string => p.body)))
     check('resume did NOT re-run the already-done step', !posts.some((p): boolean => p.body === 'one'))
     check('the resumed plan finalized + cleared', memory.readPlan(contRoom, contFilm) === null)
+
+    // The mode-gate checklist describes the CANVAS WORKFLOW (topological
+    // stages) when the plan runs what is committed now; edit-first plans keep
+    // the step list because HEAD would be stale for them.
+    process.stdout.write('\n— plan checklist describes the canvas workflow —\n')
+    const wfPosts: { body: string; mentions: string[] }[] = []
+    const wfExecutor = new PlanExecutor({
+      memory,
+      notifier: {
+        notifyModelUnavailable: async () => {},
+        echoArtifact: async () => {},
+        echoHuman: async () => {},
+        echoMediaFile: async () => undefined,
+        flushMediaEcho: async () => {},
+        narrateTxn: async () => {},
+        postText: async (_roomId, body) => { wfPosts.push({ body, mentions: [] }) },
+        postThinking: async (_roomId, compact) => { wfPosts.push({ body: compact, mentions: [] }) },
+        postMention: async (_roomId, body, mxids) => { wfPosts.push({ body, mentions: [...mxids] }) },
+      },
+      store: { getHead: () => ({ rev: 3, graph: diamondGraph }) } as unknown as WorkspaceStore,
+      canvasAgent: undefined,
+      logger: { info: () => {}, warn: () => {} },
+      roomHost: async () => HOST,
+      editCanvas: async () => ({ committed: true, rev: 4 }),
+      admitRun: async () => ({ ok: true, promptId: 'p9' }),
+    })
+    const wfRoom = '!verify-workflow:localhost'
+    await wfExecutor.startPlan(wfRoom, film, HOST, { goal: 'render the canvas', steps: [{ kind: 'run', param: 'Render' }] }, 'ask')
+    const wfBody = wfPosts.find((p): boolean => p.body.includes('Plan (rev'))?.body ?? ''
+    check('the checklist describes the canvas workflow', wfBody.includes('Workflow on the canvas:'), wfBody.slice(0, 120))
+    check('parallel branches share one stage line', wfBody.includes('2. B + C (in parallel)'), wfBody)
+    check('the checklist no longer lists executor step kinds', !wfBody.includes('Steps:') && !wfBody.includes('run: Render'))
+    wfPosts.length = 0
+    const wfEditRoom = '!verify-workflow-edit:localhost'
+    await wfExecutor.startPlan(wfEditRoom, film, HOST, { goal: 'edit then run', steps: [{ kind: 'edit', param: 'add a node' }, { kind: 'run', param: 'Render' }] }, 'ask')
+    const wfEditBody = wfPosts.find((p): boolean => p.body.includes('Plan (rev'))?.body ?? ''
+    check('an edit-first plan falls back to the step list', wfEditBody.includes('Steps:') && wfEditBody.includes('1. edit: add a node'), wfEditBody.slice(0, 120))
+    wfExecutor.dispose()
 
     executor.dispose()
   } finally {

@@ -238,7 +238,6 @@ export const TEMPLATES: readonly Template[] = [
     ],
     steps: [
       { kind: 'run', param: 'Render the photo slideshow' },
-      { kind: 'report', param: 'Your slideshow is ready.' },
     ],
     narration: '+ Photo Slideshow{caption: "{caption}"}',
     build: buildPhotoSlideshow,
@@ -260,7 +259,6 @@ export const TEMPLATES: readonly Template[] = [
     ],
     steps: [
       { kind: 'run', param: 'Render the greeting card' },
-      { kind: 'report', param: 'Your birthday card is ready.' },
     ],
     narration: '+ Birthday Card for "{message}"',
     build: buildBirthdayGreeting,
@@ -283,7 +281,6 @@ export const TEMPLATES: readonly Template[] = [
     ],
     steps: [
       { kind: 'run', param: 'Render the short drama' },
-      { kind: 'report', param: 'Your short drama is ready.' },
     ],
     narration: '+ Short Drama: {story}',
     build: buildShortDrama,
@@ -306,7 +303,6 @@ export const TEMPLATES: readonly Template[] = [
     ],
     steps: [
       { kind: 'run', param: 'Compose a documentary about {subject}' },
-      { kind: 'report', param: 'Your documentary is ready.' },
     ],
     narration: '+ Documentary: {subject}',
     build: buildDocumentaryResearch,
