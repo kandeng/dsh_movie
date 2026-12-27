@@ -284,7 +284,7 @@ async function runImageFanout(
     // waiting for the whole batch. The core skips re-echoing `echoed` items.
     if (generation.bytes !== undefined && ctx.echoFanoutItem !== undefined) {
       const posted = await ctx.echoFanoutItem(
-        { bytes: generation.bytes, filename: generation.filename ?? `frame-${index + 1}.bin`, mime: generation.mime ?? 'application/octet-stream' },
+        { bytes: generation.bytes, filename: generation.filename ?? `frame-${index + 1}.bin`, mime: generation.mime ?? 'application/octet-stream', text: items[index] },
         index,
       )
       if (posted === undefined || posted.path === undefined) {

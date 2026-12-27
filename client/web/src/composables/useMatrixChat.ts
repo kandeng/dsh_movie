@@ -23,6 +23,9 @@ export type ChatMessage = {
   senderAvatar: string; // 发送者头像的 blob 地址（鉴权媒体解析后）；无头像为空串
   msgtype: string; // m.text / m.image / m.video / ...
   body: string;
+  // ACT: 媒体事件的真实文件名（content.filename）：机器人贴的分镜帧 body 已是镜头计划
+  // 段落（聊天里的图注），下载/另存仍用原文件名；无 filename 字段的消息为空串。
+  filename: string;
   url: string; // 媒体消息解析出的可播放 blob 地址；文本消息为空串
   // ACT: 原始 mxc:// 内容地址（鉴权媒体）：url 是仅供本机预览的 blob，服务端生成腿无法拉取；
   // 画布「从聊天选取」把图片接入生成节点时改用此 mxc，由网关经机器人令牌下载。文本/工作区视频为空串。
@@ -297,6 +300,7 @@ function refreshTimeline() {
       senderAvatar: senderId === botUserId.value ? botAvatarUrl : cachedMediaUrl(avatarMxc),
       msgtype,
       body: typeof content.body === "string" ? content.body : "",
+      filename: typeof content.filename === "string" ? content.filename : "",
       url: playUrl,
       mxc,
       thumb: cachedMediaUrl(thumbMxc),
@@ -614,6 +618,7 @@ function notePendingReply(roomId: string, cmdId: string, reply: string) {
     senderAvatar: botAvatarUrl,
     msgtype: "m.text",
     body: reply,
+    filename: "",
     url: "",
     mxc: "",
     thumb: "",

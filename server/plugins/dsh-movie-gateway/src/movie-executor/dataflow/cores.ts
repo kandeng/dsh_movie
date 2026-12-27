@@ -169,6 +169,18 @@ function wiredOutputSlots(graph: PromptGraph, nodeId: string): number[] {
   return [...slots].sort((a, b): number => a - b)
 }
 
+/**
+ * The chat caption for one fan-out frame: its shot/view paragraph (the line of
+ * the shot plan the frame illustrates), trimmed; `undefined` when the item
+ * carries no prose, so the room echo keeps the filename body.
+ * @param text - the fan-out item's own source text.
+ * @returns the caption, or undefined for text-less items.
+ */
+function fanoutCaption(text: string | undefined): string | undefined {
+  const trimmed = (text ?? '').trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
 /** Turn handler outputs into per-slot emissions (one token piece per artifact).
  *
  *  df13 bundle-as-token: a multi-piece emission (a Cache replay / storyboard
@@ -645,10 +657,10 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
           ...(roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== ''
             ? {
                 echoFanoutItem: async (
-                  item: { bytes: Uint8Array; filename: string; mime: string },
+                  item: { bytes: Uint8Array; filename: string; mime: string; text?: string | undefined },
                   index: number,
                 ): Promise<{ uri?: string | undefined; path?: string | undefined } | undefined> => {
-                  return await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename, item.mime, index + 1)
+                  return await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename, item.mime, index + 1, fanoutCaption(item.text))
                 },
               }
             : {}),
@@ -745,7 +757,7 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
             } else if (item.silent !== true && item.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
               // df20: pass the 1-based fanout index so the notifier can anchor the
               // posted frame's Matrix event_id -> render index (quote resolution).
-              const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream', index + 1)
+              const posted = await notifier.echoMediaFile(roomId, classType, nodeId, item.bytes, item.filename ?? `frame-${index + 1}.bin`, item.mime ?? 'application/octet-stream', index + 1, fanoutCaption(item.text))
               if (posted === undefined || posted.path === undefined) {
                 throw new Error(`${classType}: frame ${index + 1} was not persisted into the room workspace (artifacts/ write failed); refusing to expose an unpersisted artifact`)
               }

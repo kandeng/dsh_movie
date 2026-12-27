@@ -254,7 +254,7 @@ export interface NodeHandlerContext {
    * @returns the posted uri/path, or undefined when persistence failed.
    */
   echoFanoutItem?:
-    | ((item: { bytes: Uint8Array; filename: string; mime: string }, index: number) => Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>)
+    | ((item: { bytes: Uint8Array; filename: string; mime: string; text?: string | undefined }, index: number) => Promise<{ uri?: string | undefined; path?: string | undefined } | undefined>)
     | undefined
   /**
    * Real montage assembly: resolve a media artifact reference (the

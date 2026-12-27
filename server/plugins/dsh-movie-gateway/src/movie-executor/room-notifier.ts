@@ -77,6 +77,17 @@ export interface PostTextOptions {
   customContent?: Record<string, unknown>
 }
 
+/** Options for a room media post. */
+export interface PostMediaOptions {
+  /**
+   * Human-facing caption: the event `body` (alt text) clients render under the
+   * image/video — e.g. a storyboard frame's shot-plan paragraph. The event's
+   * `filename` (and the upload name) stay the real file name, so downloads are
+   * unaffected. Absent/blank → the body falls back to the filename.
+   */
+  caption?: string
+}
+
 /** The minimal room-posting seam (`ctx.matrixChat` is structurally compatible). */
 export interface RoomPoster {
   /**
@@ -96,14 +107,14 @@ export interface RoomPoster {
    * @param mime - the media MIME type (selects the message type).
    * @returns the uploaded `mxc://` content URI, or `undefined` on failure.
    */
-  postMedia?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<string | undefined>
+  postMedia?(roomId: string, bytes: Uint8Array, filename: string, mime: string, options?: PostMediaOptions): Promise<string | undefined>
   /**
    * df20: like {@link postMedia} but ALSO returns the posted message's Matrix
    * `event_id`, so the caller can anchor a storyboard frame to the exact room
    * event a later quote will reference. Optional — falls back to `postMedia`.
    * @returns the uploaded `mxc://` uri plus the `event_id` (blank on failure).
    */
-  postMediaStamped?(roomId: string, bytes: Uint8Array, filename: string, mime: string): Promise<{ uri: string; eventId: string }>
+  postMediaStamped?(roomId: string, bytes: Uint8Array, filename: string, mime: string, options?: PostMediaOptions): Promise<{ uri: string; eventId: string }>
   /**
    * Rich workspace-ref video event (chatroom "gadget"): poster thumbnail +
    * `dsh.workspace` path, plus a real `mxc` url only when `clipBytes` rides
@@ -206,8 +217,12 @@ export interface RoomNotifier {
    * (the run still succeeds). Video media with a workspace sink returns the
    * path SYNCHRONOUSLY (fail-closed) while the Matrix echo (poster + rich event)
    * proceeds on a background queue.
+   * @param frameIndex - 1-based fan-out position (df20 frame anchor stamp).
+   * @param caption - optional human caption (the shot-plan paragraph a
+   *   storyboard frame illustrates): becomes the Matrix event body so the room
+   *   reads prose under the image; the filename stays the download name.
    */
-  echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined>
+  echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number, caption?: string): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined>
   /**
    * Resolve once every queued background Matrix echo has settled (test and
    * graceful-shutdown seam; playback never waits on this).
@@ -416,9 +431,13 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
       if (key === '') return
       await post(roomId, t(localeOf?.(roomId), key, ...args), 'human progress echo')
     },
-    async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined> {
+    async echoMediaFile(roomId: string, classType: string, nodeId: string, bytes: Uint8Array, filename: string, mime: string, frameIndex?: number, caption?: string): Promise<{ uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } | undefined> {
       if (roomId === '') return undefined
       const result: { uri?: string | undefined; path?: string | undefined; eventId?: string | undefined } = {}
+      // The shot-plan paragraph (when carried) rides as the media event's body
+      // (alt text under the image); blank/absent keeps the filename body.
+      const trimmedCaption = (caption ?? '').trim()
+      const mediaOptions: PostMediaOptions | undefined = trimmedCaption === '' ? undefined : { caption: trimmedCaption }
       // Faststart the clip BEFORE persistence so every consumer (gateway Range
       // route, optional clip mxc) serves a browser-friendly container.
       const stored = await faststart(bytes, mime)
@@ -449,11 +468,11 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
         // event_id (df20); fall back to plain postMedia when unavailable.
         try {
           if (poster?.postMediaStamped !== undefined) {
-            const stamped = await poster.postMediaStamped(roomId, bytes, filename, mime)
+            const stamped = await poster.postMediaStamped(roomId, bytes, filename, mime, mediaOptions)
             if (stamped.uri !== '') result.uri = stamped.uri
             if (stamped.eventId !== '') result.eventId = stamped.eventId
           } else if (poster?.postMedia !== undefined) {
-            const uri = await poster.postMedia(roomId, bytes, filename, mime)
+            const uri = await poster.postMedia(roomId, bytes, filename, mime, mediaOptions)
             if (uri !== undefined && uri !== '') result.uri = uri
           }
         } catch (error) {

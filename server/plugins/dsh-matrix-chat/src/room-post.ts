@@ -96,9 +96,12 @@ export function createRoomPoster(client: sdk.MatrixClient): RoomPoster {
       : file.mimetype.startsWith('video/')
         ? sdk.MsgType.Video
         : sdk.MsgType.File
+    // The caption (when carried) becomes the event body — the alt text clients
+    // render under the media — while `filename` keeps the real download name.
+    const caption = (options?.caption ?? '').trim()
     const sent = await sendRoomMessage(roomId, sdk.EventType.RoomMessage, {
       msgtype,
-      body: file.filename,
+      body: caption === '' ? file.filename : caption,
       filename: file.filename,
       url: uploaded.content_uri,
       info: { mimetype: file.mimetype, size: bytes.byteLength },

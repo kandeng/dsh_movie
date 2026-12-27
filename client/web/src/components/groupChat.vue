@@ -948,7 +948,8 @@ function downloadFile(msg: ChatMessage) {
   if (!msg.url) return;
   const anchor = document.createElement("a");
   anchor.href = msg.url;
-  anchor.download = msg.body || "file";
+  // ACT: 机器人贴的分镜帧 body 是镜头计划段落（图注），落盘名优先用事件的原文件名。
+  anchor.download = msg.filename || msg.body || "file";
   anchor.click();
 }
 

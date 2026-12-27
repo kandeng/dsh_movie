@@ -79,6 +79,14 @@ export interface PostOptions {
    * bot reply carries its reconciliation key into durable room history.
    */
   customContent?: Record<string, unknown>
+  /**
+   * Media posts only: the human-facing caption shown under the image/video in
+   * chat (the event `body`, i.e. its alt text). The upload name and the event's
+   * `filename` field stay `PostFile.filename`, so downloads keep the real file
+   * name while the room reads prose (e.g. a storyboard frame's shot-plan line).
+   * Absent/blank → the event body falls back to the filename (legacy look).
+   */
+  caption?: string
 }
 
 /** A file to post into a room. */

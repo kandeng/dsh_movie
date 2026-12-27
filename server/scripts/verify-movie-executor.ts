@@ -60,7 +60,7 @@ import {
   staticAvailability,
   type ModelAvailability,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/model-catalog.ts'
-import { createRoomNotifier, type RoomPoster } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
+import { createRoomNotifier, type PostMediaOptions, type RoomPoster } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import {
   loadComfyTemplates,
   templateByModelFile,
@@ -317,6 +317,29 @@ async function availabilityChecks(): Promise<void> {
     await createRoomNotifier(undefined, quietLogger).notifyModelUnavailable('!room:x', 'ImageGenerator', 'image')
   } catch { degraded = false }
   check('room notifier degrades to log-only without a poster (isolated verifier)', degraded)
+
+  // Storyboard frame captions: the shot-plan paragraph a frame illustrates rides
+  // as the media event's body (the chat caption), trimmed; the filename stays the
+  // download name; a caption-less echo keeps the legacy filename body.
+  const mediaPosts: Array<{ filename: string; caption: string | undefined }> = []
+  const captionPoster: RoomPoster = {
+    async postText(): Promise<boolean> {
+      return true
+    },
+    async postMediaStamped(_roomId: string, _bytes: Uint8Array, filename: string, _mime: string, options?: PostMediaOptions): Promise<{ uri: string; eventId: string }> {
+      mediaPosts.push({ filename, caption: options?.caption })
+      return { uri: 'mxc://cap/1', eventId: '$cap1' }
+    },
+  }
+  const captionNotifier = createRoomNotifier(captionPoster, quietLogger)
+  await captionNotifier.echoMediaFile('!room:x', 'Storyboard', 'n1', new Uint8Array([1]), 'frame-1.png', 'image/png', 1, '  1. Mist over the Seine at dawn  ')
+  await captionNotifier.echoMediaFile('!room:x', 'Storyboard', 'n1', new Uint8Array([2]), 'frame-2.png', 'image/png', 2)
+  check(
+    'a frame echo carries the shot paragraph as caption (trimmed) and keeps the filename',
+    mediaPosts.length === 2 && mediaPosts[0]!.filename === 'frame-1.png'
+      && mediaPosts[0]!.caption === '1. Mist over the Seine at dawn' && mediaPosts[1]!.caption === undefined,
+    JSON.stringify(mediaPosts),
+  )
 
   // The generator adapter gate: an unbacked image generator throws.
   const imageHandler = handlerFor('ImageGenerator')

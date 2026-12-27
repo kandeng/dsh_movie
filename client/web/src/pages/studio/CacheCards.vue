@@ -109,6 +109,15 @@ function toggle(seq: number): void {
   }
 }
 
+// ACT: 卡片标题：卡片 PROMPT（退回首个 TEXT）piece 携带的镜头段落——即该帧/片段所图示的
+// 镜头计划行；显示在卡头，分镜列表读起来是散文而不是序号。
+function shotText(card: CacheCard): string {
+  const prompt = card.pieces.find((piece): boolean => (piece.role ?? "").toUpperCase() === "PROMPT");
+  if (prompt !== undefined && prompt.artifact.trim() !== "") return prompt.artifact.trim();
+  const text = card.pieces.find((piece): boolean => (piece.sourceType ?? "").toUpperCase() === "TEXT");
+  return text?.artifact.trim() ?? "";
+}
+
 function ensureMedia(card: CacheCard): void {
   for (const piece of card.pieces) {
     const artifact = piece.artifact;
@@ -254,6 +263,7 @@ watch(
           <span class="cardName" :title="`${card.sourceName} ${card.seq}`">
             {{ card.sourceName }} {{ card.seq }}
           </span>
+          <span v-if="shotText(card) !== ''" class="cardShot" :title="shotText(card)">{{ shotText(card) }}</span>
           <span class="cardCount">{{ card.pieces.length }}</span>
           <div class="cardActions">
             <button
@@ -367,10 +377,21 @@ watch(
 }
 
 .cardName {
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   font-weight: 600;
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+// ACT: 卡头上的镜头计划段落（图注）：占满剩余宽度并省略号截断，悬停 title 读全文。
+.cardShot {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
