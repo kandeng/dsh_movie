@@ -196,6 +196,25 @@ export interface WorkspaceStore {
   resolveFrameByEventId(roomId: string, eventId: string): PostedFrameStamp | null
   /** Drop every posted-frame anchor for a room (the `/clear` room purge). */
   clearPostedFrames(roomId: string): void
+  /**
+   * Drop EVERY Cache-node card list for a room (the room's `cache.json`), so a
+   * `/clear` empties the Frame/Clip-cache storyboard cards instead of leaving
+   * the previous run's images behind (the `/clear` room purge).
+   */
+  clearCacheCards(roomId: string): void
+  /**
+   * Delete every generated artifact file for a room (the `artifacts/` dir:
+   * intermediate frames, clips, and the final assembled film), so a `/clear`
+   * is a full media purge rather than leaving worked media on disk.
+   */
+  clearArtifacts(roomId: string): void
+  /**
+   * Drop the host's uncommitted draft working copy plus its undo/redo index
+   * and snapshots. `putGraph` already clears the draft on a SUCCESSFUL commit,
+   * but a `/clear` whose empty commit CONFLICTS (a live job racing HEAD) must
+   * not leave the old pipeline as the draft the canvas reloads.
+   */
+  clearDraft(roomId: string): void
 }
 
 /**
@@ -602,6 +621,25 @@ export function createWorkspaceStore(root: string): WorkspaceStore {
     clearPostedFrames(roomId: string): void {
       const file = join(roomDir(roomId), 'posted-frames.json')
       if (existsSync(file)) rmSync(file)
+    },
+
+    clearCacheCards(roomId: string): void {
+      const file = join(roomDir(roomId), 'cache.json')
+      if (existsSync(file)) rmSync(file)
+    },
+
+    clearArtifacts(roomId: string): void {
+      const dir = join(roomDir(roomId), 'artifacts')
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+    },
+
+    clearDraft(roomId: string): void {
+      for (const name of ['draft.json', 'draft-state.json']) {
+        const target = join(roomDir(roomId), name)
+        if (existsSync(target)) rmSync(target)
+      }
+      const snaps = snapshotDir(roomId)
+      if (existsSync(snaps)) rmSync(snaps, { recursive: true, force: true })
     },
   }
 }

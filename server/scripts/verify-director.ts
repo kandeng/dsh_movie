@@ -42,7 +42,7 @@ import { buildHelpText, parseHelpCommand } from '../plugins/dsh-movie-gateway/sr
 import { parseStatusCommand } from '../plugins/dsh-movie-gateway/src/movie-executor/chat-status.ts'
 import { PlanExecutor } from '../plugins/dsh-movie-gateway/src/movie-executor/plan-executor.ts'
 import type { RoomNotifier } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
-import type { WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
+import { createWorkspaceStore, type WorkspaceStore } from '../plugins/dsh-movie-gateway/src/workspace-store.ts'
 import { aiVoiceEnabled } from '../plugins/dsh-movie-gateway/src/index.ts'
 
 let failures = 0
@@ -404,6 +404,45 @@ async function run(): Promise<void> {
     check('clearRoom wipes the project state', memory.getState(clearRoom).story === '')
     check('clearRoom drops the plan record', memory.readPlan(clearRoom, film) === null)
     check('clearRoom is idempotent (a second call never throws)', (() => { try { memory.clearRoom(clearRoom); return true } catch { return false } })())
+
+    process.stdout.write('\n— /clear workspace-store purge (cache cards, artifacts, draft) —\n')
+    // A real file-backed store on a throwaway dir, so we prove the three purge
+    // seams `/clear` relies on actually delete the on-disk state that made the
+    // storyboard keep the previous run's images.
+    {
+      const storeRoot = mkdtempSync(join(tmpdir(), 'dsh-verify-clear-'))
+      try {
+        const store: WorkspaceStore = createWorkspaceStore(storeRoot)
+        const purgeRoom = '!verify-purge:localhost'
+        const cacheNode = '12'
+        // Seed: a Cache-node card list (the storyboard images), a generated
+        // artifact (intermediate frame / final film), and an uncommitted draft.
+        store.appendCacheCards(purgeRoom, cacheNode, [
+          { sourceName: 'Storyboard', pieces: [{ artifact: 'artifacts/frame-1.png', sourceType: 'IMAGE' }] },
+          { sourceName: 'Storyboard', pieces: [{ artifact: 'artifacts/frame-2.png', sourceType: 'IMAGE' }] },
+        ])
+        store.writeArtifact(purgeRoom, 'artifacts/frame-1.png', new TextEncoder().encode('png-bytes'))
+        store.writeArtifact(purgeRoom, 'artifacts/final-film.mp4', new TextEncoder().encode('mp4-bytes'))
+        store.putDraft(purgeRoom, { last_node_id: 12, last_link_id: 0, nodes: [], links: [], groups: [], version: 0.4 })
+        check('cache cards are present before the purge', store.getCacheCards(purgeRoom, cacheNode).length === 2)
+        check('an artifact resolves before the purge', store.artifactPath(purgeRoom, 'artifacts/frame-1.png') !== null)
+        check('a draft is present before the purge', store.readDraft(purgeRoom).hasDraft)
+
+        // The three `/clear` purge calls.
+        store.clearCacheCards(purgeRoom)
+        store.clearArtifacts(purgeRoom)
+        store.clearDraft(purgeRoom)
+
+        check('clearCacheCards empties every Cache-node card list', store.getCacheCards(purgeRoom, cacheNode).length === 0)
+        check('clearArtifacts deletes intermediate frames', store.artifactPath(purgeRoom, 'artifacts/frame-1.png') === null)
+        check('clearArtifacts deletes the final film', store.artifactPath(purgeRoom, 'artifacts/final-film.mp4') === null)
+        check('clearDraft drops the uncommitted working copy', !store.readDraft(purgeRoom).hasDraft)
+        // Idempotence: a `/clear` on an already-empty room must never throw.
+        check('the purge trio is idempotent (a second call never throws)', (() => { try { store.clearCacheCards(purgeRoom); store.clearArtifacts(purgeRoom); store.clearDraft(purgeRoom); return true } catch { return false } })())
+      } finally {
+        rmSync(storeRoot, { recursive: true, force: true })
+      }
+    }
 
     process.stdout.write('\n— planner output validators —\n')
     const directOut = validatePlannerOutput({ mode: 'direct', ops: [{ op: 'view.fit', payload: {} }] })

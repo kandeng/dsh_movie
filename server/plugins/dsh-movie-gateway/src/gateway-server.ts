@@ -1039,13 +1039,20 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     }
     // 1) Canvas graph: forward-commit an EMPTY graph so HEAD is blank and every
     //    open Studio canvas redraws from the broadcast (history stays immutable).
-    const head = workflowStore.getHead(roomId)
+    //    A live job can race HEAD between our read and the put (conflict), which
+    //    would skip the broadcast and leave open canvases on the old pipeline —
+    //    so retry a few times, re-reading HEAD each attempt, until it lands.
     const empty: WorkflowGraph = { last_node_id: 0, last_link_id: 0, nodes: [], links: [], groups: [], version: 0.4 }
-    const commit = workflowStore.putGraph(roomId, empty, host, head?.rev, 'room clear')
-    if (commit.ok) {
-      broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: host })
-    } else {
-      logger.warn('[movie-gateway] clear commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+    let cleared = false
+    for (let attempt = 0; attempt < 3 && !cleared; attempt += 1) {
+      const head = workflowStore.getHead(roomId)
+      const commit = workflowStore.putGraph(roomId, empty, host, head?.rev, 'room clear')
+      if (commit.ok) {
+        broadcastWatch(roomId, { stage: 'committed', workflow: commit.record, by: host })
+        cleared = true
+      } else if (attempt === 2) {
+        logger.warn('[movie-gateway] clear commit conflict room=%s (head rev %d)', roomId, commit.current.rev)
+      }
     }
     // 2) Bot session memory + clarify belief card (full forget).
     memory?.clearRoom(roomId)
@@ -1053,6 +1060,18 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     //     frames they reference are about to be redacted, so a stale quote must
     //     never resolve to a regeneration target.
     workflowStore.clearPostedFrames(roomId)
+    // 2.0a) df19: drop the Cache-node card lists (the Frame/Clip-cache storyboard
+    //     cards) AND every generated artifact file (intermediate frames, clips,
+    //     and the final assembled film). Without these the canvas storyboard
+    //     keeps rendering the previous run's images and worked media stays on
+    //     disk, which is exactly what a room reset must not leave behind.
+    workflowStore.clearCacheCards(roomId)
+    workflowStore.clearArtifacts(roomId)
+    // 2.0b) The host's uncommitted draft + undo/redo snapshots. putGraph clears
+    //     the draft on a SUCCESSFUL empty commit, but a conflicted clear (a live
+    //     job racing HEAD) must not leave the old pipeline as the draft the
+    //     Studio canvas reloads (it prefers the host draft over HEAD).
+    workflowStore.clearDraft(roomId)
     // 2a) Multi-film: the film index and EVERY film directory are now gone, so
     //     drop this room's in-flight run routing (their graph turns have no film
     //     to bind to) and its sweeper membership. Any live job is left to settle
@@ -1073,7 +1092,7 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     const redacted = await identity.clearRoomMessages(roomId)
     console.log('[movie-gateway] room clear room=%s redacted=%d executor-session-logs=%d', roomId, redacted, sessionsRemoved)
     // 4) Confirmation body, returned so the caller posts it after the redaction.
-    return t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph reset to empty.', String(redacted))
+    return t(locale, 'Room cleared — {0} chat message(s) redacted, session memory forgotten, and the canvas graph, cache cards, and media artifacts reset to empty.', String(redacted))
   }
 
   /**
