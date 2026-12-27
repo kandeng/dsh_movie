@@ -189,6 +189,28 @@ function fanoutCaption(text: string | undefined): string | undefined {
   return trimmed === '' ? undefined : trimmed
 }
 
+/**
+ * The chat caption for a per-shot clip: the shot-plan paragraph riding the
+ * storyboard bundle's PROMPT piece — the same prose that captions the frame the
+ * clip animates, so a clip's room title matches its frame's. `undefined` for
+ * non-VideoGenerator nodes and text-less bundles, so those echoes keep their
+ * filename body.
+ * @param classType - the firing node's class.
+ * @param tokens - this firing's popped input tokens.
+ * @returns the bundle's shot paragraph, or undefined when there is none.
+ */
+function bundleCaption(classType: string, tokens: readonly ExecToken[]): string | undefined {
+  if (classType !== 'VideoGenerator') return undefined
+  for (const token of tokens) {
+    if (!isStoryboardBundleToken(token)) continue
+    const shape = validateI2vBundle(token.pieces)
+    if (!shape.ok) continue
+    const text = shape.bundle.prompts.map((line): string => line.trim()).filter((line): boolean => line !== '').join(' ')
+    if (text !== '') return text
+  }
+  return undefined
+}
+
 /** Turn handler outputs into per-slot emissions (one token piece per artifact).
  *
  *  df13 bundle-as-token: a multi-piece emission (a Cache replay / storyboard
@@ -1039,7 +1061,9 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
         let mediaPosted = false
         let contentRef: Record<string, unknown> | undefined
         if (result.bytes !== undefined && roomEchoes && notifier !== undefined && roomId !== undefined && roomId !== '') {
-          const posted = await notifier.echoMediaFile(roomId, classType, nodeId, result.bytes, result.filename ?? 'artifact.bin', result.mime ?? 'application/octet-stream')
+          // Per-shot clips carry their shot-plan paragraph as the room caption
+          // (the bundle PROMPT piece), mirroring the frame it animates.
+          const posted = await notifier.echoMediaFile(roomId, classType, nodeId, result.bytes, result.filename ?? 'artifact.bin', result.mime ?? 'application/octet-stream', undefined, bundleCaption(classType, input.tokens))
           // Fail-closed: generated media MUST land in the room workspace;
           // without a local artifacts/ copy the node fails instead of
           // exposing an unpersisted (expiring) backend URL.

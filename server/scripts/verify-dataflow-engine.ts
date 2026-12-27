@@ -1040,6 +1040,60 @@ async function main(): Promise<void> {
     check('clip-seq: the NEW clip appends at seq 2 (continues the reserved prefix)', cc[1]?.seq === 2 && cc[1]?.pieces.some((p): boolean => p.artifact === 'https://v/clip-2.mp4') === true, JSON.stringify(ccDump))
   }
 
+  // Clip room title = the shot-plan paragraph: the VideoGenerator's single-result
+  // room echo carries the bundle's PROMPT piece (the shot line the clip animates)
+  // as the notifier caption, mirroring the frame caption of the same shot.
+  {
+    const room = '!room:clip-caption'
+    const store = makeCardStore()
+    store.appendCacheCards(room, 'FC', [
+      { sourceName: 'Storyboard', pieces: [{ artifact: '3. The gargoyle watches the rain', sourceType: 'TEXT', role: 'PROMPT', bundle: 0 }, { artifact: 'https://img/f3.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 0 }] },
+    ])
+    const graph = graphOf({
+      FC: { classType: 'Cache', inputs: {} },
+      V: { classType: 'VideoGenerator', inputs: { in: ['FC', 0] } },
+      CC: { classType: 'Cache', inputs: { in: ['V', 0] } },
+      S: { classType: 'SaveOutput', inputs: { media: ['CC', 0] } },
+    })
+    const echoes: Array<{ classType: string; filename: string; caption: string | undefined }> = []
+    const notifier = {
+      echoMediaFile: async (_roomId: string, classType: string, _nodeId: string, _bytes: Uint8Array, filename: string, _mime: string, _frameIndex?: number, caption?: string): Promise<{ uri: string; path: string }> => {
+        echoes.push({ classType, filename, caption })
+        return { uri: 'https://room/clip.mp4', path: 'artifacts/clip.mp4' }
+      },
+      echoArtifact: async (): Promise<void> => {},
+      echoHuman: async (): Promise<void> => {},
+      notifyModelUnavailable: async (): Promise<void> => {},
+    } as unknown as RoomNotifier
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-clip-caption',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: store, roomId: room, notifier }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string; bytes: Uint8Array; filename: string; mime: string }> => ({
+            artifact: 'https://v/clip-3.mp4',
+            media: 'canned',
+            bytes: new Uint8Array([1, 2, 3]),
+            filename: 'clip-3.mp4',
+            mime: 'video/mp4',
+          }),
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    check('clip-caption: run completes and echoes exactly one clip', outcome.status === 'completed' && echoes.length === 1, `status=${outcome.status} echoes=${String(echoes.length)}`)
+    check(
+      'clip-caption: the clip echo carries the shot-plan paragraph as its caption',
+      echoes[0]?.classType === 'VideoGenerator' && echoes[0]?.caption === '3. The gargoyle watches the rain',
+      JSON.stringify(echoes),
+    )
+  }
+
   // Frame-memo top-up (interrupted-run resume, REUSED run): a Storyboard whose
   // downstream Frames cache already holds frame 1 of 2 replays that frame
   // verbatim (ZERO model calls) and generates ONLY the missing frame 2 — a

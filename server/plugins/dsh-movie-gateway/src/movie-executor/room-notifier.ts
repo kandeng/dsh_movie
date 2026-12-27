@@ -307,12 +307,12 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
   let mediaEchoQueue: Promise<void> = Promise.resolve()
 
   /** Queue one warn-only Matrix echo with bounded retries. */
-  function enqueueVideoEcho(roomId: string, classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): void {
+  function enqueueVideoEcho(roomId: string, classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string, caption?: string): void {
     mediaEchoQueue = mediaEchoQueue
       .then(async () => {
         for (let attempt = 1; attempt <= MATRIX_ECHO_ATTEMPTS; attempt += 1) {
           try {
-            await postVideoEcho(roomId, classType, relPath, bytes, filename, mime)
+            await postVideoEcho(roomId, classType, relPath, bytes, filename, mime, caption)
             return
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error)
@@ -331,7 +331,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
   }
 
   /** One Matrix echo: ffmpeg poster + duration, then the rich room event. */
-  async function postVideoEcho(roomId: string, _classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string): Promise<void> {
+  async function postVideoEcho(roomId: string, _classType: string, relPath: string, bytes: Uint8Array, filename: string, mime: string, caption?: string): Promise<void> {
     if (poster?.postVideoRef === undefined) {
       // Poster without rich-event support: keep the legacy media message.
       if (poster?.postMedia !== undefined) {
@@ -342,9 +342,14 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
     }
     const { posterBytes, durationSec } = await probePoster(bytes)
     const megabytes = (bytes.byteLength / (1024 * 1024)).toFixed(1)
+    // The shot-plan paragraph (when carried) LEADS the body as the clip's title,
+    // mirroring the frame caption; the ready/saved line stays as the detail.
+    const readyLine = t(localeOf?.(roomId), 'Video ready — {0} ({1} MB), saved in the room.', filename, megabytes)
+    const trimmedCaption = (caption ?? '').trim()
+    const body = trimmedCaption === '' ? readyLine : `${trimmedCaption}\n${readyLine}`
     const posted = await poster.postVideoRef(roomId, {
       workspace: relPath,
-      body: t(localeOf?.(roomId), 'Video ready — {0} ({1} MB), saved in the room.', filename, megabytes),
+      body,
       filename,
       mime,
       size: bytes.byteLength,
@@ -460,7 +465,7 @@ export function createRoomNotifier(poster: RoomPoster | undefined, logger: Notif
         // so the Matrix leg (poster upload + rich event + optional clip mxc)
         // becomes a warn-only background echo — a slow or dead homeserver can
         // no longer delay or fail the generating node.
-        enqueueVideoEcho(roomId, classType, relPath, stored, filename, mime)
+        enqueueVideoEcho(roomId, classType, relPath, stored, filename, mime, trimmedCaption)
       } else if (poster?.postMediaStamped !== undefined || poster?.postMedia !== undefined) {
         // Non-video media (chat-inline images/audio) and video WITHOUT a
         // workspace sink keep the legacy synchronous Matrix media message.

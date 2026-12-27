@@ -60,7 +60,7 @@ import {
   staticAvailability,
   type ModelAvailability,
 } from '../plugins/dsh-movie-gateway/src/movie-executor/model-catalog.ts'
-import { createRoomNotifier, type PostMediaOptions, type RoomPoster } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
+import { createRoomNotifier, type PostMediaOptions, type RoomPoster, type VideoRefEcho } from '../plugins/dsh-movie-gateway/src/movie-executor/room-notifier.ts'
 import {
   loadComfyTemplates,
   templateByModelFile,
@@ -339,6 +339,31 @@ async function availabilityChecks(): Promise<void> {
     mediaPosts.length === 2 && mediaPosts[0]!.filename === 'frame-1.png'
       && mediaPosts[0]!.caption === '1. Mist over the Seine at dawn' && mediaPosts[1]!.caption === undefined,
     JSON.stringify(mediaPosts),
+  )
+
+  // Clip captions: a per-shot clip's room title is its shot-plan paragraph, so
+  // the video-gadget body LEADS with the caption and keeps the ready/saved line
+  // as the detail; a caption-less clip echo keeps the legacy filename-only body.
+  const videoBodies: string[] = []
+  const videoPoster: RoomPoster = {
+    async postText(): Promise<boolean> {
+      return true
+    },
+    async postVideoRef(_roomId: string, ref: VideoRefEcho): Promise<boolean> {
+      videoBodies.push(ref.body)
+      return true
+    },
+  }
+  const videoNotifier = createRoomNotifier(videoPoster, quietLogger, { writeArtifact: (): boolean => true })
+  await videoNotifier.echoMediaFile('!room:x', 'VideoGenerator', 'n1', new Uint8Array([1]), 'clip-1.mp4', 'video/mp4', undefined, '  2. The gargoyle watches the rain  ')
+  await videoNotifier.echoMediaFile('!room:x', 'VideoGenerator', 'n1', new Uint8Array([2]), 'clip-2.mp4', 'video/mp4')
+  await videoNotifier.flushMediaEcho()
+  check(
+    'a clip echo leads its body with the shot paragraph (trimmed) + ready line; caption-less keeps the legacy body',
+    videoBodies.length === 2
+      && videoBodies[0] === '2. The gargoyle watches the rain\nVideo ready — clip-1.mp4 (0.0 MB), saved in the room.'
+      && videoBodies[1] === 'Video ready — clip-2.mp4 (0.0 MB), saved in the room.',
+    JSON.stringify(videoBodies),
   )
 
   // The generator adapter gate: an unbacked image generator throws.
