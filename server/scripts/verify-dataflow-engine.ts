@@ -976,6 +976,70 @@ async function main(): Promise<void> {
     )
   }
 
+  // Clip-seq reservation on resume (interrupted-run resume, REUSED run): the
+  // Clips cache ships in `onRerun: replace` mode, which normally DROPS the
+  // source's cards and re-appends every arrival with the next monotonic seq.
+  // During a reused run that renumbers the REUSED clips (their reserved 1..N
+  // slots shift up — the reported bug). The fix routes replace→append under
+  // reuseCache, so a reused clip keeps its original seq and only the
+  // genuinely-missing clip appends after the reserved prefix.
+  {
+    const room = '!room:clip-seq-resume'
+    const base = makeCardStore()
+    const multiset = (pieces: ReadonlyArray<{ artifact: string }>): string =>
+      pieces.map((piece): string => piece.artifact).filter((artifact): boolean => artifact !== '').sort().join('\u0000')
+    const store: TestCardStore = {
+      ...base,
+      appendCacheCards(roomId: string, nodeId: string, arrivals: Array<{ sourceName: string; pieces: CacheCard['pieces'] }>): CacheCard[] {
+        const existing = base.getCacheCards(roomId, nodeId)
+        const fresh = arrivals.filter((arrival): boolean => {
+          const key = multiset(arrival.pieces)
+          return key === '' || !existing.some((card): boolean => card.sourceName === arrival.sourceName && multiset(card.pieces) === key)
+        })
+        return base.appendCacheCards(roomId, nodeId, fresh)
+      },
+    }
+    // Two frames planned; only clip 1 was generated before the crash.
+    store.appendCacheCards(room, 'FC', [
+      { sourceName: 'Storyboard', pieces: [{ artifact: 'shot 1', sourceType: 'TEXT', role: 'PROMPT', bundle: 0 }, { artifact: 'https://img/f1.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 0 }] },
+      { sourceName: 'Storyboard', pieces: [{ artifact: 'shot 2', sourceType: 'TEXT', role: 'PROMPT', bundle: 1 }, { artifact: 'https://img/f2.png', sourceType: 'IMAGE', role: 'FIRST', bundle: 1 }] },
+    ])
+    store.appendCacheCards(room, 'CC', [
+      { sourceName: 'Video Generator', pieces: [{ artifact: 'https://v/clip-1.mp4', sourceType: 'VIDEO' }] },
+    ])
+    const graph = graphOf({
+      FC: { classType: 'Cache', inputs: {} },
+      V: { classType: 'VideoGenerator', inputs: { in: ['FC', 0] } },
+      CC: { classType: 'Cache', inputs: { in: ['V', 0], onRerun: 'replace' } },
+      S: { classType: 'SaveOutput', inputs: { media: ['CC', 0] } },
+    })
+    let seamCalls = 0
+    const outcome = await runDataflow({
+      graph,
+      runId: 'verify-clip-seq-resume',
+      coreFactory: createMovieCoreFactory({ graph, cacheStore: store, roomId: room, reuseCache: true }),
+      seams: {
+        availability: AVAILABILITY,
+        media: {
+          generate: async (): Promise<{ artifact: string; media: string }> => {
+            seamCalls++
+            return { artifact: 'https://v/clip-2.mp4', media: 'canned' }
+          },
+        },
+      },
+      budgets: BUDGETS,
+      signal: new AbortController().signal,
+      sink: makeRecorder(),
+      concurrency: 1,
+    })
+    const cc = store.getCacheCards(room, 'CC')
+    const ccDump = cc.map((c): [number, string] => [c.seq, c.pieces[0]?.artifact ?? ''])
+    check('clip-seq: run completes and generates only the missing clip once', outcome.status === 'completed' && seamCalls === 1, `status=${outcome.status} seamCalls=${String(seamCalls)}`)
+    check('clip-seq: the Clips cache holds exactly both clips (no duplicate re-land)', cc.length === 2, JSON.stringify(ccDump))
+    check('clip-seq: the REUSED clip KEEPS its reserved seq 1 (not renumbered up)', cc[0]?.seq === 1 && cc[0]?.pieces.some((p): boolean => p.artifact === 'https://v/clip-1.mp4') === true, JSON.stringify(ccDump))
+    check('clip-seq: the NEW clip appends at seq 2 (continues the reserved prefix)', cc[1]?.seq === 2 && cc[1]?.pieces.some((p): boolean => p.artifact === 'https://v/clip-2.mp4') === true, JSON.stringify(ccDump))
+  }
+
   // Frame-memo top-up (interrupted-run resume, REUSED run): a Storyboard whose
   // downstream Frames cache already holds frame 1 of 2 replays that frame
   // verbatim (ZERO model calls) and generates ONLY the missing frame 2 — a

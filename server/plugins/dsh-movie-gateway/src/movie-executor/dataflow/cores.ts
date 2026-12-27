@@ -796,9 +796,18 @@ export function createMovieCoreFactory(deps: MovieCoreDeps): MovieCoreFactory {
                   // drops that source's stored cards; repeats (the streaming
                   // fan-out fires per item from the same source) append, and a
                   // store without the method degrades to append as well.
+                  // Interrupted-run resume: a REUSED run must KEEP the cached
+                  // frames/clips' sequence numbers (they form a numbered prefix
+                  // whose slots are reserved) and only top up the missing items.
+                  // `replaceCacheCardsBySource` drops the source's cards then
+                  // re-appends every arrival with the NEXT monotonic seq — which
+                  // would renumber the reused clips (1..6 → 7..12). So under
+                  // `reuseCache` we route to append, whose (sourceName, pieces)
+                  // dedup no-ops reused cards (seq preserved) and appends only
+                  // genuinely new items after the reserved prefix.
                   replaceBySource: (sourceName: string, arrivals: CacheArrival[]): CacheCard[] => {
                     const store = cacheStore as CacheCardStore
-                    if (store.replaceCacheCardsBySource === undefined || replacedSources.has(sourceName)) {
+                    if (reuseCache || store.replaceCacheCardsBySource === undefined || replacedSources.has(sourceName)) {
                       return store.appendCacheCards(roomId as string, nodeId, arrivals)
                     }
                     replacedSources.add(sourceName)
