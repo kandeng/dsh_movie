@@ -1,0 +1,186 @@
+{
+  "_comment": [
+    "Unified provider config — ONE file for both the provider CONNECTION contract and the",
+    "per-modality MODEL/provider PREFERENCES (this replaced the former separate model-defaults.json).",
+    "Shape mirrors the OpenClaw config (`~/.openclaw/openclaw.json`): a top-level `models.providers`",
+    "map keyed by provider name, each provider carrying a per-modality `models` catalog inline, plus a",
+    "top-level `defaults` block that picks the preferred provider per modality (OpenClaw's `agents.defaults`).",
+    "A single FULL `baseUrl` per binding (the path suffix is merged into the URL — no separate `pathSuffix`).",
+    "",
+    "Deliberate deviations from OpenClaw (to honor this repo's secret/single-source rules):",
+    "  • OpenClaw inlines the real `baseUrl` + `apiKey`. Here SECRETS and deployment hosts stay in",
+    "    `server/.env`; this file names the ENV VARS, not the values. `baseUrl` below is only the",
+    "    non-secret compiled DEFAULT used when no env var is set.",
+    "",
+    "Connection resolution per (provider, modality) — provider-registry.ts `resolveProviderConnection`:",
+    "  baseUrl = env[modality.baseUrlEnv] ?? env[provider.baseUrlEnv] ?? modality.baseUrl,",
+    "            then modality.baseUrl's path suffix (e.g. /api/v1) is appended when missing.",
+    "  apiKey  = env[modality.apiKeyEnv]  ?? env[provider.apiKeyEnv]  (empty ⇒ the leg is not configured).",
+    "  family  = modality.family (the BackendFamily the router dispatches: bailian-video / -image / -tts / comfy).",
+    "The audio leg's default baseUrl intentionally OMITS /api/v1 (the TTS endpoint path is appended at",
+    "request time), which is why the default is per-modality rather than per-provider.",
+    "",
+    "Preference resolution — model-defaults.ts `loadTable`:",
+    "  preferred PROVIDER (modality) = defaults[modality].provider   (fallback: compiled `bailian`).",
+    "  best-first MODEL list (modality) = models.providers[preferredProvider].modalities[modality].models",
+    "                                     (fallback: the compiled PREFERRED_MODELS list).",
+    "  The provider ladder honors the preferred provider only when it is AVAILABLE (configured AND the live",
+    "  Supply inventory serves the pin); else the first available in a deterministic order (bailian, comfy);",
+    "  else the run warns the chatroom via the D15 notice (never a silent placeholder).",
+    "  Model resolution: node `model` pin > env override (VIDEO_MODEL / IMAGE_MODEL / TTS_MODEL in server/.env,",
+    "    OPTIONAL — unset in the shipped deployment) > the first catalog id the Supply inventory serves > the head.",
+    "  The `text` modality is the conversational LLM. Its binding is the SINGLE source of the pi-ai",
+    "  route the `dsh-llm-registry` home plugin mounts at boot for EVERY profile (movie + headless):",
+    "  api / displayName / baseUrl / apiKeyEnv / catalog. It replaced the former hardcoded",
+    "  cordis.patch.yml `llm-pi-ai` providers block + `agent-default-model` config, so NO LLM setting",
+    "  lives in any cordis YAML anymore. Its default model is the head of the `models` preference (no",
+    "  Supply refinement, no env override); the baseUrl merges onto BAILIAN_BASE_URL like the media legs.",
+    "",
+    "Editing this file needs NO code change and NO rebuild; restart the gateway (./stop.sh && ./start.sh).",
+    "A missing/malformed file (or an invalid field) falls back to the SAME defaults compiled into",
+    "provider-registry.ts (connection) and model-defaults.ts (preferences), so a bad edit can never break boot.",
+    "Ids are DashScope model ids; confirm entitlement with the probes under server/test/ before shipping.",
+    "",
+    "BRAND-NEUTRAL PROVIDER SEAM (no brand is welded into the LLM route):",
+    "  • The active LLM provider is `defaults.text.provider` below, overridable at runtime by the",
+    "    neutral env `LLM_PROVIDER` (server/.env). It is an OPEN provider name — NOT limited to",
+    "    the media `bailian`/`comfy` platforms — resolved by provider-registry.ts `preferredTextProvider`.",
+    "  • Neutral credential/base env: `LLM_API_KEY` / `LLM_BASE_URL` (text) and per-modality",
+    "    `VIDEO_* / IMAGE_* / TTS_*` (media) WIN over the provider-wide brand `BAILIAN_*`",
+    "    names, which remain only as a backward-compatible fallback. `LLM_MODEL` overrides the",
+    "    default model (else the head of the text `models` preference).",
+    "  • To use ANOTHER LLM brand (e.g. Anthropic) add a provider block here and flip the preference —",
+    "    NO code change, NO cordis YAML, just restart. TEMPLATE (a new key under `models.providers`):",
+    "      \"anthropic\": { \"apiKeyEnv\": \"LLM_API_KEY\", \"modalities\": { \"text\": {",
+    "        \"api\": \"anthropic-messages\", \"displayName\": \"Anthropic\", \"baseUrl\": \"https://api.anthropic.com/v1\",",
+    "        \"models\": [\"<head-model-id>\"], \"catalog\": [{ \"id\": \"<model-id>\" }] } } }",
+    "    (a catalog entry needs only `id`; optional `name`, `contextWindow`, `maxTokens` — omitted",
+    "     means pi-ai uses its route defaults of 1e6 context / 128e3 output.)",
+    "    then set `defaults.text.provider` to \"anthropic\" (or export LLM_PROVIDER=anthropic) and put the",
+    "    key in LLM_API_KEY. Valid pi-ai `api` ids: openai-completions, openai-responses,",
+    "    azure-openai-responses, openai-codex-responses, anthropic-messages, mistral-conversations,",
+    "    bedrock-converse-stream, google-generative-ai, google-vertex, pi-messages.",
+    "    The `catalog`/`models` ids MUST come from that provider's live listing probe — NEVER fabricated,",
+    "    NEVER copied from openclaw.json. A provider block added ONLY here is ingested at boot (no compiled",
+    "    entry needed); an inert/malformed block degrades safely and never breaks boot."
+  ],
+  "meta": {
+    "lastTouchedVersion": "2026.8.9",
+    "lastTouchedAt": "2026-08-09T00:00:00.000Z"
+  },
+  "models": {
+    "mode": "merge",
+    "providers": {
+      "bailian": {
+        "baseUrlEnv": "BAILIAN_BASE_URL",
+        "apiKeyEnv": "BAILIAN_API_KEY",
+        "modalities": {
+          "text": {
+            "_note": "The conversational LLM (movie agent / director / canvas planner / chat bot). This binding is the SINGLE source of the pi-ai route the `dsh-llm-registry` home plugin mounts at boot for EVERY profile (movie + headless). It replaced the former hardcoded cordis.patch.yml `llm-pi-ai` providers block AND `agent-default-model` config, so NO LLM setting lives in any cordis YAML anymore. `api` is the pi-ai wire protocol (any KnownApi: openai-completions / openai-responses / anthropic-messages / google-generative-ai / mistral-conversations / bedrock-converse-stream / pi-messages), so swapping the LLM brand is pure DATA. `baseUrl` is the endpoint whose path suffix (here `/compatible-mode/v1`) is merged onto the base-URL env exactly like the media legs. The env names are brand-NEUTRAL: `baseUrlEnv` LLM_BASE_URL and `apiKeyEnv` LLM_API_KEY WIN over the provider-wide brand fallback (BAILIAN_BASE_URL / BAILIAN_API_KEY), which stays for backward compat; the credential is a REF resolved by pi-ai through the credentials seam and NEVER inlined here. `models` is the best-first preference (head = the default agent model, overridable by LLM_MODEL); `catalog` is the full serviceable model set pi-ai registers. A catalog entry needs ONLY `id` (+ optional `name`): the per-model `contextWindow` / `maxTokens` token metadata is OPTIONAL and omitted here to keep configuration easy — when absent, pi-ai falls back to its route defaults (1e6 context / 128e3 output). Add them back per model ONLY if you want exact token budgeting / proactive context-overflow detection instead of those generic defaults. The catalog ids MUST match the live platform listing probe (GET {base}/compatible-mode/v1/models — the Supply page), the ONLY trustable source of published model ids; NEVER copy them from openclaw.json.",
+            "api": "openai-completions",
+            "displayName": "Alibaba Bailian (Token Plan)",
+            "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            "baseUrlEnv": "LLM_BASE_URL",
+            "apiKeyEnv": "LLM_API_KEY",
+            "models": ["qwen3.8-max", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash"],
+            "catalog": [
+              { "id": "qwen3.8-max", "name": "Qwen3.8 Max" },
+              { "id": "qwen3.7-plus", "name": "Qwen3.7 Plus" },
+              { "id": "qwen3.7-max", "name": "Qwen3.7 Max" },
+              { "id": "qwen3.6-flash", "name": "Qwen3.6 Flash" },
+              { "id": "qwen3.8-flash", "name": "Qwen3.8 Flash" },
+              { "id": "qwen4-max", "name": "Qwen4 Max" },
+              { "id": "glm-5.2", "name": "GLM 5.2" },
+              { "id": "glm-5.3", "name": "GLM 5.3" },
+              { "id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro" },
+              { "id": "deepseek-v4-pro-0813", "name": "DeepSeek V4 Pro 0813" },
+              { "id": "deepseek-v4-flash-0731", "name": "DeepSeek V4 Flash 0731" },
+              { "id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash" },
+              { "id": "deepseek-v4.1-flash-1017", "name": "DeepSeek V4.1 Flash 1017" }
+            ]
+          },
+          "image": {
+            "_note": "Operator-curated best-first order (manually re-organized): head = the operative pin-less default (the video/image/tts legs fall back to it when the node has no model pin and no env override). `qwen-image-3.0-pro` is the head and the contrastive-stills seam's pin; `wan2.7-image-pro` is the platform-published alternate; `wan2.7-image` trails. IMAGE_MODEL in server/.env remains an OPTIONAL override (unset in the shipped deployment). Ids MUST match the live platform listing (Supply page).",
+            "family": "bailian-image",
+            "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+            "baseUrlEnv": "IMAGE_BASE_URL",
+            "apiKeyEnv": "IMAGE_API_KEY",
+            "models": ["qwen-image-3.0-pro", "wan2.7-image-pro", "wan2.7-image"]
+          },
+          "audio": {
+            "family": "bailian-tts",
+            "baseUrl": "https://dashscope.aliyuncs.com",
+            "baseUrlEnv": "TTS_BASE_URL",
+            "apiKeyEnv": "TTS_API_KEY",
+            "models": ["qwen-audio-3.0-tts-plus"]
+          },
+          "video": {
+            "_note": "Operator-curated best-first order (manually re-organized): head = the operative pin-less default (the video/image/tts legs fall back to it when the node has no model pin and no env override). `wan3.0-video` is the head/default and the id server/test/bailian_video_check.py proves; `happywan` is the platform-published alternate Wan brand behind it; wan2.7/wan2.6 are older fallbacks. VIDEO_MODEL in server/.env remains an OPTIONAL override (unset in the shipped deployment). Ids MUST match the live platform listing (Supply page).",
+            "_descriptors_note": "Per-model WIRE PROTOCOL as DATA (no code change to add a model on this transport). `descriptorDefaults` is the family template every model inherits (the MODERN DashScope shape: input.media[{type:first_frame,url}] + ratio/resolution/duration). A model's entry under `descriptors` layers over it: scalar fields and `params` REPLACE the inherited value when present (`params: {}` clears all — the legacy wan2.6 shape); `i2v`/`roles` deep-merge per key. An UNKNOWN id inherits descriptorDefaults (no name-guess). A genuinely different transport is the `transport` escape hatch (a one-time adapter in code). Editing here needs only a gateway restart.",
+            "family": "bailian-video",
+            "baseUrl": "https://dashscope.aliyuncs.com/api/v1",
+            "baseUrlEnv": "VIDEO_BASE_URL",
+            "apiKeyEnv": "VIDEO_API_KEY",
+            "models": ["wan3.0-video", "happywan", "wan2.7-video", "wan2.6-t2v"],
+            "descriptorDefaults": {
+              "transport": "dashscope-async-video",
+              "endpoint": "/services/aigc/video-generation/video-synthesis",
+              "i2v": { "imageField": "media", "roles": { "first": "first_frame" } },
+              "params": {
+                "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] },
+                "resolution": { "field": "resolution", "values": ["480P", "720P"] },
+                "duration": { "field": "duration", "min": 2, "max": 30 }
+              },
+              "result": { "videoUrl": "output.video_url" }
+            },
+            "descriptors": {
+              "happywan": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "happywan-prime": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P", "4K"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "happywan-prime-us": {
+                "i2v": { "imageField": "media", "roles": { "first": "first_frame", "last": "last_frame", "reference": "reference_image" } },
+                "params": {
+                  "ratio": { "field": "ratio", "values": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive", "UHD", "DCI"] },
+                  "resolution": { "field": "resolution", "values": ["480P", "720P", "1080P", "4K"] },
+                  "duration": { "field": "duration", "min": 2, "max": 45 },
+                  "dynamic_range": { "field": "dynamic_range", "values": ["sdr", "hdr"] }
+                }
+              },
+              "wan2.6-t2v": { "i2v": { "imageField": "img_url" }, "params": {} }
+            }
+          }
+        }
+      },
+      "comfy": {
+        "_note": "ComfyUI connection (base URL + pool) is still read from DSH_COMFY_BASE_URL / DSH_COMFY_POOL in comfy-provider.ts; the registry currently supplies only its routing family. Its models are template weights, not DashScope ids, so it carries no `models` catalog (a comfy-preferred modality falls back to the compiled list).",
+        "modalities": {
+          "video": { "family": "comfy" },
+          "image": { "family": "comfy" },
+          "audio": { "family": "comfy" }
+        }
+      }
+    }
+  },
+  "defaults": {
+    "_comment": "Per-modality PREFERENCE: which provider to try first. Honored only when that provider is AVAILABLE (configured AND serving the pin per the live Supply inventory); else the deterministic fallback order (bailian, comfy); else the D15 chatroom notice. The best-first MODEL list for a modality is the chosen provider's `models` catalog above.",
+    "video": { "provider": "bailian" },
+    "image": { "provider": "bailian" },
+    "audio": { "provider": "bailian" },
+    "text": { "provider": "bailian" }
+  }
+}

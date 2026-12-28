@@ -201,6 +201,16 @@ export interface MatrixChat {
    * @returns true when the event was posted.
    */
   postVideoRef(roomId: MatrixRoomId, ref: VideoRefPost, options?: PostOptions): Promise<boolean>
+  /**
+   * M4 supply-admin: send a direct `m.text` message to a user as the bot.
+   * Reuses the existing DM room from the bot's `m.direct` account data when
+   * one is present, else creates a fresh `is_direct` room with the invitee and
+   * records it best-effort. OPTIONAL so existing implementers (verifier stubs,
+   * the gateway's RoomPoster bridge) keep compiling untouched.
+   * @returns true when the message was sent; false when the transport is
+   * absent or the create/send failed (degrade, never throw).
+   */
+  dmText?(userId: MatrixUserId, body: string): Promise<boolean>
 }
 
 declare module '@deepseek-ai/cordis' {

@@ -29,7 +29,8 @@
     "verify:dataflow": "node scripts/verify-dataflow-engine.ts",
     "verify:groups": "node scripts/verify-groups.ts",
     "verify:style-lexicon": "node scripts/verify-style-lexicon.ts",
-    "verify:dataflow-stress": "node scripts/verify-dataflow-stress.ts"
+    "verify:dataflow-stress": "node scripts/verify-dataflow-stress.ts",
+    "verify:supply-admin": "node scripts/verify-supply-admin.ts"
   },
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.1",

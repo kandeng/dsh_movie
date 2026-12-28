@@ -295,6 +295,38 @@ export function apply(ctx: Context, config: Config): void {
         return false
       }
     },
+    async dmText(userId: MatrixUserId, body: string): Promise<boolean> {
+      if (client === null || poster === null) return false
+      const own = client
+      try {
+        // Reuse an existing DM room from the bot's `m.direct` account data…
+        // (cast: the SDK's AccountDataEvents map has no `m.direct` key.)
+        const getAccountData = own.getAccountData.bind(own) as (type: string) => { getContent(): unknown } | undefined
+        const setAccountData = own.setAccountData.bind(own) as (type: string, content: unknown) => Promise<unknown>
+        const direct = getAccountData('m.direct')?.getContent() as Record<string, string[] | undefined> | undefined
+        let roomId = direct?.[userId]?.find((id): boolean => own.getRoom(id)?.getMyMembership() === 'join')
+        // …else create a fresh direct room and record it best-effort.
+        if (roomId === undefined) {
+          // `.bind`: the v42 client throws when its methods are detached (`this`
+          // quirk), same guard as the identity plugin's createRoom call.
+          const created = await own.createRoom.bind(own)({
+            is_direct: true,
+            invite: [userId],
+            preset: sdk.Preset.TrustedPrivateChat,
+          }) as { room_id: string }
+          roomId = created.room_id
+          const next = { ...(direct ?? {}), [userId]: [...(direct?.[userId] ?? []), roomId] }
+          await setAccountData('m.direct', next).catch((error: unknown): void => {
+            ctx.logger.warn('[matrix-chat] m.direct update failed: %s', String(error))
+          })
+        }
+        await poster.sendText(roomId, body)
+        return true
+      } catch (error) {
+        ctx.logger.warn('[matrix-chat] dmText %s failed: %s', userId, String(error))
+        return false
+      }
+    },
     async postFile(roomId: MatrixRoomId, bytes: Uint8Array, file: PostFile, options?: PostOptions): Promise<boolean> {
       if (poster === null) return false
       try {

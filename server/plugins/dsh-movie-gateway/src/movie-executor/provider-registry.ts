@@ -625,6 +625,20 @@ export function loadProviderRegistry(): ProviderRegistry {
   return cached
 }
 
+/**
+ * Drop the memoized registry (+ the `defaults.text.provider` side cache) so the
+ * NEXT {@link loadProviderRegistry} re-reads `server/provider-registry.json`.
+ * Used by the Supply page's admin file editor after it writes the registry on
+ * disk: routes resolved AFTER the save see the new JSON without a gateway
+ * restart (already-resolved boot snapshots — the mounted pi-ai leg, media
+ * configs captured at activation — still apply only on restart, by design).
+ */
+export function invalidateProviderRegistryCache(): void {
+  cached = undefined
+  cachedDefaultsTextProvider = undefined
+  defaultsTextProviderLoaded = false
+}
+
 /** The brand-neutral env var that overrides the ACTIVE conversational-LLM provider. */
 const TEXT_PROVIDER_ENV = 'LLM_PROVIDER'
 

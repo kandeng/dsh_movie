@@ -335,8 +335,9 @@ function providerInfoBridge(): Plugin {
   }
 
   /**
-   * ACT: 六类供应商探针（/supply-probe）：用字段所填信息真实访问对应平台。
+   * ACT: 十类供应商探针（/supply-probe）：用字段所填信息真实访问对应平台。
    * 地址/密钥缺省时回退 .env 真源（百炼）或本机默认（ComfyUI）；上游错误透传。
+   * AWS Bedrock 无浏览器可用的在线握手（SigV4 签名），探测回 501 probe-unsupported。
    */
   async function probe(type: string, fields: Record<string, unknown>): Promise<{ code: number; body: unknown }> {
     const field = (key: string): string => {
@@ -399,6 +400,60 @@ function providerInfoBridge(): Plugin {
         if (org !== "") headers["OpenAI-Organization"] = org;
         const path = base.endsWith("/v1") ? "/models" : "/v1/models";
         return listModels(`${base}${path}`, headers);
+      }
+      case "openrouter": {
+        const base = httpBase(field("baseUrl")) || "https://openrouter.ai/api/v1";
+        const key = field("apiKey");
+        if (key === "") return { code: 503, body: { error: "no-api-key" } };
+        return listModels(`${base}/models`, bearer(key));
+      }
+      case "azure-openai": {
+        // 资源地址无公共默认（https://<resource>.openai.azure.com），必填。
+        const base = httpBase(field("baseUrl"));
+        if (base === "") return { code: 503, body: { error: "no-base-url" } };
+        const key = field("apiKey");
+        if (key === "") return { code: 503, body: { error: "no-api-key" } };
+        const apiVersion = field("apiVersion") || "2024-10-21";
+        const result = await listModels(`${base}/openai/models?api-version=${encodeURIComponent(apiVersion)}`, { "api-key": key });
+        const deployment = field("deployment");
+        if (result.code === 200 && deployment !== "") {
+          for (const card of (result.body as { cards: ResourceCard[] }).cards) card.meta["deployment"] = deployment;
+        }
+        return result;
+      }
+      case "google-gemini": {
+        const base = httpBase(field("baseUrl")) || "https://generativelanguage.googleapis.com";
+        const key = field("apiKey");
+        if (key === "") return { code: 503, body: { error: "no-api-key" } };
+        // Gemini 目录非 OpenAI 形状：{ models: [{ name: "models/x", displayName, description }] }。
+        const res = await fetch(`${base}/v1beta/models`, {
+          headers: { "x-goog-api-key": key },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) return { code: res.status, body: { error: `upstream-${res.status}` } };
+        const body = (await res.json()) as { models?: unknown };
+        const list = Array.isArray(body.models) ? (body.models as unknown[]) : [];
+        const cards: ResourceCard[] = list.map((entry, index) => {
+          const row = (typeof entry === "object" && entry !== null ? entry : {}) as Record<string, unknown>;
+          const raw = typeof row["name"] === "string" && row["name"] !== "" ? row["name"] : `model-${index}`;
+          const id = raw.startsWith("models/") ? raw.slice("models/".length) : raw;
+          return {
+            id,
+            kind: "models" as const,
+            name: typeof row["displayName"] === "string" && row["displayName"] !== "" ? row["displayName"] : id,
+            description: typeof row["description"] === "string" ? row["description"] : "",
+            modality: compatibleModality(id),
+            status: "ready" as const,
+            price: null,
+            meta: {},
+          };
+        });
+        return { code: 200, body: { cards } };
+      }
+      case "aws-bedrock": {
+        // SigV4 签名无法在浏览器/开发桥内完成，无在线模型目录握手；
+        // 字段保存即可，卡片待服务端 Bedrock 适配器（Layer 2）接线后供给。
+        return { code: 501, body: { error: "probe-unsupported" } };
       }
       case "remote-comfy": {
         const base = httpBase(field("baseUrl"));

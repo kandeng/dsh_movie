@@ -1,11 +1,13 @@
 <script setup lang="ts">
 // ACT: 供应面板（Phase-10.2：Supply 页主面板）。主面板由 Model/Tool/Skill/Asset
 // 四类别段落组成（段落首行为标题），段落内陈列“接入与账单”级联
-// （配置 → 连接/状态 → 折叠账单）：添加供应的“种类”级联出六类 AI 供应商
-// （Bailian → Volcano → Anthropic → OpenAI → Remote ComfyUI → Local ComfyUI），
+// （配置 → 连接/状态 → 折叠账单）：添加供应的“种类”级联出十类 AI 供应商
+// （Bailian → Volcano → Anthropic → OpenAI → OpenRouter → Azure OpenAI →
+// Google Gemini → AWS Bedrock → Remote ComfyUI → Local ComfyUI），
 // 每类的输入文本框随类型切换（各平台预先需要知道的变量/参数不同）；连接握手
 // 用字段所填信息经同源桥真实访问对应平台。资源卡片仅供给 Plugin 子页；
 // 演示目录源（demo 标记）不列为接入块。数据按用户隔离；删除可撤销。
+// M4：all 模式末尾另挂 SupplyAdminPanel（服务端配置管理员段 + 申请新供应商）。
 import { computed, onBeforeUnmount, ref } from "vue";
 import { translate } from "@dsh-movie/i18n/vue";
 import { IconPlus } from "@tabler/icons-vue";
@@ -23,6 +25,7 @@ import {
 } from "@/lib/providerCatalog";
 import type { CardKind, ProviderRecord } from "@/lib/providerCatalog";
 import SupplyBlock from "./SupplyBlock.vue";
+import SupplyAdminPanel from "./SupplyAdminPanel.vue";
 
 const props = defineProps<{ category: "all" | CardKind }>();
 
@@ -73,7 +76,7 @@ const sections = computed(() => {
   return props.category === "all" ? list.filter((section) => section.rows.length > 0) : list;
 });
 
-// ACT: 新增 / 编辑对话框（Phase-10.2 重实现）：种类下拉级联六类 AI 供应商，
+// ACT: 新增 / 编辑对话框（Phase-10.2 重实现）：种类下拉级联十类 AI 供应商，
 // 输入文本框随类型切换（schema 见 PROVIDER_TYPES）；编辑保留 id 与已记录用量。
 const editVisible = ref(false);
 const editId = ref<string | null>(null);
@@ -91,7 +94,7 @@ const canSave = computed(() => {
 });
 
 // ACT: 各段落右侧的“添加供应”入口：预选该段落首个归属供应商类型作为 Category；
-// 当前六类均属 Model（llm/comfy），Tool/Skill/Asset 段落尚无专属类型
+// 当前十类均属 Model（llm/comfy），Tool/Skill/Asset 段落尚无专属类型
 // （其添加的接入仍按自身 kind 归属），待后续扩展级联。
 const ADD_DEFAULT_TYPE: Record<CardKind, ProviderType> = {
   models: "bailian",
@@ -203,7 +206,11 @@ onBeforeUnmount(() => {
     </template>
     <div v-if="sections.length === 0" class="empty">{{ translate("无匹配供应") }}</div>
 
-    <!-- ACT: 新增/编辑供应对话框（Phase-10.2）：种类级联六类 AI 供应商，
+    <!-- ACT: M4 服务端管理段：仅 all 模式渲染（类别过滤页不重复陈列）；
+         管理员专属配置段在组件内部按 isAdmin 门控，普通用户只见申请入口。 -->
+    <SupplyAdminPanel v-if="category === 'all'" />
+
+    <!-- ACT: 新增/编辑供应对话框（Phase-10.2）：种类级联十类 AI 供应商，
          输入文本框随类型切换；必填字段带 * 且未填时保存禁用。 -->
     <el-dialog
       v-model="editVisible"

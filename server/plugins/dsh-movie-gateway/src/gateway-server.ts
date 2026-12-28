@@ -27,7 +27,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
-import { extname, join, normalize, resolve as resolvePath } from 'node:path'
+import { dirname, extname, join, normalize, resolve as resolvePath } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
@@ -75,6 +75,14 @@ import { objectInfoFromMovieNodes } from './movie-executor/registry.ts'
 import './movie-executor/adapters/index.ts'
 import { validatePromptGraph } from './movie-executor/validate.ts'
 import { setSupplyInventory, type SupplyInventoryEntry } from './movie-executor/model-routing.ts'
+import { PROVIDER_REGISTRY_PATH } from './movie-executor/provider-registry.ts'
+import {
+  ADMIN_ENV_VAR,
+  createSupplyFilesStore,
+  isAdminMxid,
+  parseAdminLocalparts,
+  type SupplyFileTarget,
+} from './supply-admin.ts'
 import { topoSort, topoSortGuarded } from './movie-executor/topo.ts'
 import { startPromptJob, type StepTextGenerator } from './movie-executor/runner.ts'
 import { execRuntimeFromEnv, startDataflowPromptJob } from './movie-executor/dataflow/runner.ts'
@@ -271,6 +279,26 @@ export interface GatewayServerDeps {
    * method reports a not-running/zero snapshot.
    */
   botState?: (() => MatrixBotStateSnapshot | undefined) | undefined
+  /**
+   * Optional config-var reader for the Supply admin gate (live env first, then
+   * `server/.env`; wired from the plugin's `readEnvVar(serverRoot, name)`).
+   * Absent -> `process.env` trimmed values, so verifiers see an empty
+   * `MOVIE_ADMIN_USERS` and the admin endpoints fail closed.
+   */
+  readEnv?: ((name: string) => string) | undefined
+  /**
+   * Optional override of the directory holding the two server config files the
+   * Supply admin section manages. Defaults to the parent of
+   * {@link PROVIDER_REGISTRY_PATH} (`server/`); verifiers point it at a
+   * throwaway temp dir so tests never touch the deployment files.
+   */
+  supplyConfigDir?: string | undefined
+  /**
+   * Optional bot-DM seam (wired from `ctx.matrixChat.dmText`, late-bound) for
+   * the Supply page's "request new supplier" notification to every admin.
+   * Absent -> requests degrade to a log line and answer `delivered: 0`.
+   */
+  dmText?: ((userId: MatrixUserId, body: string) => Promise<boolean>) | undefined
 }
 
 /**
@@ -617,7 +645,14 @@ const MAX_REPLANS = 2
  * @returns the running gateway handle.
  */
 export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
-  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, onRoomMessage, movieMarket, beforeRun, audition, movieAgent, memory, router, statusText, resetExecutorSession, onRoomJoined, isJoined, botState } = deps
+  const { port, identity, logger, staticDir, bridgeExtensionFile, canvasAgent, jobs, mediaProvider, stepText, availability, matrixChat, director, workspaceRoot, onRoomMessage, movieMarket, beforeRun, audition, movieAgent, memory, router, statusText, resetExecutorSession, onRoomJoined, isJoined, botState, readEnv, supplyConfigDir, dmText } = deps
+  /* ---- Supply-page server administration (M4 admin gate) ---- */
+  /** Read a server env var: injected `readEnv` (live env then server/.env), else process.env. */
+  const supplyReadEnv = readEnv ?? ((name: string): string => (process.env[name] ?? '').trim())
+  /** The admin roster, re-read per request so a disk edit takes effect without a restart. */
+  const supplyAdmins = (): ReadonlySet<string> => parseAdminLocalparts(supplyReadEnv(ADMIN_ENV_VAR))
+  /** File store over `server/.env` + `server/provider-registry.json` (verifiers redirect via supplyConfigDir). */
+  const supplyFiles = createSupplyFilesStore(supplyConfigDir ?? dirname(PROVIDER_REGISTRY_PATH))
   const execClients = new Set<WebSocket>()
   // P8-M6: cancel-on-disconnect. Bind each `/ws` exec client to the backend jobs
   // it submitted (ComfyUI-style `clientId`). When the client goes away its live
@@ -2767,6 +2802,140 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
   }
 
   /**
+   * Supply-page server administration (M4 admin gate). The admin roster lives
+   * in `MOVIE_ADMIN_USERS` (server/.env, login names) and is DISK-MANAGED: the
+   * page's save endpoint rejects any payload that alters that line, so page
+   * access can never widen itself. Empty/missing roster = fail closed (no one
+   * is admin until an operator with a server login seeds the file).
+   * Routes (all under `/comfy/api/*`, Bearer-authenticated):
+   * - GET  /supply-access       -> { isAdmin, adminConfigured } (any valid user)
+   * - GET  /supply-files        -> raw .env + provider-registry.json (admin)
+   * - POST /supply-files        -> atomic save; registry writes invalidate the
+   *                                in-memory registry cache (admin)
+   * - POST /supply-files/reset  -> restore from the factory examples (admin)
+   * - POST /supply-request      -> bot-DM every admin about a new supplier
+   *                                (any valid user)
+   */
+  async function handleSupplyAdminApi(req: IncomingMessage, res: ServerResponse, endpoint: string, method: string): Promise<void> {
+    const token = bearerToken(req)
+    if (token === undefined) {
+      sendRaw(res, 401, { error: 'missing-token', message: 'a Matrix access token is required' })
+      return
+    }
+    const principal = await identity.whoami(token)
+    if (principal === null) {
+      sendRaw(res, 401, { error: 'invalid-token', message: 'the Matrix access token was rejected' })
+      return
+    }
+    const admins = supplyAdmins()
+    const isAdmin = isAdminMxid(principal.userId, admins)
+    if (endpoint === '/supply-access') {
+      if (method !== 'GET') { sendRaw(res, 405, { error: 'method-not-allowed' }); return }
+      sendRaw(res, 200, { isAdmin, adminConfigured: admins.size > 0 })
+      return
+    }
+    if (!isAdmin) {
+      sendRaw(res, 403, { error: 'forbidden', message: 'admin access required' })
+      return
+    }
+    if (endpoint === '/supply-files') {
+      if (method === 'GET') {
+        const snapshot = supplyFiles.read()
+        sendRaw(res, 200, { env: snapshot.env, registry: snapshot.registry, envPath: snapshot.envPath, registryPath: snapshot.registryPath })
+        return
+      }
+      if (method === 'POST') {
+        let parsed: { env?: unknown; registry?: unknown }
+        try {
+          parsed = JSON.parse(await readBody(req) || '{}') as { env?: unknown; registry?: unknown }
+        } catch {
+          sendRaw(res, 400, { error: 'bad-request', message: 'body must be JSON' })
+          return
+        }
+        const update: { env?: string; registry?: string } = {}
+        if (typeof parsed.env === 'string') update.env = parsed.env
+        if (typeof parsed.registry === 'string') update.registry = parsed.registry
+        if (update.env === undefined && update.registry === undefined) {
+          sendRaw(res, 400, { error: 'bad-request', message: 'provide env and/or registry as strings' })
+          return
+        }
+        const result = supplyFiles.save(update)
+        if (!result.ok) {
+          // Audit: a rejected admin-list edit is exactly the tamper we guard against.
+          logger.warn('[movie-gateway] supply-files save rejected for %s: %s', principal.userId, result.code)
+          sendRaw(res, 400, { error: result.code, message: result.error })
+          return
+        }
+        logger.info('[movie-gateway] supply-files saved by %s (%s)', principal.userId, Object.keys(update).join('+'))
+        sendRaw(res, 200, { ok: true })
+        return
+      }
+      sendRaw(res, 405, { error: 'method-not-allowed' })
+      return
+    }
+    if (endpoint === '/supply-files/reset') {
+      if (method !== 'POST') { sendRaw(res, 405, { error: 'method-not-allowed' }); return }
+      let parsed: { target?: unknown } = {}
+      try {
+        parsed = JSON.parse(await readBody(req) || '{}') as { target?: unknown }
+      } catch {
+        sendRaw(res, 400, { error: 'bad-request', message: 'body must be JSON' })
+        return
+      }
+      const target = (typeof parsed.target === 'string' ? parsed.target : 'both') as SupplyFileTarget
+      const result = supplyFiles.reset(target)
+      if (!result.ok) {
+        sendRaw(res, 400, { error: result.code, message: result.error })
+        return
+      }
+      logger.info('[movie-gateway] supply-files reset by %s (restored: %s)', principal.userId, (result.restored ?? []).join('+') || target)
+      sendRaw(res, 200, { ok: true, restored: result.restored ?? [target] })
+      return
+    }
+    if (endpoint === '/supply-request') {
+      if (method !== 'POST') { sendRaw(res, 405, { error: 'method-not-allowed' }); return }
+      let parsed: { name?: unknown; docsUrl?: unknown; modality?: unknown; notes?: unknown }
+      try {
+        parsed = JSON.parse(await readBody(req) || '{}') as { name?: unknown; docsUrl?: unknown; modality?: unknown; notes?: unknown }
+      } catch {
+        sendRaw(res, 400, { error: 'bad-request', message: 'body must be JSON' })
+        return
+      }
+      const name = typeof parsed.name === 'string' ? parsed.name.trim() : ''
+      if (name === '') {
+        sendRaw(res, 400, { error: 'bad-request', message: 'name is required' })
+        return
+      }
+      const str = (value: unknown, cap: number): string =>
+        typeof value === 'string' ? value.trim().slice(0, cap) : ''
+      const docsUrl = str(parsed.docsUrl, 500)
+      const modality = str(parsed.modality, 40)
+      const notes = str(parsed.notes, 2000)
+      const lines = [
+        `[Supply request] ${name.slice(0, 200)}`,
+        `Requested by: ${principal.userId}`,
+        modality === '' ? undefined : `Modality: ${modality}`,
+        docsUrl === '' ? undefined : `Docs: ${docsUrl}`,
+        notes === '' ? undefined : `Notes: ${notes}`,
+      ]
+      const body = lines.filter((line): line is string => line !== undefined).join('\n')
+      // Best-effort fan-out: each admin gets a bot DM; a missing `dmText` bridge
+      // or a failed send degrades to `delivered: 0`, never a 500 for the user.
+      let delivered = 0
+      if (dmText !== undefined) {
+        for (const localpart of admins) {
+          const ok = await dmText(identity.userIdFor(localpart), body)
+          if (ok) delivered += 1
+        }
+      }
+      logger.info('[movie-gateway] supply-request %q from %s delivered to %d/%d admins', name, principal.userId, delivered, admins.size)
+      sendRaw(res, 200, { ok: delivered > 0, delivered, admins: admins.size })
+      return
+    }
+    sendRaw(res, 404, { error: 'not-found', endpoint })
+  }
+
+  /**
    * Admit one prompt run: validate (400 with `node_errors`) → resolve the exec
    * runtime → topo-sort (400 on a cycle) → pre-run gate (503 on refusal) → build
    * the executor deps → schedule the `movie-exec` job. When `deps.jobs` is absent
@@ -3093,6 +3262,15 @@ export function startGatewayServer(deps: GatewayServerDeps): GatewayHandle {
     if (endpoint === '/supply-inventory') {
       if (method === 'POST') await submitSupplyInventory(req, res)
       else sendRaw(res, 405, { error: 'method-not-allowed' })
+      return
+    }
+    // Supply-page server administration (M4 admin gate). Routed BEFORE the
+    // GET/POST-only guard below; the handler owns its own method checks.
+    if (endpoint === '/supply-access'
+      || endpoint === '/supply-files'
+      || endpoint === '/supply-files/reset'
+      || endpoint === '/supply-request') {
+      await handleSupplyAdminApi(req, res, endpoint, method)
       return
     }
     if (method !== 'GET' && method !== 'POST') {

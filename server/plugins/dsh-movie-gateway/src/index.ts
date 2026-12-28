@@ -698,6 +698,15 @@ export function apply(ctx: Context, config: Config): void {
           const st = ctx.get('matrixChat')?.status()
           return st === undefined ? undefined : { running: st.running, syncState: st.syncState, joinedRooms: st.joinedRooms }
         },
+        // Supply-page server administration (M4 admin gate): read config vars
+        // through the same live-env-then-server/.env resolver the Bailian keys
+        // use, and deliver "request new supplier" notices as bot DMs. The DM
+        // bridge is resolved PER CALL (late-binding, same reason as the
+        // `matrixChat` poster above) and degrades to `false` without matrix-chat.
+        readEnv: (name: string): string => readEnvVar(serverRoot, name),
+        supplyConfigDir: serverRoot,
+        dmText: (userId: MatrixUserId, body: string): Promise<boolean> =>
+          ctx.get('matrixChat')?.dmText?.(userId, body) ?? Promise.resolve(false),
         // Conversational AI voice gate: arm the unified per-room MovieAgent HSM
         // ONLY when the master switch is on AND the real router exists. With any
         // piece absent nothing is injected, so the gateway never registers a voice

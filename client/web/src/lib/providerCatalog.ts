@@ -91,13 +91,19 @@ export interface ProviderRecord {
 }
 
 /**
- * ACT: 六类 AI 供应商（Phase-10.2）：添加供应的“种类”级联顺序即
- * Bailian → Volcano → Anthropic → OpenAI → Remote ComfyUI → Local ComfyUI。
+ * ACT: 十类 AI 供应商（Phase-10.2，M4 扩展）：添加供应的“种类”级联顺序即
+ * Bailian → Volcano → Anthropic → OpenAI → OpenRouter → Azure OpenAI →
+ * Google Gemini → AWS Bedrock → Remote ComfyUI → Local ComfyUI。
  * 各平台预先需要知道的变量/参数不同，故每类携带自己的字段 schema：
  * - Bailian：API Key、Base URL、Workspace ID、Region ID、App ID；
  * - Volcano（火山方舟）：API Key、Base URL、Endpoint ID（ep-xxxx）、Region ID、Project ID；
  * - Anthropic：API Key、Base URL、anthropic-version 头、Organization ID；
  * - OpenAI：API Key、Base URL、Organization ID；
+ * - OpenRouter：API Key、Base URL；
+ * - Azure OpenAI：API Key（api-key 头）、资源 Base URL、api-version、Deployment；
+ * - Google Gemini：API Key（x-goog-api-key 头）、Base URL；
+ * - AWS Bedrock：Access Key ID、Secret Access Key、Region、Model ID
+ *   （SigV4 签名，无浏览器在线握手，连接探测不支持）；
  * - Remote ComfyUI：Base URL、API Token、Client ID、Workflow JSON；
  * - Local ComfyUI：Base URL、API Token、Client ID。
  * label / placeholder 全为 ASCII 技术词，无需 i18n 目录条目。
@@ -107,6 +113,10 @@ export type ProviderType =
   | "volcano"
   | "anthropic"
   | "openai"
+  | "openrouter"
+  | "azure-openai"
+  | "google-gemini"
+  | "aws-bedrock"
   | "remote-comfy"
   | "local-comfy";
 
@@ -181,6 +191,46 @@ export const PROVIDER_TYPES: ProviderTypeSpec[] = [
       { key: "apiKey", label: "API Key", placeholder: "sk-xxx (Bearer)", secret: true, required: true },
       { key: "baseUrl", label: "Base URL", placeholder: "https://api.openai.com/v1", default: "https://api.openai.com/v1", required: true },
       { key: "orgId", label: "Organization ID", placeholder: "optional, OpenAI-Organization header" },
+    ],
+  },
+  {
+    type: "openrouter",
+    label: "OpenRouter",
+    kind: "llm",
+    fields: [
+      { key: "apiKey", label: "API Key", placeholder: "sk-or-v1-xxx (Bearer)", secret: true, required: true },
+      { key: "baseUrl", label: "Base URL", placeholder: "https://openrouter.ai/api/v1", default: "https://openrouter.ai/api/v1", required: true },
+    ],
+  },
+  {
+    type: "azure-openai",
+    label: "Azure OpenAI",
+    kind: "llm",
+    fields: [
+      { key: "apiKey", label: "API Key", placeholder: "resource key (api-key header)", secret: true, required: true },
+      { key: "baseUrl", label: "Base URL", placeholder: "https://<resource>.openai.azure.com", required: true },
+      { key: "apiVersion", label: "api-version", placeholder: "2024-10-21", default: "2024-10-21", required: true },
+      { key: "deployment", label: "Deployment", placeholder: "optional, deployed model name" },
+    ],
+  },
+  {
+    type: "google-gemini",
+    label: "Google Gemini",
+    kind: "llm",
+    fields: [
+      { key: "apiKey", label: "API Key", placeholder: "AIza-xxx (x-goog-api-key header)", secret: true, required: true },
+      { key: "baseUrl", label: "Base URL", placeholder: "https://generativelanguage.googleapis.com", default: "https://generativelanguage.googleapis.com", required: true },
+    ],
+  },
+  {
+    type: "aws-bedrock",
+    label: "AWS Bedrock",
+    kind: "llm",
+    fields: [
+      { key: "accessKeyId", label: "Access Key ID", placeholder: "AKIA-xxx (IAM SigV4)", required: true },
+      { key: "secretAccessKey", label: "Secret Access Key", placeholder: "IAM secret", secret: true, required: true },
+      { key: "region", label: "Region", placeholder: "us-east-1", default: "us-east-1", required: true },
+      { key: "modelId", label: "Model ID", placeholder: "optional, e.g. anthropic.claude-* / amazon.titan-*" },
     ],
   },
   {
