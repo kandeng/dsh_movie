@@ -1,6 +1,6 @@
-# Phase 12 Design: `matrix-china-im-bridges` — WeChat / WeCom / DingTalk ↔ Synapse portal rooms
+# Phase 12 Design: `matrix-china-im` — WeChat / WeCom / DingTalk ↔ Synapse portal rooms
 
-- Status: **FROZEN (final spec) — v1.0.0, frozen 2026-08-09** (rewritten 2026-12-29; supersedes the earlier "evaluate the Gemini→Doubao
+- Status: **FROZEN (final spec) — v1.0.1 (frozen v1.0.0 2026-08-09; amended 2026-08-09)** (rewritten 2026-12-29; supersedes the earlier "evaluate the Gemini→Doubao
   proposals" draft). This is now a **decided design**, not a proposal review. It records the final
   architecture and the decision log (Part A) reached across the design conversation, then specifies
   the monorepo, the three appservices, adapter sourcing, the Matrix core, deployment, DSH-Movie
@@ -11,7 +11,7 @@
   shipped Matrix plugins
   [dsh-matrix-chat](file:///home/robot/dsh_movie/server/plugins/dsh-matrix-chat/src/index.ts) +
   [dsh-matrix-identity](file:///home/robot/dsh_movie/server/plugins/dsh-matrix-identity/src/types.ts).
-- Scope: a **NEW standalone GitHub monorepo** named **`matrix-china-im-bridges`** (NOT inside
+- Scope: a **NEW standalone GitHub monorepo** named **`matrix-china-im`** (NOT inside
   `dsh_movie`), polyglot (Rust + TypeScript), producing **three Matrix Application Services** that
   mirror personal-WeChat / WeCom / DingTalk conversations bidirectionally into Synapse "portal
   rooms". Long-term goal: list on https://matrix.org/ecosystem/bridges/.
@@ -20,7 +20,7 @@
   committing/pushing (gated — awaiting explicit approval).
 
 > **Repository location & housekeeping.** All bridge source code lives in the **new, separate GitHub
-> repository `matrix-china-im-bridges`** — it is **NOT** stored under the `dsh_movie/` directory tree.
+> repository `matrix-china-im`** — it is **NOT** stored under the `dsh_movie/` directory tree.
 > The only DSH-Movie-side artifact is this design doc (`dsh_movie/doc/design/phase12-matrix-im-bridge.md`);
 > `dsh_movie` consumes the bridges purely as an external, platform-agnostic Matrix client (Part J). If
 > any **early-stage / exploratory bridge source** was accidentally left inside `dsh_movie/`, we will
@@ -60,7 +60,7 @@
 ## Part A. Decision log (the calls this design is built on)
 
 - **D1 — Standalone monorepo, not in DSH-Movie.** The bridges live in a new repo
-  `matrix-china-im-bridges`, following `matrix-appservice-bridge` / matrix-rust-sdk community
+  `matrix-china-im`, following `matrix-appservice-bridge` / matrix-rust-sdk community
   conventions to ease review and ecosystem listing. DSH-Movie consumes the bridges **only** as an
   external Matrix client (see D6/Part J). No IM-bridge code is added to DSH-Movie.
 - **D2 — Three dedicated bridges = three appservices = three processes = three systemd units.**
@@ -125,10 +125,10 @@
 
 ---
 
-## Part C. Repository layout (`matrix-china-im-bridges` monorepo)
+## Part C. Repository layout (`matrix-china-im` monorepo)
 
 ```
-matrix-china-im-bridges/
+matrix-china-im/
 ├── packages/                       # TypeScript side (pnpm workspace)
 │   ├── core/                       # @matrix-china-im/core — shared TS Matrix core
 │   │                               #   (matrix-appservice-bridge): portals, ghosts, mapping,
@@ -1198,7 +1198,7 @@ Four nuances that keep the model exact:
 
 ## Part L. Milestones (P12-M0 … M8)
 
-- **P12-M0 — This design doc** (done on authoring) + create the `matrix-china-im-bridges` repo
+- **P12-M0 — This design doc** (done on authoring) + create the `matrix-china-im` repo
   skeleton (pnpm workspace + cargo workspace + deploy/ + docs/ + LICENSE + NOTICE).
 - **P12-M1 — Shared TS Matrix core** (`packages/core`): **author the AMSS (Part F.2,
   `docs/adapter-message-semantics.md`) first**, then typed contracts, portal/ghost management,
@@ -1539,7 +1539,7 @@ WeChat is a real, buildable lane (native Rust reuse) but stays gated behind `all
    bridge store is our own SQLite, and the escape hatch is a ~200-line `axum` transaction route. The
    only residual open item is to **run the P12-M4.0 spike** to confirm green before M4.
 3. **Repo home, names & ecosystem readiness**: confirm the GitHub org/owner for
-   `matrix-china-im-bridges`, and verify availability of `@matrix-china-im/*` (npm) and
+   `matrix-china-im`, and verify availability of `@matrix-china-im/*` (npm) and
    `matrix-china-wechat` (crates.io) before M0. Name availability is necessary but **not sufficient**
    for the matrix.org/ecosystem/bridges listing — that also requires the public-repo + README(install)
    + issue-template + SECURITY.md artifact set, tracked as **M8.1**.
@@ -1549,12 +1549,12 @@ WeChat is a real, buildable lane (native Rust reuse) but stays gated behind `all
    templates, `package.json`/`Cargo.toml`, systemd units, and docs, so a late rename is costly — if any
    surface is taken, adopt the **pre-agreed fallback scheme consistently across all of them**: npm scope
    `@<org>/matrix-china-*` (org-scoped, effectively always available), crates.io
-   `matrix-china-im-wechat` or `<org>-matrix-china-wechat`, repo `<org>/matrix-china-im-bridges`. The
+   `matrix-china-im-wechat` or `<org>-matrix-china-wechat`, repo `<org>/matrix-china-im`. The
    chosen names are recorded here + in `docs/wechat-crates-pins.md` **before M0**. *Action owner: design
    owner, due before M0.*
    **Concrete names (final + fallback), locked for freeze** *(availability snapshot checked 2026-08-09;
    names are first-come-first-served, so the owner re-confirms live at M0)*:
-   - **GitHub repo** — final `matrix-china-im-bridges`; fallback `<org>/matrix-china-im-bridges`.
+   - **GitHub repo** — final `matrix-china-im`; fallback `<org>/matrix-china-im`.
      Snapshot: org/user `matrix-china-im` **free** (HTTP 404).
    - **npm scope** — final `@matrix-china-im/*`; fallback `@<org>/matrix-china-*`. Snapshot:
      `matrix-china-im-core` **free** (registry 404); the scope requires creating an npm org named
@@ -1567,11 +1567,11 @@ WeChat is a real, buildable lane (native Rust reuse) but stays gated behind `all
    confirmed values here + in `docs/wechat-crates-pins.md` before generating the skeleton.
    **FINAL (locked at freeze, 2026-08-09, Kan Deng):** GitHub owner = **`kandeng`** (personal account),
    repo = **`matrix-china-im`** → `https://github.com/kandeng/matrix-china-im`; npm scope
-   **`@matrix-china-im/*`**; crates.io **`matrix-china-wechat`**. *Name-reconciliation note:* this doc
-   refers to the monorepo descriptively as `matrix-china-im-bridges` (title / Part C); the **actual
-   GitHub repo slug is `matrix-china-im`** — a follow-up amendment should align the body wording (or the
-   repo) so the frozen spec is internally consistent. The fallback scheme (above) applies if the npm or
-   crates slugs are taken at M0.
+   **`@matrix-china-im/*`**; crates.io **`matrix-china-wechat`**. *Rename applied (amendment v1.0.1, 2026-08-09):* the body
+   previously used a `-bridges` suffix for the monorepo; every occurrence is now renamed to the repo
+   slug **`matrix-china-im`**, matching the created + verified public repo
+   `https://github.com/kandeng/matrix-china-im`, so the frozen spec is internally consistent. The
+   fallback scheme (above) applies if the npm or crates slugs are taken at M0.
 4. **Ghost namespace regex** — *resolved (E registration checklist)*: `namespaces.users` =
    `@wechat_.*`, `@wecom_.*`, `@dingtalk_.*`, each `exclusive: true`; the literal prefix + `_`
    delimiter is pairwise non-overlapping, remote ids are encoded to a Matrix-legal collision-free
@@ -1630,4 +1630,5 @@ WeChat is a real, buildable lane (native Rust reuse) but stays gated behind `all
 
 | Date | Spec version | Parts affected | Change | Requested by | Approved by |
 |---|---|---|---|---|---|
+| 2026-08-09 | `v1.0.1` | title, Scope, Part C, Part D, Part L (M0), Part O #3 | **Repo rename** `matrix-china-im-bridges` → `matrix-china-im` throughout the body to match the created GitHub repo `kandeng/matrix-china-im` (verified public 2026-08-09); doc-only, non-breaking. | Kan Deng | Kan Deng |
 | 2026-08-09 | `v1.0.0` | header, Part O, Part C | **Freeze**: PROPOSED → FROZEN (final spec). Solo sign-off (Kan Deng) across all three roles; all Part O items resolved or accepted as v1 non-goals (#6–#10 accepted); O3 final names locked (GitHub `kandeng/matrix-china-im`, npm `@matrix-china-im/*`, crates `matrix-china-wechat`). | Kan Deng | Kan Deng |
