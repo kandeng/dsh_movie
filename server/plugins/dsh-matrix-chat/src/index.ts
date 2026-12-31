@@ -24,6 +24,7 @@ import * as sdk from 'matrix-js-sdk'
 // Type-only import loads the ctx.matrixIdentity service-key + event merges.
 import type {} from 'dsh-matrix-identity/types'
 import { AgentInbox } from './agent-inbox.ts'
+import { decideRelay } from './relay.ts'
 import { createRoomPoster, type RoomPoster } from './room-post.ts'
 import { createSdkLogger } from './sdk-logger.ts'
 import type {
@@ -159,19 +160,27 @@ export function apply(ctx: Context, config: Config): void {
    * director) can route on a media envelope. A media caption may be empty.
    */
   function relayableMessage(instance: sdk.MatrixClient, event: sdk.MatrixEvent): RoomMessage | null {
-    const sender = event.getSender()
-    if (sender === config.botUserId) return null
-    if (event.getType() !== 'm.room.message') return null
-    const content = event.getContent<{ msgtype?: string; body?: string; url?: string; 'dsh.cmdId'?: string; 'm.relates_to'?: { 'm.in_reply_to'?: { event_id?: string } } }>() ?? {}
-    const msgtype = content.msgtype
-    const isMedia = msgtype === 'm.image' || msgtype === 'm.video' || msgtype === 'm.audio' || msgtype === 'm.file'
-    if (msgtype !== 'm.text' && !isMedia) return null
-    const body = (content.body ?? '').trim()
-    // Text needs a body; media is relayed even with an empty caption.
-    if (msgtype === 'm.text' && body === '') return null
     const roomId = event.getRoomId()
     if (roomId === null || roomId === undefined) return null
-    const senderId = sender ?? ''
+    const content = event.getContent<{ msgtype?: string; body?: string; url?: string; 'dsh.cmdId'?: string; 'im.matrix_china.backfill'?: unknown; 'm.relates_to'?: { 'm.in_reply_to'?: { event_id?: string } } }>() ?? {}
+    // BACKFILL-4 freshness-gate context: when this bot itself joined the room
+    // (null when unknown → the gate is not applied). Degrade-safe on any miss.
+    const joinedEvent = instance.getRoom(roomId)?.getMember(config.botUserId)?.events?.member
+    const botJoinedAt = joinedEvent?.getTs() ?? null
+    // The pure consumer decision (echo guard + BACKFILL-*/NOTICE-*/msgtype/empty/
+    // stale). Extracted into `relay.ts` so the offline contract-test drives the
+    // exact same logic the live transport applies (two-sided consumer contract).
+    const verdict = decideRelay({
+      sender: event.getSender() ?? null,
+      botUserId: config.botUserId,
+      eventType: event.getType(),
+      content: content as Record<string, unknown>,
+      originServerTs: event.getTs(),
+      botJoinedAt,
+    })
+    if (!verdict.relay) return null
+    const { isMedia, msgtype, body } = verdict
+    const senderId = event.getSender() ?? ''
     const senderName = instance.getRoom(roomId)?.getMember(senderId)?.name ?? senderId
     const message: RoomMessage = { roomId, senderId, senderName, body, eventId: event.getId() ?? null }
     if (isMedia) {

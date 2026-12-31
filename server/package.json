@@ -16,6 +16,7 @@
     "test:matrix": "node plugins/dsh-matrix-identity/test/smoke.ts",
     "test:matrix-rotation": "node plugins/dsh-matrix-identity/test/rotation.ts",
     "test:matrix-chat": "node plugins/dsh-matrix-chat/test/smoke.ts",
+    "test:matrix-chat-contract": "node plugins/dsh-matrix-chat/test/contract.ts",
     "seed:demo": "node scripts/seed-demo.ts",
     "verify:principal": "node scripts/verify-principal.ts",
     "verify:node-registry": "node scripts/verify-node-registry.ts",
